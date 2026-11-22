@@ -14,7 +14,9 @@
 #include "Columns.h"
 #include "resource.h"
 #include <psapi.h>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace
@@ -50,15 +52,29 @@ namespace
         return buf;
     }
 
-    // The 64-bit build always prints addresses as the windbg hi`lo form, matching
-    // the original. A zero address renders as an empty cell.
-    std::wstring fmtAddr(ULONGLONG addr)
+    // The original prints a native target's addresses in the windbg hi`lo form and
+    // a WOW64 target's as 0x%8.8x (sub_1400024CC, the flag set in sub_140012C54).
+    // A zero address renders as an empty cell.
+    std::wstring fmtAddr(ULONGLONG addr, bool longForm)
     {
         if (addr == 0) return std::wstring();
         wchar_t buf[32];
-        swprintf(buf, 32, L"%8.8x`%8.8x",
-                 static_cast<unsigned>(addr >> 32), static_cast<unsigned>(addr & 0xFFFFFFFF));
+        if (longForm)
+            swprintf(buf, 32, L"%8.8x`%8.8x",
+                     static_cast<unsigned>(addr >> 32), static_cast<unsigned>(addr & 0xFFFFFFFF));
+        else
+            swprintf(buf, 32, L"0x%8.8x", static_cast<unsigned>(addr & 0xFFFFFFFF));
         return buf;
+    }
+
+    // sub_140012C54: the long form is used when the target could be opened and
+    // IsWow64Process did not report WOW64. A failed call counts as native there.
+    bool isNativeTarget(HANDLE hProc)
+    {
+        if (!hProc) return false;
+        BOOL wow64 = FALSE;
+        if (!::IsWow64Process(hProc, &wow64)) wow64 = FALSE;
+        return !wow64;
     }
 
     std::wstring hex8(DWORD v)
@@ -82,25 +98,26 @@ namespace
     // early load notifications where the loader list is not ready yet.
     std::wstring resolveModule(HANDLE hProc, DWORD pid, LPVOID base, HANDLE hFile)
     {
-        wchar_t buf[1024];
+        wchar_t buf[1024] = {};
+        constexpr DWORD kChars = static_cast<DWORD>(std::size(buf));
         if (base)
         {
             if (hProc)
             {
-                DWORD n = ::GetModuleFileNameExW(hProc, static_cast<HMODULE>(base), buf, 1024);
-                if (n != 0) return std::wstring(buf, n);
+                const DWORD n = ::GetModuleFileNameExW(hProc, static_cast<HMODULE>(base), buf, kChars);
+                if (n != 0 && n < kChars) return std::wstring(buf, n);
             }
             if (HANDLE h = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid))
             {
-                DWORD n = ::GetModuleFileNameExW(h, static_cast<HMODULE>(base), buf, 1024);
+                const DWORD n = ::GetModuleFileNameExW(h, static_cast<HMODULE>(base), buf, kChars);
                 ::CloseHandle(h);
-                if (n != 0) return std::wstring(buf, n);
+                if (n != 0 && n < kChars) return std::wstring(buf, n);
             }
         }
         if (hFile && hFile != INVALID_HANDLE_VALUE)
         {
-            DWORD n = ::GetFinalPathNameByHandleW(hFile, buf, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-            if (n != 0 && n < 1024) return stripDevicePrefix(std::wstring(buf, n));
+            const DWORD n = ::GetFinalPathNameByHandleW(hFile, buf, kChars, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (n != 0 && n < kChars) return stripDevicePrefix(std::wstring(buf, n));
         }
         return std::wstring();
     }
@@ -134,28 +151,58 @@ namespace
     }
 }
 
-void Debugger::start(const LaunchSpec& spec, HWND notify)
+LaunchCommand BuildLaunchCommand(const std::wstring& path, const std::wstring& params)
+{
+    std::wstring exe = path;
+    if (exe.find(L'%') != std::wstring::npos)
+    {
+        // The result is used only when it fits, terminator included (S-L17).
+        wchar_t expanded[1024] = {};
+        const DWORD n = ::ExpandEnvironmentStringsW(exe.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+        if (n != 0 && n <= std::size(expanded))
+            exe = expanded;
+    }
+    // The original passes "%s" %s with parameters and the bare path without, so a
+    // path with a space was split by CreateProcessW. Quoting it always (S-M5).
+    LaunchCommand c;
+    c.commandLine = L"\"" + exe + L"\"";
+    if (!params.empty())
+        c.commandLine += L" " + params;
+    if (exe.find_first_of(L"\\/") != std::wstring::npos)
+        c.application = exe;
+    return c;
+}
+
+void Debugger::start(const LaunchSpec& spec, HWND notify, rews::PostBatch<DbgRow>* rows)
 {
     stop();
     m_notify = notify;
-    m_stopReq = false;
-    m_thread = std::thread(&Debugger::run, this, spec);
+    m_rows = rows;
+    m_thread = std::jthread([this, spec](std::stop_token token) { run(token, spec); });
 }
 
 void Debugger::stop()
 {
-    m_stopReq = true;
     if (m_thread.joinable())
+    {
+        m_thread.request_stop();
         m_thread.join();
+    }
     m_active = false;
 }
 
-void Debugger::run(LaunchSpec spec)
+void Debugger::run(std::stop_token stop, LaunchSpec spec)
 {
     DWORD mainPid = 0;
+    bool longAddr = false;
 
     if (spec.attach)
     {
+        if (HANDLE h = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, spec.pid))
+        {
+            longAddr = isNativeTarget(h);
+            ::CloseHandle(h);
+        }
         if (!::DebugActiveProcess(spec.pid))
         {
             ::PostMessageW(m_notify, WM_SPD_STATUS, static_cast<WPARAM>(SpdStatus::SPD_ERROR), static_cast<LPARAM>(::GetLastError()));
@@ -165,29 +212,24 @@ void Debugger::run(LaunchSpec spec)
     }
     else
     {
-        std::wstring exe = spec.path;
-        if (exe.find(L'%') != std::wstring::npos)
-        {
-            wchar_t expanded[1024];
-            if (::ExpandEnvironmentStringsW(exe.c_str(), expanded, 1024))
-                exe = expanded;
-        }
-        std::wstring cmd = spec.params.empty() ? exe : (L"\"" + exe + L"\" " + spec.params);
-        std::vector<wchar_t> cmdbuf(cmd.begin(), cmd.end());
+        LaunchCommand lc = BuildLaunchCommand(spec.path, spec.params);
+        std::vector<wchar_t> cmdbuf(lc.commandLine.begin(), lc.commandLine.end());
         cmdbuf.push_back(L'\0');
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
         LPCWSTR cwd = spec.startFolder.empty() ? nullptr : spec.startFolder.c_str();
-        // DEBUG_PROCESS so child processes are debugged too, as the original does.
-        if (!::CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, TRUE,
-                              DEBUG_PROCESS, nullptr, cwd, &si, &pi))
+        // DEBUG_PROCESS so child processes are debugged too, and handles are
+        // inherited, as the original does (sub_140012C54).
+        if (!::CreateProcessW(lc.application.empty() ? nullptr : lc.application.c_str(), cmdbuf.data(),
+                              nullptr, nullptr, TRUE, DEBUG_PROCESS, nullptr, cwd, &si, &pi))
         {
             ::PostMessageW(m_notify, WM_SPD_STATUS, static_cast<WPARAM>(SpdStatus::SPD_ERROR), static_cast<LPARAM>(::GetLastError()));
             return;
         }
         mainPid = pi.dwProcessId;
+        longAddr = isNativeTarget(pi.hProcess);
         ::CloseHandle(pi.hThread);
         ::CloseHandle(pi.hProcess);
     }
@@ -203,7 +245,7 @@ void Debugger::run(LaunchSpec spec)
     DEBUG_EVENT de{};
     for (;;)
     {
-        if (m_stopReq.load())
+        if (stop.stop_requested())
             break;
         if (!::WaitForDebugEvent(&de, 10))
             continue;
@@ -220,13 +262,13 @@ void Debugger::run(LaunchSpec spec)
             de.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT;
 
         HANDLE hProc = procHandles.count(de.dwProcessId) ? procHandles[de.dwProcessId] : nullptr;
-        DbgRow* row = nullptr;
+        std::optional<DbgRow> row;
         ULONGLONG loadBase = 0;
         HANDLE loadFile = nullptr;
 
         if (!isBreakpoint && de.dwDebugEventCode >= 1 && de.dwDebugEventCode <= 8)
         {
-            row = new DbgRow();
+            row.emplace();
             long long t = nowLL();
             row->timeKey = t;
             row->tid = de.dwThreadId;
@@ -239,7 +281,18 @@ void Debugger::run(LaunchSpec spec)
             {
             case EXCEPTION_DEBUG_EVENT:
                 addr = reinterpret_cast<ULONGLONG>(de.u.Exception.ExceptionRecord.ExceptionAddress);
-                row->cells[5] = L"Exception Code: " + hex8(de.u.Exception.ExceptionRecord.ExceptionCode);
+            {
+                // sub_1400024CC: "Exception Code: <code>", then with parameters
+                // ", Parameters: " and ", 0x%8.8x" per parameter (low 32 bits).
+                const EXCEPTION_RECORD& rec = de.u.Exception.ExceptionRecord;
+                row->cells[5] = L"Exception Code: " + hex8(rec.ExceptionCode);
+                if (rec.NumberParameters != 0)
+                {
+                    row->cells[5] += L", Parameters: ";
+                    for (DWORD i = 0; i < rec.NumberParameters && i < EXCEPTION_MAXIMUM_PARAMETERS; ++i)
+                        row->cells[5] += L", " + hex8(static_cast<DWORD>(rec.ExceptionInformation[i]));
+                }
+            }
                 break;
             case CREATE_THREAD_DEBUG_EVENT:
                 addr = reinterpret_cast<ULONGLONG>(de.u.CreateThread.lpStartAddress);
@@ -270,7 +323,7 @@ void Debugger::run(LaunchSpec spec)
             default:
                 break;
             }
-            row->cells[3] = fmtAddr(addr);
+            row->cells[3] = fmtAddr(addr, longAddr);
         }
         else if (de.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && de.u.LoadDll.hFile)
         {
@@ -291,7 +344,7 @@ void Debugger::run(LaunchSpec spec)
                 if (loadFile)
                     ::CloseHandle(loadFile);
             }
-            ::PostMessageW(m_notify, WM_SPD_EVENT, 0, reinterpret_cast<LPARAM>(row));
+            m_rows->Push(std::move(*row));
         }
 
         if (de.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT)

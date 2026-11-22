@@ -24,7 +24,7 @@
 #define IDC_TOOLBAR          0x102   // 258, matches the original CreateToolbarEx wID
 
 // ---- custom messages from the debug thread to the window ---------------
-#define WM_SPD_EVENT         (WM_APP + 1)   // lParam = heap DbgRow*
+#define WM_SPD_EVENT         (WM_APP + 1)   // rows are waiting in the frame's PostBatch, lParam unused
 #define WM_SPD_STATUS        (WM_APP + 2)   // wParam = SpdStatus, lParam = pid or error
 
 // Start New Process dialog controls (resource 114)

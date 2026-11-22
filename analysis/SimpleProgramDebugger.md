@@ -75,8 +75,9 @@ format in this tool.
 - `/stabular` -- UTF-16LE with a BOM, fixed-width columns. Empty input produces the
   BOM only.
 - `/shtml` and `/sverhtml` -- UTF-16LE with a BOM. The classic NirSoft
-  `border="1" cellpadding="5"` template with an HTML 3.2 doctype and a credit line
-  to nirsoft.net. The title and header is `Debug Events List`.
+  `border="1" cellpadding="5"` template with an HTML 3.2 doctype and a credit line,
+  to nirsoft.net in the original and to this repository in the rebuild since
+  2026-11-18 (see Recreation credit). The title and header is `Debug Events List`.
 - `/sxml` -- UTF-16LE with a BOM. `<?xml version="1.0" ?>`, root
   `debug_events_list`, each `<item>` with tag names slugged from the column titles.
 
@@ -93,10 +94,12 @@ encodings above are fixed.
 - Export switches, each taking a filename: `/stext /stab /stabular /shtml
   /sverhtml /sxml /scomma`.
 - `/RunAsAdmin` -- relaunch elevated.
-- `/deleteregkey` -- the recreation deletes the settings key for this one.
+- (Superseded 2026-11-22: the tool has no registry key. `/deleteregkey` deletes
+  `SimpleProgramDebugger.cfg`, see Fidelity and HRC pass.) `/deleteregkey` -- the
+  recreation deletes the settings key for this one.
 - `/savelangfile` -- present in the binary, not reconstructed.
 
-## Config -- `HKCU\Software\NirSoft\SimpleProgramDebugger`
+## Config -- (superseded 2026-11-22: `SimpleProgramDebugger.cfg`, not `HKCU\Software\NirSoft\SimpleProgramDebugger`)
 Value names recovered from the binary: `MarkOddEvenRows`, `ShowGridLines`,
 `SaveFilterIndex`, `ShowInfoTip`, `ListViewSortProcess`, `ScrollDownOnNewLine`,
 `NewProcess.ProcessPath`, `NewProcess.Params`, `NewProcess.StartFolder`,
@@ -122,7 +125,7 @@ Clean C++20 plus WTL under `src/SimpleProgramDebugger/`, x64 Unicode, output
 `SimpleProgramDebugger.exe`. Files -- `SimpleProgramDebugger.cpp` (WinMain and the
 CLI), `Debugger.cpp/.h` (the WaitForDebugEvent loop on a worker thread and the
 per-event column formatting), `DebugEvent.h` (the six precomputed cells plus sort
-keys), `Columns.h`, `Export.cpp/.h` (seven formats), `Config.h`, `RegKey.h`,
+keys), `Columns.h`, `Export.cpp/.h` (seven formats), `Config.h`,
 `MainFrame.h`, `Dialogs.h`, `resource.h`, `res/SimpleProgramDebugger.rc`. The
 debug thread posts each finished row to the window with a private message, the way
 the original posts to its window. The toolbar is built with
@@ -143,10 +146,12 @@ the correct path in its on-disk casing.
 
 ## Validation -- DONE
 - Debug and Release both build for **x64**.
-- **Export templates**: the recreation's headless `/stext /stab /stabular /shtml
-  /sverhtml /sxml /scomma` are **byte-for-byte identical** to the original's for the
-  empty data set, across all seven formats. This pins the structure, headers,
-  delimiters, encodings and BOM handling exactly.
+- **Export templates (framing only)**: the recreation's headless `/stext /stab
+  /stabular /shtml /sverhtml /sxml /scomma` are **byte-for-byte identical** to the
+  original's for the empty data set, across all seven formats. A headless run has no
+  events, so this pins only the frame of each format (encoding, BOM, header line,
+  HTML template, XML root), not any row. Rows are checked separately, see the
+  2026-11-22 section.
 - **Debug events**: a test program that loads a DLL, raises a caught exception and
   calls `OutputDebugString` (both wide and ANSI) was debugged under the original
   and the rebuild, and both list views were read back. After normalizing the
@@ -160,8 +165,9 @@ the correct path in its on-disk casing.
   originals. It passes.
 - **GUI**: launches, debugs the test program through the WaitForDebugEvent loop,
   shows the six columns in order, and the toolbar shows colour icons on a light
-  flat bar rather than a dark box. Screenshot at
-  `analysis/SimpleProgramDebugger-gui.png`.
+  flat bar rather than a dark box. Measured 2026-11-22 with `tests\gui\ui-loop.ps1`
+  on quietrun's hidden desktop, config cleared: original and rebuild 1920 x 1023,
+  show 1, toolbar empty area 240,240,240 in dark mode.
 - **Launch geometry**: with the config cleared, the original and the rebuild both
   create a `CW_USEDEFAULT` window of the same size (1920x1023 on this display) with
   the same show state (SW_SHOWNORMAL). The positions differ only by the system
@@ -178,8 +184,9 @@ the correct path in its on-disk casing.
 - The Exception popup dialog (resource 107, a register and stack dump) is kept in
   the resources but not wired, since it is a secondary prompt rather than part of
   the event logging and export core.
-- Exception parameters (the 1602 label) are not reproduced in detail. The common
-  case shows only the exception code.
+- (Superseded 2026-11-22: exception parameters and the WOW64 address form are now
+  reproduced, see that section.) Exception parameters (the 1602 label) are not
+  reproduced in detail. The common case shows only the exception code.
 - The tray icon, Start As Hidden and Sort On Every Update options are carried in
   the settings and partly wired. `/savelangfile` is not reconstructed and
   `/RunAsAdmin` relaunches through `ShellExecute` runas.
@@ -206,5 +213,99 @@ removes the .cfg file. Two C style casts in the entry point and the frame became
 Rebuild and re-validation. Debug and Release x64 rebuilt clean with v143. A launch and close
 round trip confirmed the .cfg carries the original value names including ListViewSortProcess,
 with the Columns blob byte identical to the original and no registry key created. The /scomma,
-/stab, /sxml and /shtml exports are byte identical to the original. The ToolbarWindow32 empty
+/stab, /sxml and /shtml exports are byte identical to the original (headless, so framing only). The ToolbarWindow32 empty
 area reads 240,240,240 and the window resolves to 1920 by 1023 with showCmd normal.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line with a link
+to this repository. HTML rows in the validation tables above predate that commit and no
+longer match byte for byte. The regress cases normalise that one link. The text, tab,
+tabular, comma and XML formats are unaffected. This tool has no registry key, its
+settings are in `SimpleProgramDebugger.cfg`.
+
+## Review fix pass (2026-11-22)
+
+Rows S-L17, Q-M13, Q-M16, S-M5, N-M7, D-H2, D-M6, 1A-L4, S-M7, S-L9, T-H5, T-M9, B-M3,
+B-L12, B-L8, 1B-L1, A-H1, D-H1 and D-M11 of the review.
+
+What IDA and a run of the original showed (`sub_140012C54` the loop, `sub_140012A34`
+the record, `sub_1400024CC` the columns, `sub_14001193C` the config writer):
+
+- Only `EXCEPTION_BREAKPOINT` is continued with `DBG_CONTINUE`. A WOW64 debuggee's
+  `STATUS_WX86_BREAKPOINT` (0x4000001F) is continued with `DBG_EXCEPTION_NOT_HANDLED`
+  and listed as an exception, and the debuggee runs on: under the original a 32-bit
+  `cmd.exe /c echo ok>marker.txt& exit 7` wrote its marker and exited with 7. The
+  rebuild does the same, so Q-M16 is disputed and left as the original has it.
+- A debug-string event is continued with `DBG_EXCEPTION_NOT_HANDLED` too, so
+  `OutputDebugString` falls back through its other paths and one wide string is listed
+  two or three times, an ANSI one once or twice. The rebuild matches this.
+- The launch passes `"%s" %s` with parameters and the bare path without them, with
+  `bInheritHandles` TRUE and no application name.
+- A WOW64 target's addresses print as `0x%8.8x`, a native one's as `%8.8x`%8.8x`. An
+  exception with parameters reads `Exception Code: 0x...`, then `, Parameters: ` and
+  `, 0x%8.8x` for each parameter.
+- The worker keeps the last 256 raw events in a ring and posts a pointer into it, and
+  the UI thread resolves Load DLL and Unload Dll file names when it handles the
+  message. A DLL freed at once can therefore show no name, and a flood can overwrite a
+  slot before the UI reads it.
+- A first run writes `ScrollDownOnNewLine=0` and `SaveFilterIndex=0`, the keys in the
+  order `Config.h` now uses, and a string value holding a double quote wrapped in quotes.
+
+Code:
+- **Event hand-off (N-M7, Q-M17, B-L8).** The debug thread is a `std::jthread` with a
+  stop token. Rows go into a `rews::PostBatch<DbgRow>` owned by the frame, one wake-up
+  per batch, and the frame drains it at most every 100 ms: one sort, one count update,
+  one scroll per drain, and an invalidate after a re-sort. 20,000 debug strings
+  (60,000 events) reach the window in 24 to 130 wake-ups. Nothing is dropped and no
+  raw `new` crosses `PostMessage`.
+- **Launch (S-M5, S-L17).** `BuildLaunchCommand` always quotes the image path and
+  passes a path that names a folder as `lpApplicationName`. A bare name keeps the
+  normal search. Handles are still inherited, as in the original. The environment
+  expansion is used only when it fits its zeroed buffer.
+- **Fidelity restored.** WOW64 address form and exception parameters as above. The
+  config defaults, key order and quote wrapping match the original's file.
+- **Exports (Q-M13, S-L10, S-M7).** `WriteReport` and the new `WriteReportTo` write
+  through `rews::WriteAll` and report any failed write. HTML and XML escaping use
+  `rews::EscapeHtml` and `rews::EscapeXml` with the original's rule (`&`, `<`, `>`),
+  and XML drops C0 controls except tab, CR and LF. `CsvField` is `rews::CsvField`, no
+  formula prefix (S-L9 by design). The HTML report opened from the menu is made with
+  `rews::CreateTempReportNamed(L"report.html")`.
+- `CopyToClipboard` is `rews::CopyTextToClipboard` (1A-L4). `wsprintfW` and the
+  fixed-buffer `swprintf` of the title and error box are `rews::FormatW` (B-M3).
+  A Find dialog that fails to open is deleted (B-L12). The dead `RegKey.h` and its
+  project entry are gone (1B-L1). `Config.h` reads and writes through `cfgini` at any
+  value length (A-H1). `resolveModule` no longer accepts a module path the buffer cut.
+
+Deliberate deviation (2026-11-22, S-M5): with no parameters the debuggee's command line
+is the quoted path, where the original passes it bare. With a path such as
+`C:\x\debug ee\t.exe` and a `C:\x\debug.exe` present the original starts `debug.exe`.
+The rebuild starts the path it was given (integration case: exit 7 against the
+original's 99).
+
+Deliberate deviation (2026-11-22, S-L10): a C0 control character other than tab, CR and
+LF in a cell, for example inside a debug string, is left out of the XML report, so the
+file stays well-formed. The original writes it raw.
+
+Deliberate deviation, recorded 2026-11-22: Unload Dll shows the path cached at the Load
+DLL event, and Load DLL resolves its path on the debug thread. The original resolves
+both on its UI thread later, so for a DLL freed at once it may show no name.
+
+Validation (all through quietrun on the hidden desktop, no dialog, no timeout, every
+debuggee a Windows-subsystem exe or `SysWOW64\rundll32.exe`, so no console):
+- `tests\SimpleProgramDebuggerTests`: Debug, Release and Asan x64 pass, Analyze builds.
+  Real sessions on a native debuggee (debug strings, a handled 0xE0001234, the hid.dll
+  load and unload, exit 7), a WOW64 one (breakpoint row, short addresses), a flood of
+  20,000 strings and a missing path. Export rows against the layouts above, the
+  hostile sentinels (no raw markup in HTML or XML, strict XML parse, no C0 left),
+  failed writes reported, launch command cases, and the config fixture
+  `tests\fixtures\cfg\SimpleProgramDebugger_original.cfg` written by the original with
+  invented values, loaded and saved back byte for byte.
+- `tests\SimpleProgramDebuggerTests\integration.ps1`: original and rebuild debug the
+  same debuggee, the stable rows of the original all appear in the rebuild's in
+  order, both list the WOW64 breakpoint and print 0x%8.8x addresses, and the spaced
+  path case shows the S-M5 deviation.
+- `tests\regress.ps1 -Tool SimpleProgramDebugger`: the seven headless exports match
+  the original (framing only, the HTML link normalised).
+- `tests\gui\ui-loop.ps1 -Case simpleprogramdebugger`: 1920 x 1023, show 1, toolbar
+  240,240,240 on both sides.

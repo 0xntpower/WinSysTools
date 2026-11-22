@@ -9,8 +9,10 @@
 // template with a credit line to the project. The XML root is debug_events_list.
 #include "Export.h"
 #include "Columns.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 #include <windows.h>
-#include <fstream>
 #include <algorithm>
 
 namespace
@@ -19,35 +21,22 @@ namespace
     const wchar_t* kHomePage = L"https://github.com/0xntpower/WinSysTools";
     const wchar_t* kProduct = L"SimpleProgramDebugger";
 
-    std::wstring esc(const std::wstring& s)
-    {
-        std::wstring out;
-        out.reserve(s.size());
-        for (wchar_t c : s)
-            switch (c)
-            {
-            case L'&': out += L"&amp;"; break;
-            case L'<': out += L"&lt;"; break;
-            case L'>': out += L"&gt;"; break;
-            default:   out += c; break;
-            }
-        return out;
-    }
-
+    // The original escapes & < > and leaves quotes alone in HTML and XML.
     std::wstring htmlCell(const std::wstring& raw)
     {
-        std::wstring e = esc(raw);
+        std::wstring e = rews::EscapeHtml(raw, rews::Quotes::Keep);
         return e.empty() ? std::wstring(L"&nbsp;") : e;
     }
 
-    std::wstring csvField(const std::wstring& s)
+    // A debug string can hold any character. XML 1.0 has no C0 controls but tab,
+    // CR and LF, so those are dropped and the file stays well-formed (S-L10).
+    std::wstring xmlText(const std::wstring& raw)
     {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos) return s;
-        std::wstring out = L"\"";
-        for (wchar_t c : s) { if (c == L'"') out += L'"'; out += c; }
-        out += L'"';
-        return out;
+        return rews::EscapeXml(raw, rews::Quotes::Keep, rews::Controls::DropC0);
     }
+
+    // The original's rule, no formula prefix (S-L9, lead decision).
+    std::wstring csvField(const std::wstring& s) { return rews::CsvField(s); }
 
     std::wstring slug(const std::wstring& title)
     {
@@ -194,7 +183,7 @@ std::wstring BuildReport(const std::vector<DbgRow>& items,
             for (int c : columns)
             {
                 std::wstring tag = slug(kColumns[c].title);
-                out += L"<" + tag + L">" + esc(it.column(c)) + L"</" + tag + L">\r\n";
+                out += L"<" + tag + L">" + xmlText(it.column(c)) + L"</" + tag + L">\r\n";
             }
             out += L"</item>\r\n";
         }
@@ -206,31 +195,35 @@ std::wstring BuildReport(const std::vector<DbgRow>& items,
     return out;
 }
 
+bool WriteReportTo(HANDLE file,
+                   const std::vector<DbgRow>& items,
+                   const std::vector<int>& columns,
+                   ExportFormat format,
+                   const ExportOptions& opt)
+{
+    std::wstring body = BuildReport(items, columns, format, opt);
+    if (format == ExportFormat::Csv)
+    {
+        // UTF-8, no BOM.
+        const std::string u8 = toUtf8(body);
+        return rews::WriteAll(file, u8);
+    }
+    // UTF-16LE with a BOM. Every byte is checked, so a full disk is reported (Q-M13).
+    static const unsigned char bom[2] = { 0xFF, 0xFE };
+    return rews::WriteAll(file, bom, sizeof(bom)) &&
+           rews::WriteAll(file, body.data(), body.size() * sizeof(wchar_t));
+}
+
 bool WriteReport(const std::wstring& path,
                  const std::vector<DbgRow>& items,
                  const std::vector<int>& columns,
                  ExportFormat format,
                  const ExportOptions& opt)
 {
-    std::wstring body = BuildReport(items, columns, format, opt);
-    std::ofstream f(path, std::ios::binary);
+    const rews::UniqueFile f(::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!f) return false;
-
-    if (format == ExportFormat::Csv)
-    {
-        // UTF-8, no BOM.
-        std::string u8 = toUtf8(body);
-        f.write(u8.data(), static_cast<std::streamsize>(u8.size()));
-    }
-    else
-    {
-        // UTF-16LE with a BOM.
-        static const unsigned char bom[2] = { 0xFF, 0xFE };
-        f.write(reinterpret_cast<const char*>(bom), 2);
-        f.write(reinterpret_cast<const char*>(body.data()),
-                static_cast<std::streamsize>(body.size() * sizeof(wchar_t)));
-    }
-    return f.good();
+    return WriteReportTo(f.get(), items, columns, format, opt);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

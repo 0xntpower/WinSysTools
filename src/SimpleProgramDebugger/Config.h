@@ -7,8 +7,15 @@
 // The Columns blob is an array of (WORD width, WORD columnIndex) in display order, and the
 // binary blobs WinPos and Columns are kept as hex strings the way the shared config
 // layer encodes them.
+//
+// The original's defaults, read from the file it writes on a first run:
+// ScrollDownOnNewLine 0, SaveFilterIndex 0, ShowInfoTip 1, AddExportHeaderLine 1,
+// everything else 0. It writes the keys in the order save() uses, and a string
+// value that holds a double quote is written wrapped in quotes (sub_14001193C), so
+// GetPrivateProfileString gives the value back unchanged.
 #pragma once
 #include "Columns.h"
+#include "../common/CfgIni.h"
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -20,13 +27,13 @@ struct Config
     bool showGridLines = false;
     bool showInfoTip = true;
     bool listViewSortProcess = false;  // carried for config fidelity, original default 0
-    bool scrollDownOnNewLine = true;
+    bool scrollDownOnNewLine = false;
     bool sortOnEveryUpdate = false;
     bool addExportHeaderLine = true;
     bool trayIcon = false;
     bool startAsHidden = false;
 
-    int  saveFilterIndex = 1;
+    int  saveFilterIndex = 0;
 
     std::wstring newProcessPath;
     std::wstring newProcessParams;
@@ -46,15 +53,8 @@ struct Config
 
     Config() { resetColumns(); }
 
-    [[nodiscard]] static std::wstring DefaultPath()
-    {
-        wchar_t exe[MAX_PATH]{};
-        ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring p = exe;
-        size_t dot = p.rfind(L'.');
-        if (dot != std::wstring::npos) p.resize(dot);
-        return p + L".cfg";
-    }
+    // <exe path without extension>.cfg, at any path length.
+    [[nodiscard]] static std::wstring DefaultPath() { return cfgini::DefaultPath(); }
 
     void resetColumns()
     {
@@ -66,13 +66,8 @@ struct Config
     void load()
     {
         if (path.empty()) path = DefaultPath();
-        const wchar_t* f = path.c_str();
-        auto gi = [&](const wchar_t* n, int def) { return static_cast<int>(::GetPrivateProfileIntW(L"General", n, def, f)); };
-        auto gs = [&](const wchar_t* n) {
-            wchar_t buf[1024]{};
-            ::GetPrivateProfileStringW(L"General", n, L"", buf, 1024, f);
-            return std::wstring(buf);
-        };
+        auto gi = [&](const wchar_t* n, int def) { return cfgini::GetInt(path, n, def); };
+        auto gs = [&](const wchar_t* n) { return cfgini::GetStr(path, n); };
 
         markOddEvenRows     = gi(L"MarkOddEvenRows", markOddEvenRows) != 0;
         showGridLines       = gi(L"ShowGridLines", showGridLines) != 0;
@@ -109,34 +104,30 @@ struct Config
     void save() const
     {
         const std::wstring p = path.empty() ? DefaultPath() : path;
-        const wchar_t* f = p.c_str();
-        auto si = [&](const wchar_t* n, int v) {
-            wchar_t b[16]{};
-            swprintf(b, 16, L"%d", v);
-            ::WritePrivateProfileStringW(L"General", n, b, f);
-        };
+        auto si = [&](const wchar_t* n, int v) { cfgini::PutInt(p, n, v); };
+        // sub_14001193C: a value holding a double quote is written wrapped in quotes.
         auto ss = [&](const wchar_t* n, const std::wstring& v) {
-            ::WritePrivateProfileStringW(L"General", n, v.c_str(), f);
+            cfgini::PutStr(p, n, v.find(L'"') != std::wstring::npos ? L"\"" + v + L"\"" : v);
         };
 
+        // The original's order (its first-run file), so a new file matches it byte for byte.
         si(L"MarkOddEvenRows", markOddEvenRows);
         si(L"ShowGridLines", showGridLines);
+        si(L"SaveFilterIndex", saveFilterIndex);
         si(L"ShowInfoTip", showInfoTip);
         si(L"ListViewSortProcess", listViewSortProcess);
         si(L"ScrollDownOnNewLine", scrollDownOnNewLine);
-        si(L"SortOnEveryUpdate", sortOnEveryUpdate);
-        si(L"AddExportHeaderLine", addExportHeaderLine);
-        si(L"TrayIcon", trayIcon);
-        si(L"StartAsHidden", startAsHidden);
-        si(L"SaveFilterIndex", saveFilterIndex);
         ss(L"NewProcess.ProcessPath", newProcessPath);
         ss(L"NewProcess.Params", newProcessParams);
         ss(L"NewProcess.StartFolder", newProcessStartFolder);
-        si(L"Sort", encodedSort());
-
-        ss(L"Columns", saveColumns());
+        si(L"SortOnEveryUpdate", sortOnEveryUpdate);
+        si(L"TrayIcon", trayIcon);
+        si(L"StartAsHidden", startAsHidden);
+        si(L"AddExportHeaderLine", addExportHeaderLine);
         if (havePlacement)
-            ss(L"WinPos", toHex(&placement, sizeof(placement)));
+            cfgini::PutStr(p, L"WinPos", toHex(&placement, sizeof(placement)));
+        cfgini::PutStr(p, L"Columns", saveColumns());
+        si(L"Sort", encodedSort());
     }
 
     void deleteConfig() const
