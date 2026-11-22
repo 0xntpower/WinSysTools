@@ -165,6 +165,39 @@ typedef struct { ULONG ulVersion; ULONG ulFlags; } MAPIINIT_0, *LPMAPIINIT_0;
 #define TBL_ALL_COLUMNS   0x00000001
 #define MAPI_W_ERRORS_RETURNED ((SCODE)0x00040380L)
 
+// ---- restrictions (mapidefs.h), only the property comparison the scan uses --
+#define PR_HASATTACH  PROP_TAG(PT_BOOLEAN, 0x0E1B)
+#define RES_PROPERTY  0x00000004
+#define RELOP_EQ      4
+
+struct SPropertyRestriction
+{
+    ULONG        relop;
+    ULONG        ulPropTag;
+    LPSPropValue lpProp;
+};
+
+// The union is sized by its largest member, SCommentRestriction, which the
+// placeholder keeps so the layout matches mapidefs.h.
+struct SRestriction
+{
+    ULONG rt;
+    union
+    {
+        SPropertyRestriction resProperty;
+        struct
+        {
+            ULONG        cValues;
+            void*        lpRes;
+            LPSPropValue lpProp;
+        } resComment;
+    } res;
+};
+typedef SRestriction* LPSRestriction;
+#ifdef _WIN64
+static_assert(sizeof(SRestriction) == 32, "SRestriction must match mapidefs.h on x64");
+#endif
+
 // ---- interfaces (only the slots the scanner needs carry real signatures) --
 struct IMAPITable;
 struct IAttach;
@@ -199,7 +232,7 @@ struct IMAPITable : public IUnknown
     virtual HRESULT STDMETHODCALLTYPE SeekRowApprox() = 0;
     virtual HRESULT STDMETHODCALLTYPE QueryPosition() = 0;
     virtual HRESULT STDMETHODCALLTYPE FindRow() = 0;
-    virtual HRESULT STDMETHODCALLTYPE Restrict() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Restrict(LPSRestriction lpRestriction, ULONG ulFlags) = 0;
     virtual HRESULT STDMETHODCALLTYPE CreateBookmark() = 0;
     virtual HRESULT STDMETHODCALLTYPE FreeBookmark() = 0;
     virtual HRESULT STDMETHODCALLTYPE SortTable() = 0;
@@ -219,7 +252,7 @@ struct IMAPITable : public IUnknown
     virtual HRESULT STDMETHODCALLTYPE SaveChanges(ULONG ulFlags) = 0; \
     virtual HRESULT STDMETHODCALLTYPE GetProps(LPSPropTagArray lpPropTagArray, ULONG ulFlags, ULONG* lpcValues, LPSPropValue* lppPropArray) = 0; \
     virtual HRESULT STDMETHODCALLTYPE GetPropList() = 0; \
-    virtual HRESULT STDMETHODCALLTYPE OpenProperty() = 0; \
+    virtual HRESULT STDMETHODCALLTYPE OpenProperty(ULONG ulPropTag, LPCIID lpiid, ULONG ulInterfaceOptions, ULONG ulFlags, LPUNKNOWN* lppUnk) = 0; \
     virtual HRESULT STDMETHODCALLTYPE SetProps() = 0; \
     virtual HRESULT STDMETHODCALLTYPE DeleteProps() = 0; \
     virtual HRESULT STDMETHODCALLTYPE CopyTo() = 0; \

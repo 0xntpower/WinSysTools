@@ -7,8 +7,10 @@
 #include "Export.h"
 #include "Columns.h"
 #include <windows.h>
-#include <fstream>
 #include <algorithm>
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 
 namespace
 {
@@ -17,28 +19,22 @@ namespace
     const wchar_t* kProduct = L"OutlookAttachView";
     const wchar_t* kHomePage = L"https://github.com/0xntpower/WinSysTools";
 
+    // Element content: & < > only, as the original escapes it.
     std::wstring esc(const std::wstring& s)
     {
-        std::wstring out;
-        out.reserve(s.size());
-        for (wchar_t c : s)
-            switch (c)
-            {
-            case L'&': out += L"&amp;"; break;
-            case L'<': out += L"&lt;"; break;
-            case L'>': out += L"&gt;"; break;
-            default:   out += c; break;
-            }
-        return out;
+        return rews::EscapeHtml(s, rews::Quotes::Keep);
+    }
+
+    // XML 1.0 cannot hold C0 controls other than tab, CR and LF, so XML cells drop
+    // them (S-L10, lead decision). HTML keeps them, as the original does.
+    std::wstring xmlEsc(const std::wstring& s)
+    {
+        return rews::EscapeXml(s, rews::Quotes::Keep, rews::Controls::DropC0);
     }
 
     std::wstring csvField(const std::wstring& s)
     {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos) return s;
-        std::wstring out = L"\"";
-        for (wchar_t c : s) { if (c == L'"') out += L'"'; out += c; }
-        out += L'"';
-        return out;
+        return rews::CsvField(s);
     }
 
     // Slug a title the way the original does: lower-case and replace space,
@@ -57,11 +53,44 @@ namespace
 
     std::string toMulti(const std::wstring& w, UINT cp)
     {
-        if (w.empty()) return {};
-        int n = ::WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
+        return rews::ToAnsi(w, cp, rews::AnsiMapping::BestFit);
+    }
+
+    // The ANSI encoding narrows the whole report at the end. A cell is passed through
+    // the code page first, so whatever best fit turns into markup (a fullwidth
+    // less-than sign becomes '<') is already there when the escaper runs (S-M16).
+    // Every other character comes out as the same byte as before.
+    std::wstring viaAnsi(const std::wstring& w)
+    {
+        const std::string a = toMulti(w, CP_ACP);
+        if (a.empty()) return {};
+        const int n = ::MultiByteToWideChar(CP_ACP, 0, a.data(), static_cast<int>(a.size()), nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        if (::MultiByteToWideChar(CP_ACP, 0, a.data(), static_cast<int>(a.size()), out.data(), n) != n) return {};
         return out;
+    }
+
+    // The bytes of a report in its encoding: an explicit SaveFileEncoding, otherwise
+    // CSV is UTF-8 with a BOM and every other format UTF-16LE with a BOM.
+    std::string EncodeReport(const std::vector<AttachRecord>& items, const std::vector<int>& columns,
+                             ExportFormat format, const ExportOptions& opt)
+    {
+        int enc = opt.encoding;
+        if (enc == 0) enc = (format == ExportFormat::Csv) ? 3 : 2;
+        if (enc == 2) // UTF-16LE + BOM
+        {
+            const std::wstring body = BuildReport(items, columns, format, opt);
+            std::string out("\xFF\xFE", 2);
+            out.append(reinterpret_cast<const char*>(body.data()), body.size() * sizeof(wchar_t));
+            return out;
+        }
+        if (enc == 3) // UTF-8 + BOM
+            return std::string("\xEF\xBB\xBF", 3) + toMulti(BuildReport(items, columns, format, opt), CP_UTF8);
+        std::vector<AttachRecord> mapped = items; // ANSI
+        for (AttachRecord& r : mapped)
+            for (std::wstring& cell : r.cells) cell = viaAnsi(cell);
+        return toMulti(BuildReport(mapped, columns, format, opt), CP_ACP);
     }
 }
 
@@ -195,7 +224,7 @@ std::wstring BuildReport(const std::vector<AttachRecord>& items,
             for (int c : columns)
             {
                 std::wstring tag = slug(kColumns[c].title);
-                out += L"<" + tag + L">" + esc(it.column(c)) + L"</" + tag + L">\r\n";
+                out += L"<" + tag + L">" + xmlEsc(it.column(c)) + L"</" + tag + L">\r\n";
             }
             out += L"</item>\r\n";
         }
@@ -213,35 +242,20 @@ bool WriteReport(const std::wstring& path,
                  ExportFormat format,
                  const ExportOptions& opt)
 {
-    std::wstring body = BuildReport(items, columns, format, opt);
-    std::ofstream f(path, std::ios::binary);
+    // CreateFile and a checked WriteFile (Q-M13), so GetLastError says why a save failed.
+    const rews::UniqueFile f{::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (!f) return false;
+    return WriteReport(f.get(), items, columns, format, opt);
+}
 
-    // Pick the encoding: honour an explicit SaveFileEncoding, otherwise CSV is
-    // UTF-8 with a BOM and every other format is UTF-16LE with a BOM.
-    int enc = opt.encoding;
-    if (enc == 0) enc = (format == ExportFormat::Csv) ? 3 : 2;
-
-    if (enc == 2)  // UTF-16LE + BOM
-    {
-        static const unsigned char bom[2] = { 0xFF, 0xFE };
-        f.write(reinterpret_cast<const char*>(bom), 2);
-        f.write(reinterpret_cast<const char*>(body.data()),
-                static_cast<std::streamsize>(body.size() * sizeof(wchar_t)));
-    }
-    else if (enc == 3)  // UTF-8 + BOM
-    {
-        static const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
-        f.write(reinterpret_cast<const char*>(bom), 3);
-        std::string u8 = toMulti(body, CP_UTF8);
-        f.write(u8.data(), static_cast<std::streamsize>(u8.size()));
-    }
-    else  // ANSI
-    {
-        std::string a = toMulti(body, CP_ACP);
-        f.write(a.data(), static_cast<std::streamsize>(a.size()));
-    }
-    return f.good();
+bool WriteReport(void* file,
+                 const std::vector<AttachRecord>& items,
+                 const std::vector<int>& columns,
+                 ExportFormat format,
+                 const ExportOptions& opt)
+{
+    return rews::WriteAll(static_cast<HANDLE>(file), EncodeReport(items, columns, format, opt));
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

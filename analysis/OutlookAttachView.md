@@ -92,7 +92,7 @@ template that the newer tools use.
 - `/scomma` -- UTF-8 with a BOM. Optional header line. Comma-separated, no trailing comma, a field is quoted when it holds a comma, quote or line break, and an inner quote is doubled. Logic from `sub_14000F9B0`.
 - `/stext` -- UTF-16LE with a BOM. Each record wrapped in a 50-character rule, field name left-justified to a minimum width then a colon and a space.
 - `/stab` and `/stabular` -- UTF-16LE with a BOM, tab-separated and fixed-width.
-- `/shtml` and `/sverhtml` -- UTF-16LE with a BOM. `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">`, then `<html><head><title>Outlook Attachments</title></head>` and `<body> <h3>Outlook Attachments</h3>`, a `Created by using` credit line to nirsoft.net, and a `<table border="1" cellpadding="5">` with `<th width="N">` header cells and `<td bgcolor=#FFFFFF nowrap>` data cells. Templates from `sub_1400042C0`, `sub_140010630`, `sub_14000FEFC` and `sub_1400100C8`.
+- `/shtml` and `/sverhtml` -- UTF-16LE with a BOM. `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">`, then `<html><head><title>Outlook Attachments</title></head>` and `<body> <h3>Outlook Attachments</h3>`, a `Created by using` credit line to nirsoft.net in the original (this repository in the recreation, see Recreation credit), and a `<table border="1" cellpadding="5">` with `<th width="N">` header cells and `<td bgcolor=#FFFFFF nowrap>` data cells. Templates from `sub_1400042C0`, `sub_140010630`, `sub_14000FEFC` and `sub_1400100C8`.
 - `/sxml` -- UTF-16LE with a BOM. `<?xml version="1.0" ?>`, a root tag slugged from the report title (`outlook_attachments`), and each `<item>` with column tags slugged by `sub_14000F614` (lower-case, spaces and slashes and parentheses replaced with an underscore).
 
 The `SaveFileEncoding` option forces ANSI, UTF-16 or UTF-8 for every format. When
@@ -143,17 +143,20 @@ captures were cropped to the top strip with an empty list.
 
 ## Deviations
 - The Mailbox Scan Options window (dialog 1100) and its full filter set are carried in the config but not shown. The recreation scans straight away rather than prompting. The scan still honours Show Inline Attachments, Show Time In GMT and File Size Unit.
-- The attachment extract via PR_ATTACH_DATA_BIN works for by-value attachments. A very large attachment that MAPI exposes only as a stream is a known ceiling of the GetProps-based read.
+- The attachment extract via PR_ATTACH_DATA_BIN works for by-value attachments. A very large attachment that MAPI exposes only as a stream is a known ceiling of the GetProps-based read. Superseded 2026-11-22: the save now streams PR_ATTACH_DATA_BIN through OpenProperty and IStream (see Review fix pass).
+- Superseded 2026-11-18 (D-M6): the "clean INI" bullet below no longer holds, see "This supersedes the earlier Deviations note" at the end of the Fidelity and HRC pass.
 - The extract command-line switches, the language-file dump, the preview pane, Quick Filter, the tray icon and custom fonts are carried in the settings and the menus but only partially wired.
 - The config file layout is a clean INI with the original value names rather than the original's exact binary blob structure for some values. The value names and semantics match.
 - The recreation uses a stable sort. The original uses `qsort`, which is not stable, so rows that share a sort key can appear in a different relative order.
 
-## Status -- DONE, validated offline
+## Status -- DONE, validated offline (framing only)
+
+No populated export was ever compared with the original's: there is no Outlook profile on the review machine, so both sides list no attachment. What follows checks the build, the window and the empty exports.
 - Debug and Release both build for **x64** with 0 errors. Release carries the full mitigation and optimization set from `Directory.Build.targets` (Control Flow Guard, CET, EH continuation metadata, high-entropy ASLR, System32-only dependent loading, full optimization, static CRT). The only Release warnings are the benign `/Ob2` to `/Ob3` override that every tool in the tree gets from the shared targets.
-- Launch opens the window and reports that no Outlook profile was found, then shows an empty list, with no crash. Screenshot at `analysis/OutlookAttachView-rebuild.png` (title, the File Edit View Options Help menu, the light toolbar with colour icons, and the correct columns).
+- Launch opens the window and reports that no Outlook profile was found, then shows an empty list, with no crash, with the title, the File Edit View Options Help menu, the light toolbar with colour icons and the correct columns. The screenshot this line used to name was never committed.
 - Launch geometry -- both the original and the rebuild open at **1920 by 1023** with showCmd 1 (config cleared on both). The size matches, the top-left differs only by the non-deterministic CW_USEDEFAULT cascade offset.
 - Light toolbar -- the `ToolbarWindow32` child's empty area reads **240,240,240** on the rebuild, the same as the original, so the de-themed bar is light.
-- `/s*` export format -- validated structurally against the binary's own format-string templates with synthetic records (no mail). CSV quoting, the HTML 3.2 bgcolor table, the vertical HTML, and the XML slug tags all match. BOMs confirmed -- CSV is `EF BB BF` (UTF-8), XML and HTML are `FF FE` (UTF-16LE).
+- `/s*` export format (framing only) -- validated structurally against the binary's own format-string templates with synthetic records (no mail). CSV quoting, the HTML 3.2 bgcolor table, the vertical HTML, and the XML slug tags all match. BOMs confirmed -- CSV is `EF BB BF` (UTF-8), XML and HTML are `FF FE` (UTF-16LE).
 - Mailbox enumeration was validated as a code path only, with no real mail accessed.
 
 ## Runtime validation
@@ -267,3 +270,33 @@ Validated with a harness that compiles `MapiScanner.cpp` and runs 14 hostile nam
 ## Runtime DLL search restricted (2026-11-22)
 
 `wWinMain` now calls `HardenDllSearch()` from `common/DllSearch.h` first, so the bare-name `mapi32.dll` load searches System32 only, never the exe folder, the current directory or PATH. No visible change on a normal system.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line and moved the registry root to `HKCU\Software\0xntpower\OutlookAttachView`. HTML rows in the validation tables above predate that commit and no longer match byte for byte. The text, tab, tabular, comma and XML formats are unaffected. The settings live in `OutlookAttachView.cfg`.
+
+## Review fix pass (2026-11-22)
+
+Evidence from the original in IDA (scratch copy): `sub_14001ECF4` (the folder walk), the imports and the UTF-16 string table.
+
+- N-H2, the contents table. The original restricts each folder's contents table to `PR_HASATTACH` equal to TRUE (`RES_PROPERTY`, `RELOP_EQ`, columns `PR_ENTRYID` and `PR_HASATTACH`) and opens only those messages. The recreation opened every message. It now applies the same restriction and skips a row whose `PR_HASATTACH` is false, so mail the original never lists (an inline-only message with the flag unset) is not listed here either. `MapiMin.h` gained `SRestriction` (32 bytes on x64, asserted) and the real `IMAPITable::Restrict` signature.
+- N-H2, the rest. Each message's attachment table is read first, so a message whose attachments are all filtered out costs no GetProps, recipient table or header parse. Show Time In GMT reformats the two time cells from the stored times (`FormatAttachTime`) and Show Inline Attachments filters the rows already read, where both used to scan the whole mailbox again. Not done: scanning on a worker thread. The original has no worker either, it pumps messages during the scan on the UI thread (`PeekMessageW`) and stops on a flag, and the trigger for that flag was not recovered, so no stop command was added.
+- Q-M4. `MapiApi` owns the module and the initialisation: `MAPIUninitialize` runs only after a successful `MAPIInitialize`, and the module is freed on every path, including a partial load. The save and delete session no longer uninitialises after a failed init.
+- Q-M5. Every MAPI interface is held in `ATL::CComPtr` (the manual `Release` calls are gone), and Copy Selected Files streams `PR_ATTACH_DATA_BIN` through `OpenProperty` and `IStream` in 64 KiB pieces into the file with `rews::WriteAll`, so a large attachment is no longer read into memory whole.
+- T-H3. `safeLeaf` and `createUnique` moved unchanged into `SafeName.h` (`oav::SafeLeaf`, `oav::CreateUnique`) so the test project can use them. The planted-DLL case (`tests\OutlookAttachViewTests\integration.ps1`) plants a marker `mapi32.dll` beside the tool and runs `/scomma`: the rebuild passes, and the original is caught (the planted file was mapped).
+- S-M16. With the ANSI encoding, the whole report was narrowed after escaping, so best fit could turn a fullwidth less-than sign into a raw `<`. Each cell now passes through the code page first. XML cells drop C0 controls other than tab, CR and LF (S-L10, lead decision).
+- Q-M13. `WriteReport` uses CreateFileW and `rews::WriteAll`. A failed save shows the original's `Error %d: %s` box (its string table holds it), where the recreation was silent.
+- S-M7 and 1A-L4. The HTML report comes from `rews::CreateTempReport(L"oav", L".html")`, link-safe, copy goes through `rews::CopyTextToClipboard`. B-L12: the find dialog is handed over only after `Create` succeeds. B-L5: the folder picker's id list is freed with `CoTaskMemFree`. B-L2: COM is set up through `rews::ComInit` (STA, as the original's `CoInitialize`). B-M3: the status text and the byte count go through `rews::FormatW`.
+
+Validation:
+- `/scomma`, `/sxml` and `/shtml` of Release x64 before and after: byte-identical (3, 144 and 1914 bytes, no profile, so no rows). The original, run the same way through quietrun, raised Outlook's "You need to create a Microsoft Outlook profile" box (dismissed on the hidden desktop) and wrote nothing. The recreation never shows that box because it logs on without `MAPI_LOGON_UI`.
+- `tests\OutlookAttachViewTests`, 150 checks in Debug, Release, Asan and the Analyze build: 17 hostile names, the property that each lands in the folder as a plain file with no stream and never overwrites, the ` (n)` suffixes, the hostile sentinels in the HTML and XML formats in all four encodings (strict XML parse, no raw markup, including ANSI under cp1252), the default BOMs, failed saves, and the GMT and local time cells against the OS formatter. Plus the planted-DLL case.
+- `tests\build-matrix.ps1 -Only OutlookAttachView`: 2 of 2 clean, `check-hardening` clean.
+- Not run: the MAPI walk, the restriction, the save stream and delete against real data. There is no Outlook profile on this machine, and making one is a change to the user's mail setup (T-M13 and T-H6 need a WinLab lane with a synthetic PST).
+
+## Deviations
+
+Recorded 2026-11-22.
+- With the ANSI encoding a cell that best fit turns into markup is escaped. The original lets it through raw.
+- XML cells lose C0 controls other than tab, CR and LF.
+- Show Time In GMT and Show Inline Attachments no longer rescan the mailbox. The rows shown are the same.

@@ -67,6 +67,7 @@
     <ClInclude Include="Dialogs.h" />
     <ClInclude Include="AttachRecord.h" />
     <ClInclude Include="MapiScanner.h" />
+    <ClInclude Include="SafeName.h" />
     <ClInclude Include="MapiMin.h" />
     <ClInclude Include="Columns.h" />
     <ClInclude Include="Export.h" />

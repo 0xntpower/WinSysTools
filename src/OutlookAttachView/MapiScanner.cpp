@@ -2,13 +2,22 @@
 // and attachment walk. See MapiScanner.h for the contract.
 #include "MapiScanner.h"
 #include "MapiMin.h"
+#include "SafeName.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include <atlbase.h>
 #include <cwchar>
 #include <cwctype>
 #include <string>
+#include <vector>
 
 namespace
 {
     // ---- dynamic mapi32.dll binding (reproduces the original's loader) ----
+    // Owns the module and the MAPIInitialize call (Q-M4): MAPIUninitialize runs only
+    // after a successful MAPIInitialize, and the module is freed on every path,
+    // including a load that resolved only some entry points. Declare it before any
+    // MAPI interface pointer, so those are released first.
     struct MapiApi
     {
         HMODULE          dll = nullptr;
@@ -17,10 +26,21 @@ namespace
         MAPILOGONEX      LogonEx = nullptr;
         MAPIFREEBUFFER   FreeBuffer = nullptr;
         void (STDAPICALLTYPE* FreeProws)(LPSRowSet) = nullptr;
+        bool initialized = false;
 
-        bool load()
+        MapiApi() = default;
+        MapiApi(const MapiApi&) = delete;
+        MapiApi& operator=(const MapiApi&) = delete;
+
+        ~MapiApi()
         {
-            if (dll) return true;
+            if (initialized) Uninitialize();
+            if (dll) ::FreeLibrary(dll);
+        }
+
+        [[nodiscard]] bool load()
+        {
+            if (dll) return Initialize && Uninitialize && LogonEx && FreeBuffer;
             dll = ::LoadLibraryExW(L"mapi32.dll", nullptr, 0);
             if (!dll) return false;
             Initialize = reinterpret_cast<MAPIINITIALIZE>(::GetProcAddress(dll, "MAPIInitialize"));
@@ -30,7 +50,19 @@ namespace
             FreeProws = reinterpret_cast<decltype(FreeProws)>(::GetProcAddress(dll, "FreeProws"));
             return Initialize && Uninitialize && LogonEx && FreeBuffer;
         }
+
+        [[nodiscard]] HRESULT init()
+        {
+            MAPIINIT_0 mi{ 0, 0 };   // MAPI_INIT_VERSION, no flags
+            const HRESULT hr = Initialize(&mi);
+            initialized = SUCCEEDED(hr);
+            return hr;
+        }
     };
+
+    // MAPI interfaces are COM objects. Each is held so it is released on every path.
+    template <class T>
+    using MapiPtr = ATL::CComPtr<T>;
 
     void freeRows(MapiApi& api, LPSRowSet rows)
     {
@@ -105,10 +137,9 @@ namespace
 
     std::wstring groupNumber(unsigned long long v)
     {
-        wchar_t raw[32];
-        wsprintfW(raw, L"%llu", v);
+        const std::wstring raw = rews::FormatW(L"%llu", v);
         wchar_t out[48]{};
-        ::GetNumberFormatW(LOCALE_USER_DEFAULT, 0, raw, nullptr, out, 48);
+        ::GetNumberFormatW(LOCALE_USER_DEFAULT, 0, raw.c_str(), nullptr, out, 48);
         // Strip the fractional part the default format adds.
         std::wstring s = out;
         size_t dot = s.find_last_of(L".,");
@@ -214,7 +245,7 @@ namespace
 
         void readRecipients(LPMESSAGE msg, std::wstring& toNames, std::wstring& toEmails)
         {
-            LPMAPITABLE table = nullptr;
+            MapiPtr<IMAPITable> table;
             if (FAILED(msg->GetRecipientTable(MAPI_UNICODE, &table)) || !table) return;
             TagArray<4> tags{ 4, { PR_DISPLAY_NAME_W, PR_EMAIL_ADDRESS_W, PR_SMTP_ADDRESS_W, PR_RECIPIENT_TYPE } };
             table->SetColumns(tags.p(), 0);
@@ -235,14 +266,23 @@ namespace
                 rows = nullptr;
             }
             freeRows(api, rows);
-            table->Release();
         }
 
-        void readAttachments(LPMESSAGE msg, const std::wstring& msgEntryHex,
-                             const std::wstring& folderName, const std::wstring& folderPath,
-                             const std::wstring* shared, const FILETIME& created, const FILETIME& delivery)
+        // One attachment-table row, kept until the message's own properties are read.
+        struct AttachRow
         {
-            LPMAPITABLE table = nullptr;
+            std::wstring name, mime;
+            long method = 0;
+            long num = 0;
+            unsigned long long size = 0;
+            bool isInline = false;
+        };
+
+        // The attachment table is read first (N-H2), so a message whose attachments
+        // are all filtered out costs no GetProps, recipient table or header parse.
+        void collectAttachments(LPMESSAGE msg, std::vector<AttachRow>& found)
+        {
+            MapiPtr<IMAPITable> table;
             if (FAILED(msg->GetAttachmentTable(MAPI_UNICODE, &table)) || !table) return;
             TagArray<9> tags{ 9, { PR_ATTACH_NUM, PR_ATTACH_METHOD, PR_ATTACH_LONG_FILENAME_W,
                                    PR_ATTACH_FILENAME_W, PR_ATTACH_SIZE, PR_ATTACH_MIME_TAG_W,
@@ -254,64 +294,82 @@ namespace
                 for (ULONG r = 0; r < rows->cRows; ++r)
                 {
                     const SRow& row = rows->aRow[r];
-                    std::wstring name = propStr(findProp(row, PR_ATTACH_LONG_FILENAME_W));
-                    if (name.empty()) name = propStr(findProp(row, PR_ATTACH_FILENAME_W));
-                    if (name.empty()) name = propStr(findProp(row, PR_DISPLAY_NAME_W));
+                    AttachRow a;
+                    a.name = propStr(findProp(row, PR_ATTACH_LONG_FILENAME_W));
+                    if (a.name.empty()) a.name = propStr(findProp(row, PR_ATTACH_FILENAME_W));
+                    if (a.name.empty()) a.name = propStr(findProp(row, PR_DISPLAY_NAME_W));
 
                     const SPropValue* pRender = findProp(row, PR_RENDERING_POSITION);
-                    std::wstring contentId = propStr(findProp(row, PR_ATTACH_CONTENT_ID_W));
-                    bool isInline = !contentId.empty() ||
-                                    (pRender && pRender->Value.l != -1 && pRender->Value.l != 0);
-                    if (isInline && !params.showInlineAttachments) continue;
+                    const std::wstring contentId = propStr(findProp(row, PR_ATTACH_CONTENT_ID_W));
+                    a.isInline = !contentId.empty() ||
+                                 (pRender && pRender->Value.l != -1 && pRender->Value.l != 0);
+                    if (a.isInline && !params.showInlineAttachments) continue;
 
-                    AttachRecord rec;
                     const SPropValue* pNum = findProp(row, PR_ATTACH_NUM);
                     const SPropValue* pMethod = findProp(row, PR_ATTACH_METHOD);
                     const SPropValue* pSize = findProp(row, PR_ATTACH_SIZE);
-                    rec.attachNum = pNum ? (unsigned)pNum->Value.l : 0;
-                    rec.attachIdKey = pNum ? pNum->Value.l : 0;
-                    rec.sizeBytes = pSize ? (unsigned long long)(unsigned long)pSize->Value.l : 0;
-                    rec.inlineAttachment = isInline;
-                    rec.storeEntryId = storeEntryHex;
-                    rec.msgEntryId = msgEntryHex;
-
-                    rec.cells[0] = name;
-                    rec.cells[1] = shared[0];                               // From
-                    rec.cells[2] = shared[1];                               // To
-                    rec.cells[3] = shared[2];                               // Subject
-                    rec.cells[4] = propStr(findProp(row, PR_ATTACH_MIME_TAG_W));
-                    rec.cells[5] = attachTypeName(pMethod ? pMethod->Value.l : 0);
-                    rec.cells[6] = formatTime(created, params.display.showTimeInGmt);
-                    rec.cells[7] = formatSize(rec.sizeBytes, params.display.fileSizeUnit);
-                    rec.cells[8] = std::to_wstring(rec.attachNum);
-                    rec.cells[9] = isInline ? L"Yes" : L"No";
-                    rec.cells[10] = folderName;
-                    rec.cells[11] = folderPath;
-                    rec.cells[12] = shared[3];                              // Computer Address
-                    rec.cells[13] = shared[4];                             // Email Software
-                    rec.cells[14] = extensionOf(name);
-                    rec.cells[15] = shared[5];                             // From Email
-                    rec.cells[16] = shared[6];                             // To Email
-                    rec.cells[17] = shared[7];                             // Message Direction
-                    rec.cells[18] = shared[8];                             // Domain
-                    rec.cells[19] = msgEntryHex;
-                    rec.cells[20] = formatTime(delivery, params.display.showTimeInGmt);
-                    rec.cells[21] = L"";                                   // Hash (filled on demand)
-
-                    rec.createdKey = ((long long)created.dwHighDateTime << 32) | created.dwLowDateTime;
-                    rec.deliveryKey = ((long long)delivery.dwHighDateTime << 32) | delivery.dwLowDateTime;
-
-                    out.push_back(std::move(rec));
+                    a.num = pNum ? pNum->Value.l : 0;
+                    a.method = pMethod ? pMethod->Value.l : 0;
+                    a.size = pSize ? static_cast<unsigned long long>(static_cast<unsigned long>(pSize->Value.l)) : 0;
+                    a.mime = propStr(findProp(row, PR_ATTACH_MIME_TAG_W));
+                    found.push_back(std::move(a));
                 }
                 freeRows(api, rows);
                 rows = nullptr;
             }
             freeRows(api, rows);
-            table->Release();
+        }
+
+        void emitAttachments(const std::vector<AttachRow>& found, const std::wstring& msgEntryHex,
+                             const std::wstring& folderName, const std::wstring& folderPath,
+                             const std::wstring* shared, const FILETIME& created, const FILETIME& delivery)
+        {
+            for (const AttachRow& a : found)
+            {
+                AttachRecord rec;
+                rec.attachNum = static_cast<unsigned>(a.num);
+                rec.attachIdKey = a.num;
+                rec.sizeBytes = a.size;
+                rec.inlineAttachment = a.isInline;
+                rec.storeEntryId = storeEntryHex;
+                rec.msgEntryId = msgEntryHex;
+
+                rec.cells[0] = a.name;
+                rec.cells[1] = shared[0];                               // From
+                rec.cells[2] = shared[1];                               // To
+                rec.cells[3] = shared[2];                               // Subject
+                rec.cells[4] = a.mime;
+                rec.cells[5] = attachTypeName(a.method);
+                rec.cells[6] = formatTime(created, params.display.showTimeInGmt);
+                rec.cells[7] = formatSize(rec.sizeBytes, params.display.fileSizeUnit);
+                rec.cells[8] = std::to_wstring(rec.attachNum);
+                rec.cells[9] = a.isInline ? L"Yes" : L"No";
+                rec.cells[10] = folderName;
+                rec.cells[11] = folderPath;
+                rec.cells[12] = shared[3];                              // Computer Address
+                rec.cells[13] = shared[4];                             // Email Software
+                rec.cells[14] = extensionOf(a.name);
+                rec.cells[15] = shared[5];                             // From Email
+                rec.cells[16] = shared[6];                             // To Email
+                rec.cells[17] = shared[7];                             // Message Direction
+                rec.cells[18] = shared[8];                             // Domain
+                rec.cells[19] = msgEntryHex;
+                rec.cells[20] = formatTime(delivery, params.display.showTimeInGmt);
+                rec.cells[21] = L"";                                   // Hash (filled on demand)
+
+                rec.createdKey = (static_cast<long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+                rec.deliveryKey = (static_cast<long long>(delivery.dwHighDateTime) << 32) | delivery.dwLowDateTime;
+
+                out.push_back(std::move(rec));
+            }
         }
 
         void processMessage(LPMESSAGE msg, const std::wstring& folderName, const std::wstring& folderPath)
         {
+            std::vector<AttachRow> found;
+            collectAttachments(msg, found);
+            if (found.empty()) return;
+
             TagArray<11> tags{ 11, { PR_SUBJECT_W, PR_SENDER_NAME_W, PR_SENDER_EMAIL_ADDRESS_W,
                                      PR_DISPLAY_TO_W, PR_CREATION_TIME, PR_MESSAGE_DELIVERY_TIME,
                                      PR_MESSAGE_FLAGS, PR_TRANSPORT_MESSAGE_HEADERS_W,
@@ -356,7 +414,7 @@ namespace
             };
 
             api.FreeBuffer(props);
-            readAttachments(msg, msgEntryHex, folderName, folderPath, shared, created, delivery);
+            emitAttachments(found, msgEntryHex, folderName, folderPath, shared, created, delivery);
         }
 
         void scanFolder(LPMDB store, LPMAPIFOLDER folder, const std::wstring& name, const std::wstring& path)
@@ -365,37 +423,49 @@ namespace
             if (params.onFolder) params.onFolder(path);
 
             // Messages in this folder
-            LPMAPITABLE contents = nullptr;
+            MapiPtr<IMAPITable> contents;
             if (SUCCEEDED(folder->GetContentsTable(MAPI_UNICODE, &contents)) && contents)
             {
-                TagArray<1> tags{ 1, { PR_ENTRYID } };
+                // Only messages with PR_HASATTACH set, as the original restricts its
+                // contents table (sub_14001ECF4, RES_PROPERTY, RELOP_EQ, TRUE), so the
+                // walk never opens a message without attachments (N-H2).
+                SPropValue hasAttach{};
+                hasAttach.ulPropTag = PR_HASATTACH;
+                hasAttach.Value.b = 1;
+                SRestriction only{};
+                only.rt = RES_PROPERTY;
+                only.res.resProperty.relop = RELOP_EQ;
+                only.res.resProperty.ulPropTag = PR_HASATTACH;
+                only.res.resProperty.lpProp = &hasAttach;
+                TagArray<2> tags{ 2, { PR_ENTRYID, PR_HASATTACH } };
                 contents->SetColumns(tags.p(), 0);
+                static_cast<void>(contents->Restrict(&only, 0)); // a store without restrictions lists all, the row check below filters
                 LPSRowSet rows = nullptr;
                 while (!cancelled() && SUCCEEDED(contents->QueryRows(64, 0, &rows)) && rows && rows->cRows)
                 {
                     for (ULONG r = 0; r < rows->cRows && !cancelled(); ++r)
                     {
+                        const SPropValue* pHas = findProp(rows->aRow[r], PR_HASATTACH);
+                        if (pHas && !pHas->Value.b) continue;
                         const SPropValue* pEid = findProp(rows->aRow[r], PR_ENTRYID);
                         if (!pEid || PROP_TYPE(pEid->ulPropTag) != PT_BINARY) continue;
                         ULONG objType = 0;
-                        LPUNKNOWN unk = nullptr;
-                        if (SUCCEEDED(store->OpenEntry(pEid->Value.bin.cb, (LPENTRYID)pEid->Value.bin.lpb,
+                        MapiPtr<IUnknown> unk;
+                        if (SUCCEEDED(store->OpenEntry(pEid->Value.bin.cb, reinterpret_cast<LPENTRYID>(pEid->Value.bin.lpb),
                                                        nullptr, 0, &objType, &unk)) && unk)
                         {
                             if (objType == MAPI_MESSAGE)
-                                processMessage(reinterpret_cast<LPMESSAGE>(unk), name, path);
-                            unk->Release();
+                                processMessage(reinterpret_cast<LPMESSAGE>(unk.p), name, path);
                         }
                     }
                     freeRows(api, rows);
                     rows = nullptr;
                 }
                 freeRows(api, rows);
-                contents->Release();
             }
 
             // Subfolders
-            LPMAPITABLE hierarchy = nullptr;
+            MapiPtr<IMAPITable> hierarchy;
             if (SUCCEEDED(folder->GetHierarchyTable(MAPI_UNICODE, &hierarchy)) && hierarchy)
             {
                 TagArray<2> tags{ 2, { PR_ENTRYID, PR_DISPLAY_NAME_W } };
@@ -409,20 +479,18 @@ namespace
                         if (!pEid || PROP_TYPE(pEid->ulPropTag) != PT_BINARY) continue;
                         std::wstring subName = propStr(findProp(rows->aRow[r], PR_DISPLAY_NAME_W));
                         ULONG objType = 0;
-                        LPUNKNOWN unk = nullptr;
-                        if (SUCCEEDED(store->OpenEntry(pEid->Value.bin.cb, (LPENTRYID)pEid->Value.bin.lpb,
+                        MapiPtr<IUnknown> unk;
+                        if (SUCCEEDED(store->OpenEntry(pEid->Value.bin.cb, reinterpret_cast<LPENTRYID>(pEid->Value.bin.lpb),
                                                        nullptr, 0, &objType, &unk)) && unk)
                         {
                             if (objType == MAPI_FOLDER)
-                                scanFolder(store, reinterpret_cast<LPMAPIFOLDER>(unk), subName, path + L"\\" + subName);
-                            unk->Release();
+                                scanFolder(store, reinterpret_cast<LPMAPIFOLDER>(unk.p), subName, path + L"\\" + subName);
                         }
                     }
                     freeRows(api, rows);
                     rows = nullptr;
                 }
                 freeRows(api, rows);
-                hierarchy->Release();
             }
         }
 
@@ -436,13 +504,12 @@ namespace
             if (pEid && PROP_TYPE(pEid->ulPropTag) == PT_BINARY)
             {
                 ULONG objType = 0;
-                LPUNKNOWN unk = nullptr;
-                if (SUCCEEDED(store->OpenEntry(pEid->Value.bin.cb, (LPENTRYID)pEid->Value.bin.lpb,
+                MapiPtr<IUnknown> unk;
+                if (SUCCEEDED(store->OpenEntry(pEid->Value.bin.cb, reinterpret_cast<LPENTRYID>(pEid->Value.bin.lpb),
                                                nullptr, 0, &objType, &unk)) && unk)
                 {
                     if (objType == MAPI_FOLDER)
-                        scanFolder(store, reinterpret_cast<LPMAPIFOLDER>(unk), storeName, storeName);
-                    unk->Release();
+                        scanFolder(store, reinterpret_cast<LPMAPIFOLDER>(unk.p), storeName, storeName);
                 }
             }
             api.FreeBuffer(props);
@@ -453,15 +520,21 @@ namespace
 bool MapiAvailable()
 {
     MapiApi api;
-    bool ok = api.load();
-    if (api.dll) ::FreeLibrary(api.dll);
-    return ok;
+    return api.load();
+}
+
+std::wstring FormatAttachTime(long long key, bool gmt)
+{
+    FILETIME ft{};
+    ft.dwLowDateTime = static_cast<DWORD>(static_cast<unsigned long long>(key) & 0xFFFFFFFFull);
+    ft.dwHighDateTime = static_cast<DWORD>(static_cast<unsigned long long>(key) >> 32);
+    return formatTime(ft, gmt);
 }
 
 ScanResult ScanMailbox(const ScanParams& params)
 {
     ScanResult result;
-    MapiApi api;
+    MapiApi api; // declared first, so every interface below is released before MAPIUninitialize
     if (!api.load())
     {
         result.status = ScanStatus::NoMapi;
@@ -469,66 +542,59 @@ ScanResult ScanMailbox(const ScanParams& params)
         return result;
     }
 
-    MAPIINIT_0 init{ 0, 0 };   // MAPI_INIT_VERSION, no flags
-    result.hr = api.Initialize(&init);
+    result.hr = api.init();
     if (FAILED(result.hr))
     {
         result.status = ScanStatus::Failed;
         result.message = L"MAPIInitialize failed. Microsoft Outlook may not be installed correctly.";
-        if (api.dll) ::FreeLibrary(api.dll);
         return result;
     }
 
-    LPMAPISESSION session = nullptr;
+    MapiPtr<IMAPISession> session;
     // No MAPI_LOGON_UI, so with no profile this returns an error rather than prompting.
-    ULONG flags = MAPI_EXTENDED | MAPI_NEW_SESSION | MAPI_NO_MAIL | MAPI_USE_DEFAULT | MAPI_UNICODE;
+    const ULONG flags = MAPI_EXTENDED | MAPI_NEW_SESSION | MAPI_NO_MAIL | MAPI_USE_DEFAULT | MAPI_UNICODE;
     result.hr = api.LogonEx(0, nullptr, nullptr, flags, &session);
     if (FAILED(result.hr) || !session)
     {
         result.status = ScanStatus::NoProfile;
         result.message = L"No Outlook profile was found. Open Outlook with a mail profile and run OutlookAttachView again.";
-        api.Uninitialize();
-        if (api.dll) ::FreeLibrary(api.dll);
         return result;
     }
 
     // Walk every message store in the profile.
-    LPMAPITABLE stores = nullptr;
-    if (SUCCEEDED(session->GetMsgStoresTable(0, &stores)) && stores)
     {
-        TagArray<3> tags{ 3, { PR_ENTRYID, PR_DISPLAY_NAME_W, PR_DEFAULT_STORE } };
-        stores->SetColumns(tags.p(), 0);
-        LPSRowSet rows = nullptr;
-        while (SUCCEEDED(stores->QueryRows(64, 0, &rows)) && rows && rows->cRows)
+        MapiPtr<IMAPITable> stores;
+        if (SUCCEEDED(session->GetMsgStoresTable(0, &stores)) && stores)
         {
-            for (ULONG r = 0; r < rows->cRows; ++r)
+            TagArray<3> tags{ 3, { PR_ENTRYID, PR_DISPLAY_NAME_W, PR_DEFAULT_STORE } };
+            stores->SetColumns(tags.p(), 0);
+            LPSRowSet rows = nullptr;
+            while (SUCCEEDED(stores->QueryRows(64, 0, &rows)) && rows && rows->cRows)
             {
-                const SPropValue* pEid = findProp(rows->aRow[r], PR_ENTRYID);
-                if (!pEid || PROP_TYPE(pEid->ulPropTag) != PT_BINARY) continue;
-                std::wstring storeName = propStr(findProp(rows->aRow[r], PR_DISPLAY_NAME_W));
-                LPMDB store = nullptr;
-                if (SUCCEEDED(session->OpenMsgStore(0, pEid->Value.bin.cb, (LPENTRYID)pEid->Value.bin.lpb,
-                                                    nullptr, MDB_NO_DIALOG | MAPI_DEFERRED_ERRORS, &store)) && store)
+                for (ULONG r = 0; r < rows->cRows; ++r)
                 {
-                    Walker w{ api, params, result.records, hexOf(pEid->Value.bin) };
-                    w.scanStore(store, storeName);
-                    store->Release();
+                    const SPropValue* pEid = findProp(rows->aRow[r], PR_ENTRYID);
+                    if (!pEid || PROP_TYPE(pEid->ulPropTag) != PT_BINARY) continue;
+                    std::wstring storeName = propStr(findProp(rows->aRow[r], PR_DISPLAY_NAME_W));
+                    MapiPtr<IMsgStore> store;
+                    if (SUCCEEDED(session->OpenMsgStore(0, pEid->Value.bin.cb, reinterpret_cast<LPENTRYID>(pEid->Value.bin.lpb),
+                                                        nullptr, MDB_NO_DIALOG | MAPI_DEFERRED_ERRORS, &store)) && store)
+                    {
+                        Walker w{ api, params, result.records, hexOf(pEid->Value.bin) };
+                        w.scanStore(store, storeName);
+                    }
+                    if (params.cancelled && params.cancelled()) break;
                 }
+                freeRows(api, rows);
+                rows = nullptr;
                 if (params.cancelled && params.cancelled()) break;
             }
             freeRows(api, rows);
-            rows = nullptr;
-            if (params.cancelled && params.cancelled()) break;
         }
-        freeRows(api, rows);
-        stores->Release();
     }
 
     result.status = ScanStatus::Ok;
     session->Logoff(0, 0, 0);
-    session->Release();
-    api.Uninitialize();
-    if (api.dll) ::FreeLibrary(api.dll);
     return result;
 }
 
@@ -544,108 +610,75 @@ namespace
         };
         std::vector<BYTE> out(hex.size() / 2);
         for (size_t i = 0; i < out.size(); ++i)
-            out[i] = (BYTE)((nib(hex[i * 2]) << 4) | nib(hex[i * 2 + 1]));
+            out[i] = static_cast<BYTE>((nib(hex[i * 2]) << 4) | nib(hex[i * 2 + 1]));
         return out;
     }
 
-    // A logged-on session plus a cache of opened stores, shared by the save and
-    // delete batch operations so the whole batch logs on once.
+    // A logged-on session shared by the save and delete batch operations, so the
+    // whole batch logs on once. api is declared first, so the session is released
+    // before MAPIUninitialize.
     struct Session
     {
         MapiApi api;
-        LPMAPISESSION session = nullptr;
-        bool ok = false;
+        MapiPtr<IMAPISession> session;
 
-        bool open()
+        Session() = default;
+        Session(const Session&) = delete;
+        Session& operator=(const Session&) = delete;
+
+        [[nodiscard]] bool open()
         {
-            if (!api.load()) return false;
-            MAPIINIT_0 init{ 0, 0 };
-            if (FAILED(api.Initialize(&init))) return false;
-            ULONG flags = MAPI_EXTENDED | MAPI_NEW_SESSION | MAPI_NO_MAIL | MAPI_USE_DEFAULT | MAPI_UNICODE;
-            ok = SUCCEEDED(api.LogonEx(0, nullptr, nullptr, flags, &session)) && session;
-            return ok;
+            if (!api.load() || FAILED(api.init())) return false;
+            const ULONG flags = MAPI_EXTENDED | MAPI_NEW_SESSION | MAPI_NO_MAIL | MAPI_USE_DEFAULT | MAPI_UNICODE;
+            return SUCCEEDED(api.LogonEx(0, nullptr, nullptr, flags, &session)) && session;
         }
-        LPMDB openStore(const std::wstring& storeHex)
+        [[nodiscard]] MapiPtr<IMsgStore> openStore(const std::wstring& storeHex)
         {
+            MapiPtr<IMsgStore> store;
             std::vector<BYTE> eid = hexToBin(storeHex);
-            if (eid.empty()) return nullptr;
-            LPMDB store = nullptr;
-            session->OpenMsgStore(0, (ULONG)eid.size(), (LPENTRYID)eid.data(), nullptr,
-                                  MDB_NO_DIALOG | MAPI_DEFERRED_ERRORS | MAPI_MODIFY, &store);
+            if (eid.empty()) return store;
+            if (FAILED(session->OpenMsgStore(0, static_cast<ULONG>(eid.size()), reinterpret_cast<LPENTRYID>(eid.data()), nullptr,
+                                             MDB_NO_DIALOG | MAPI_DEFERRED_ERRORS | MAPI_MODIFY, &store)))
+                store.Release();
             return store;
         }
-        LPMESSAGE openMessage(LPMDB store, const std::wstring& msgHex)
+        [[nodiscard]] MapiPtr<IMessage> openMessage(IMsgStore* store, const std::wstring& msgHex)
         {
+            MapiPtr<IMessage> msg;
             std::vector<BYTE> eid = hexToBin(msgHex);
-            if (eid.empty()) return nullptr;
+            if (eid.empty()) return msg;
             ULONG objType = 0;
-            LPUNKNOWN unk = nullptr;
-            if (FAILED(store->OpenEntry((ULONG)eid.size(), (LPENTRYID)eid.data(), nullptr,
-                                        MAPI_MODIFY, &objType, &unk)) || !unk)
-                return nullptr;
-            if (objType != MAPI_MESSAGE) { unk->Release(); return nullptr; }
-            return reinterpret_cast<LPMESSAGE>(unk);
+            MapiPtr<IUnknown> unk;
+            if (FAILED(store->OpenEntry(static_cast<ULONG>(eid.size()), reinterpret_cast<LPENTRYID>(eid.data()), nullptr,
+                                        MAPI_MODIFY, &objType, &unk)) || !unk || objType != MAPI_MESSAGE)
+                return msg;
+            msg.Attach(reinterpret_cast<LPMESSAGE>(unk.Detach()));
+            return msg;
         }
         ~Session()
         {
-            if (session) { session->Logoff(0, 0, 0); session->Release(); }
-            if (ok || api.dll) api.Uninitialize();
-            if (api.dll) ::FreeLibrary(api.dll);
+            if (session) session->Logoff(0, 0, 0);
         }
     };
 
-    // How many " (n)" variants to try before giving up on one attachment.
-    constexpr int kMaxNameTries = 1000;
-
-    // The attachment name comes from the sender. Reduce it to one file name inside
-    // the chosen folder: no path part, no drive or stream colon, no characters
-    // Windows rejects, no trailing dots or spaces, and no bare device name.
-    std::wstring safeLeaf(std::wstring name)
+    // Copy the attachment's data stream to the file in 64 KiB pieces (Q-M5), so a
+    // large attachment is never held in memory whole.
+    [[nodiscard]] bool CopyAttachData(IAttach* attach, HANDLE file)
     {
-        const size_t cut = name.find_last_of(L"\\/");
-        if (cut != std::wstring::npos) name.erase(0, cut + 1);
-        for (wchar_t& c : name)
+        MapiPtr<IStream> stream;
+        if (FAILED(attach->OpenProperty(PR_ATTACH_DATA_BIN, &IID_IStream, STGM_READ, 0,
+                                        reinterpret_cast<LPUNKNOWN*>(&stream))) || !stream)
+            return false;
+        constexpr ULONG kChunk = 64 * 1024;
+        std::vector<BYTE> buf(kChunk);
+        for (;;)
         {
-            if (c < 32 || std::wcschr(L"<>:\"|?*", c)) c = L'_';
+            ULONG got = 0;
+            const HRESULT hr = stream->Read(buf.data(), kChunk, &got);
+            if (FAILED(hr)) return false;
+            if (got == 0) return true;
+            if (!rews::WriteAll(file, buf.data(), got)) return false;
         }
-        while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
-        if (name.empty()) return L"attachment";
-
-        std::wstring stem = name.substr(0, name.find(L'.'));
-        while (!stem.empty() && stem.back() == L' ') stem.pop_back();
-        for (wchar_t& c : stem) c = static_cast<wchar_t>(::towupper(c));
-        static const wchar_t* const kDevices[] = {
-            L"CON", L"PRN", L"AUX", L"NUL", L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7",
-            L"COM8", L"COM9", L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9",
-        };
-        for (const wchar_t* d : kDevices)
-        {
-            if (stem == d) return L"_" + name;
-        }
-        return name;
-    }
-
-    // Create a new file for the attachment in folder, never replacing an existing
-    // one. A taken name gets " (2)", " (3)" and so on before the extension. Returns
-    // INVALID_HANDLE_VALUE when no name could be created.
-    HANDLE createUnique(const std::wstring& folder, const std::wstring& name, std::wstring& pathOut)
-    {
-        std::wstring base = folder;
-        if (!base.empty() && base.back() != L'\\') base += L'\\';
-        const std::wstring leaf = safeLeaf(name);
-        const size_t dot = leaf.find_last_of(L'.');
-        const bool hasExt = dot != std::wstring::npos && dot != 0;
-        const std::wstring stem = hasExt ? leaf.substr(0, dot) : leaf;
-        const std::wstring ext = hasExt ? leaf.substr(dot) : std::wstring();
-        for (int n = 1; n <= kMaxNameTries; ++n)
-        {
-            pathOut = base + (n == 1 ? leaf : stem + L" (" + std::to_wstring(n) + L")" + ext);
-            HANDLE h = ::CreateFileW(pathOut.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                                     FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) return h;
-            if (::GetLastError() != ERROR_FILE_EXISTS) break;
-        }
-        return INVALID_HANDLE_VALUE;
     }
 }
 
@@ -663,43 +696,23 @@ AttachOpResult SaveAttachments(const std::vector<AttachRecord>& recs, const std:
     res.status = ScanStatus::Ok;
     for (const auto& rec : recs)
     {
-        LPMDB store = s.openStore(rec.storeEntryId);
+        MapiPtr<IMsgStore> store = s.openStore(rec.storeEntryId);
         if (!store) { ++res.failed; continue; }
-        LPMESSAGE msg = s.openMessage(store, rec.msgEntryId);
-        if (!msg) { ++res.failed; store->Release(); continue; }
-        LPATTACH attach = nullptr;
-        if (SUCCEEDED(msg->OpenAttach(rec.attachNum, nullptr, 0, &attach)) && attach)
+        MapiPtr<IMessage> msg = s.openMessage(store, rec.msgEntryId);
+        if (!msg) { ++res.failed; continue; }
+        MapiPtr<IAttach> attach;
+        if (FAILED(msg->OpenAttach(rec.attachNum, nullptr, 0, &attach)) || !attach) { ++res.failed; continue; }
+        std::wstring path;
+        HANDLE h = oav::CreateUnique(folder, rec.cells[0], path);
+        if (h == INVALID_HANDLE_VALUE) { ++res.failed; continue; }
+        const bool wrote = CopyAttachData(attach, h);
+        ::CloseHandle(h);
+        if (wrote) ++res.saved;
+        else
         {
-            TagArray<1> tags{ 1, { PR_ATTACH_DATA_BIN } };
-            ULONG cValues = 0;
-            LPSPropValue props = nullptr;
-            if (SUCCEEDED(attach->GetProps(tags.p(), 0, &cValues, &props)) && props &&
-                props[0].ulPropTag == PR_ATTACH_DATA_BIN)
-            {
-                std::wstring path;
-                HANDLE h = createUnique(folder, rec.cells[0], path);
-                if (h != INVALID_HANDLE_VALUE)
-                {
-                    DWORD written = 0;
-                    const bool wrote = ::WriteFile(h, props[0].Value.bin.lpb, props[0].Value.bin.cb, &written, nullptr) &&
-                                       written == props[0].Value.bin.cb;
-                    ::CloseHandle(h);
-                    if (wrote) ++res.saved;
-                    else
-                    {
-                        ::DeleteFileW(path.c_str()); // no partial file left behind
-                        ++res.failed;
-                    }
-                }
-                else ++res.failed;
-            }
-            else ++res.failed;
-            if (props) s.api.FreeBuffer(props);
-            attach->Release();
+            ::DeleteFileW(path.c_str()); // no partial file left behind
+            ++res.failed;
         }
-        else ++res.failed;
-        msg->Release();
-        store->Release();
     }
     return res;
 }
@@ -718,17 +731,15 @@ AttachOpResult DeleteAttachments(const std::vector<AttachRecord>& recs)
     res.status = ScanStatus::Ok;
     for (const auto& rec : recs)
     {
-        LPMDB store = s.openStore(rec.storeEntryId);
+        MapiPtr<IMsgStore> store = s.openStore(rec.storeEntryId);
         if (!store) { ++res.failed; continue; }
-        LPMESSAGE msg = s.openMessage(store, rec.msgEntryId);
-        if (!msg) { ++res.failed; store->Release(); continue; }
+        MapiPtr<IMessage> msg = s.openMessage(store, rec.msgEntryId);
+        if (!msg) { ++res.failed; continue; }
         if (SUCCEEDED(msg->DeleteAttach(rec.attachNum, 0, nullptr, 0)) &&
             SUCCEEDED(msg->SaveChanges(0)))
             ++res.saved;
         else
             ++res.failed;
-        msg->Release();
-        store->Release();
     }
     return res;
 }
