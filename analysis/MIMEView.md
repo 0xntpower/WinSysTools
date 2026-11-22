@@ -99,7 +99,7 @@ Rebuild and re-validation. All four configs build clean (Debug and Release, Win3
 
 ## Recreation credit (2026-11-18)
 
-Commit 888668b replaced the nirsoft.net link in the HTML report credit line and moved the registry root to `HKCU\Software\0xntpower\MIMEView`. MIMEView's HTML reports carry no credit line, so its HTML output did not change. For MIMEView the registry root is the live settings store, not only the key a switch removes, see Deviations. The text, tab and tabular formats are unaffected.
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line and moved the registry root to `HKCU\Software\0xntpower\MIMEView`. MIMEView's HTML reports carried no credit line then, so its HTML output did not change. (Corrected 2026-11-22: the original's HTML reports do carry one, linking `http://nirsoft.mirrorz.com/`, see the F3a section.) For MIMEView the registry root is the live settings store, not only the key a switch removes, see Deviations. The text, tab and tabular formats are unaffected.
 
 ## Review fix pass (2026-11-22)
 
@@ -118,7 +118,21 @@ What changed, by finding:
 
 Validation. Before and after, built Release Win32 and Release x64 into separate scratch roots and ran `/stext`, `/stab`, `/stabular`, `/shtml` and `/sverhtml` on this machine's HKCR (208 MIME types): all ten files are byte-identical. `tests\regress.ps1 -Tool MIMEView` passes against the original (`mimeview-stab`, Release Win32). `tests\gui\ui-loop.ps1` passes `mimeview` and the new `mimeview-toolbar` case on Win32 and x64: 640x480 at 0,0, showCmd 1, toolbar 240,240,240 on both sides in dark mode. `tests\MIMEViewTests` (72 checks) runs the registry walk against a synthetic HKCR put in place with `RegOverridePredefKey` (a 255-character type name, a REG_DWORD Extension, an empty value, an unterminated odd-length string, an expandable server path, binary EditFlags, a missing ProgID key, and an empty root that must report its error), pins the `/stab` line layout, feeds the shared hostile sentinels through both HTML layouts, and checks that every format reaches the file as the UTF-8 of `BuildReport` and that failed writes return false. Every configuration builds with no warning and `check-hardening.ps1` passes.
 
-Not changed, found while comparing with the original: the `/stext`, `/stabular`, `/shtml` and `/sverhtml` layouts differ from the original's (for example `/stext` pads the titles to one width and starts with the separator line). Only `/stab` was ever claimed identical. Reported to the lead as a new finding rather than changed in this pass.
+Not changed, found while comparing with the original: the `/stext`, `/stabular`, `/shtml` and `/sverhtml` layouts differ from the original's (for example `/stext` pads the titles to one width and starts with the separator line). Only `/stab` was ever claimed identical. Reported to the lead as a new finding rather than changed in this pass. (Closed by F3a, see below.)
+
+## Export layouts (F3a, 2026-11-22)
+
+The original's writer is `sub_403E9F`, one case per format, with the HTML framing in `sub_4041F4`, `sub_4055B9`, `sub_405626`, `sub_40567D` and `sub_4055FF`. It writes all nine columns in table order. Its engine shares the text and tabular primitives with the VNCPassView original (`%-18s: %s`, `%%-%d.%ds `) but not the HTML: MIMEView's reports colour each column along a gradient, wrap every cell in `<nobr>` closed by the misspelled `</norbr>`, and credit `http://nirsoft.mirrorz.com/`. So the VNCPassView layouts were not reused. Every layout was rebuilt from IDA and checked against the original's own files on this machine's HKCR (208 types):
+
+- `/stext`: per item a rule of 50 `=`, then `%-18s: %s` per column, the rule again and an empty line.
+- `/stabular`: no header line. Each cell is cut and padded to the width of the column table at `0x407290` (30, 10, 30, 20, 20, 100, 48, 7, 150) and followed by a space.
+- `/shtml`: the head (`<html><head><title>`, ` <h3>`), the credit line, `<table border="1" cellpadding="5"><tr bgcolor="#E0E0E0">`, one `<th width="10%">` line per column (the width text is from the same table), then per item `<tr>` and per column `<td bgcolor=#RRGGBB><nobr>&nbsp;value</norbr> `, a CRLF, and `</table>` CRLF CRLF `</body></html>` at the end.
+- `/sverhtml`: per item `<table border="1" cellpadding="5" width="80%">` and one line per column, `<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>title</nobr></b><td bgcolor=#RRGGBB><nobr>value&nbsp;</norbr>`, then `</table><p>`. The template says `width="30%"` and the unknown `%"` conversion loses its percent sign, so the file reads `width="30"`.
+- Colours: `sub_402DDA` interpolates each byte along three stops over eight steps in double and truncates, `sub_405509` prints them as `%2.2X%2.2X%2.2X`. The stops are E6E6FF, E6FFE6, FFE6E6 for `/shtml` and FFFFF0, FFF0F0, F0F0FF for `/sverhtml` (`0x4072FC`, `0x407308`).
+- Escaping (`sub_40553A`): less-than, greater-than, double quote, ampersand, and the 0xB0 byte as the deg entity. Nothing else.
+- Bytes: the original is an ANSI build. Each cell is narrowed to the ANSI code page before escaping and the file is written in that code page. The recreation wrote UTF-8 before. On this machine every value is ASCII, so the bytes did not change for that reason.
+
+Evidence: the original, the build before this pass and the new Win32 Release build each wrote the five formats from a fresh folder through quietrun. Before, only `/stab` matched. After, `/stabular` is byte-identical, and every other differing line is one of the two recorded deviations: the 8 Office content types of 64 characters or more (F0c-1) and the credit link. `tests\MIMEViewTests\regress.cases.psd1` adds the four cases with rules for exactly those, and `regress.ps1 -Tool MIMEView` passes 5 of 5. `tests\MIMEViewTests` checks every format against two records the original wrote (`fixtures\`, the link swapped), the empty framing, the tabular cut, the escaping and the file bytes, in all six configurations. Debug and Release, Win32 and x64, build clean, hardening clean.
 
 ## Deviations
 
@@ -127,3 +141,4 @@ Not changed, found while comparing with the original: the `/stext`, `/stabular`,
 - Registry view on x64 (F0c-3, recorded 2026-11-22). The original is x86 only, so on 64-bit Windows it reads the 32-bit view of `HKCR\CLSID` and the ProgID keys. The x64 build reads the native 64-bit view, so its plugin name, file and version columns can differ from the original's and from the Win32 build's. That is the view a 64-bit tool should show, so it was kept. Comparisons with the original use the Win32 build.
 - HTML report location. The original writes `mreport.html` beside its exe (`sub_403B76`, `sub_404767`) and opens it. The recreation writes a uniquely named file in `%TEMP%`, now created link-safe, because the exe folder is often not writable and a fixed name there can be planted.
 - Scan errors (A-M5). The status bar adds the registry error after the item count where the original shows the count alone.
+- Credit link (recorded 2026-11-22, F3a). The HTML credit line links `https://github.com/0xntpower/WinSysTools` where the original links `http://nirsoft.mirrorz.com/`, the repo convention the other NirSoft recreations follow.

@@ -18,7 +18,13 @@ std::wstring BuildReport(const std::vector<MimeType>& items,
                          const std::vector<int>& columns,
                          ExportFormat format);
 
-// Write a report to a file as UTF-8. Returns false on I/O failure.
+// The bytes a report file holds: the report in the ANSI code page, as the ANSI
+// original writes it.
+[[nodiscard]] std::string EncodeReport(const std::vector<MimeType>& items,
+                                       const std::vector<int>& columns,
+                                       ExportFormat format);
+
+// Write a report to a file in the ANSI code page. Returns false on I/O failure.
 [[nodiscard]] bool WriteReport(const std::wstring& path,
                  const std::vector<MimeType>& items,
                  const std::vector<int>& columns,

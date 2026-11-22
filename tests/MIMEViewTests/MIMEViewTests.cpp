@@ -6,8 +6,8 @@
 // deleted at the end. The hostile values are the 3A list: a 255-character
 // subkey, a non-string Extension, an empty value, an unterminated string with an
 // odd byte count, an expandable server path and an EditFlags stored as binary.
-// The exports get the shared hostile sentinels (T-H5) and one known answer for
-// the /stab layout the original writes.
+// The exports get the shared hostile sentinels (T-H5), and every format is
+// checked against two records the original wrote (fixtures\, F3a).
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -101,9 +101,91 @@ namespace
         return nullptr;
     }
 
-    std::string Utf8(const std::wstring& w)
+    std::string Ansi(const std::wstring& w)
     {
-        return rews::exports::NarrowAnsi(w, CP_UTF8);
+        return rews::exports::NarrowAnsi(w, CP_ACP);
+    }
+
+    // The fixtures beside this file: the first two records of each format as the
+    // original MIMEView.exe wrote them on this repo's review machine, the HTML
+    // credit link swapped for this project's (the recorded deviation).
+    std::string Fixture(const wchar_t* name)
+    {
+        const std::filesystem::path p = std::filesystem::path(__FILE__).parent_path() / L"fixtures" / name;
+        const std::vector<unsigned char> b = rews::test::ReadAll(p);
+        return std::string(b.begin(), b.end());
+    }
+
+    // The two records those fixtures hold, as the registry walk fills them.
+    std::vector<MimeType> FixtureRows()
+    {
+        MimeType a;
+        a.contentType = L"application/";
+        a.clsid = L"{CAFEEFAC-DEC7-0000-0001-ABCDEFFEDCBA}";
+        MimeType b;
+        b.contentType = L"application/atom+xml";
+        b.pluginName = L"XML Feed Document";
+        b.pluginProgId = L"xmlfile";
+        b.pluginFile = L"C:\\Windows\\SysWOW64\\ieframe.dll";
+        b.clsid = L"{528d46b3-3a4b-4b13-bf74-d9cbd7306e07}";
+        return {a, b};
+    }
+
+    // Known answers from the original for every format (F3a), and the colour
+    // gradient of sub_402DDA at the nine columns of both HTML layouts.
+    void OriginalLayouts()
+    {
+        std::vector<int> all;
+        for (int c = 0; c < kColumnCount; ++c)
+        {
+            all.push_back(c);
+        }
+        const std::vector<MimeType> rows = FixtureRows();
+        const struct
+        {
+            ExportFormat format;
+            const wchar_t* file;
+        } cases[] = {
+            {ExportFormat::Text, L"two.stext.txt"},
+            {ExportFormat::Tab, L"two.stab.txt"},
+            {ExportFormat::Tabular, L"two.stabular.txt"},
+            {ExportFormat::HtmlHorizontal, L"two.shtml.txt"},
+            {ExportFormat::HtmlVertical, L"two.sverhtml.txt"},
+        };
+        for (const auto& k : cases)
+        {
+            const std::string want = Fixture(k.file);
+            CHECK(!want.empty());
+            CHECK(EncodeReport(rows, all, k.format) == want);
+        }
+
+        // Empty list: the HTML framing alone, the plain formats nothing.
+        CHECK(EncodeReport({}, all, ExportFormat::Text).empty());
+        CHECK(EncodeReport({}, all, ExportFormat::Tabular).empty());
+        const std::string h = EncodeReport({}, all, ExportFormat::HtmlHorizontal);
+        CHECK(h.ends_with("<th width=\"10%\">Open Command\r\n</table>\r\n\r\n</body></html>"));
+        const std::string v = EncodeReport({}, all, ExportFormat::HtmlVertical);
+        CHECK(v.ends_with("target=\"newwin\">MIMEView</a></h4><p>\r\n</body></html>"));
+
+        // A tabular cell longer than its column is cut, not widened.
+        MimeType wide;
+        wide.contentType = std::wstring(40, L'c');
+        wide.fileDialog = false;
+        const std::wstring line = BuildReport({wide}, all, ExportFormat::Tabular);
+        CHECK(line.starts_with(std::wstring(30, L'c') + L" "));
+        CHECK(line.size() == 424 + 2); // the nine widths plus a space each, then CRLF
+
+        // The original escapes less-than, greater-than, double quote, ampersand and
+        // the 0xB0 byte, and leaves the apostrophe alone.
+        MimeType esc;
+        esc.contentType = L"a<b>\"c\"&d'e";
+        const std::wstring vh = BuildReport({esc}, {0}, ExportFormat::HtmlVertical);
+        CHECK(vh.find(L"a&lt;b&gt;&quot;c&quot;&amp;d'e&nbsp;") != std::wstring::npos);
+        if (::GetACP() == 1252)
+        {
+            esc.contentType = L"25\u00B0";
+            CHECK(BuildReport({esc}, {0}, ExportFormat::HtmlHorizontal).find(L"25&deg;") != std::wstring::npos);
+        }
     }
 
     void RegistryWalk()
@@ -241,7 +323,7 @@ namespace
             CHECK(html.find(L"]]&gt;") != std::wstring::npos);
         }
 
-        // Every format reaches the file as the UTF-8 of BuildReport, byte for byte.
+        // Every format reaches the file as the ANSI bytes of BuildReport.
         const rews::test::TempDir dir;
         CHECK(dir.ok());
         for (const ExportFormat f : {ExportFormat::Text, ExportFormat::Tab, ExportFormat::Tabular,
@@ -250,8 +332,9 @@ namespace
             const std::filesystem::path p = dir.path() / L"report.txt";
             CHECK(WriteReport(p.wstring(), rows, all, f));
             const std::vector<unsigned char> got = rews::test::ReadAll(p);
-            const std::string want = Utf8(BuildReport(rows, all, f));
+            const std::string want = Ansi(BuildReport(rows, all, f));
             CHECK(std::string(got.begin(), got.end()) == want);
+            CHECK(EncodeReport(rows, all, f) == want);
         }
 
         // A failed save is reported, never taken as success (Q-M13).
@@ -272,5 +355,6 @@ int main()
 {
     RegistryWalk();
     Reports();
+    OriginalLayouts();
     return rews::test::Report("MIMEViewTests");
 }
