@@ -19,6 +19,8 @@
 #include <atldlgs.h>
 #include <atlmisc.h>
 #include <shellapi.h>
+#include <memory>
+#include <thread>
 #include <vector>
 #include <string>
 #include <unordered_set>
@@ -34,6 +36,8 @@
 #include "Dialogs.h"
 
 extern CAppModule _Module;
+
+constexpr UINT WM_APP_SCANDONE = WM_APP + 1; // wParam scan number, lParam owned ScanResult
 
 class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 {
@@ -60,10 +64,15 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     HACCEL m_hAccel = nullptr;
     HCURSOR m_splitCursor = nullptr;
     CFindReplaceDialog* m_pFind = nullptr;
+    ProcessMemory m_mem;          // read handle to m_pid, kept open (N-M6)
+    std::wstring m_scanError;     // the last scan's error, shown in the status bar (A-M5)
+    WPARAM m_scanNumber = 0;      // results of an older scan are dropped
+    bool m_rescan = false;        // Refresh asked for while a scan ran
     UINT m_findMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
 
     bool m_dragging = false;
     int m_bandTop = 0, m_bandBottom = 0; // current pane band in client coords
+    std::jthread m_scan;          // last, so it stops and joins first
 
     CMainFrame();
 
@@ -80,6 +89,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     MSG_WM_MOUSEMOVE(OnMouseMove)
     MSG_WM_LBUTTONUP(OnLButtonUp)
     MESSAGE_HANDLER(m_findMsg, OnFindReplace)
+    MESSAGE_HANDLER(WM_APP_SCANDONE, OnScanDone)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_GETDISPINFO, OnGetDispInfo)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_COLUMNCLICK, OnColumnClick)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_ITEMCHANGED, OnItemChanged)
@@ -140,12 +150,14 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     // ---- data -----------------------------------------------------------
     HeapScanOptions ScanOptions() const;
     void Refresh();
+    LRESULT OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&);
+    void StopScan();
     void SortItems();
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&);
     void EnsurePreview(HeapBlock& b);
     LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL&);
     LRESULT OnCustomDraw(int, LPNMHDR p, BOOL&);
-    LRESULT OnItemChanged(int, LPNMHDR, BOOL&);
+    LRESULT OnItemChanged(int, LPNMHDR p, BOOL&);
     void UpdateStatus();
 
     // ---- lower pane -----------------------------------------------------
@@ -189,7 +201,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     LRESULT OnFind(WORD, WORD, HWND, BOOL&);
     LRESULT OnFindReplace(UINT, WPARAM, LPARAM lParam, BOOL&);
     void FindNext(const std::wstring& needle, bool down);
-    void CopyToClipboard(const std::wstring& text);
 
     // ---- config ---------------------------------------------------------
     void LoadConfig();
