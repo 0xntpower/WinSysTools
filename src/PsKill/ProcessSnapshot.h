@@ -1,61 +1,25 @@
-// PsKill process snapshot and tree walk: the NtQuerySystemInformation record
-// layout, the enumeration (sub_1400045F0), the name match, and the ancestry walk
-// used by the tree kill (sub_1400046A0). See analysis/PsKill.md for the sub_ map.
+// PsKill process snapshot and tree walk: the enumeration (sub_1400045F0), the
+// name match, and the ancestry walk used by the tree kill (sub_1400046A0). See
+// analysis/PsKill.md for the sub_ map. The SYSTEM_PROCESS_INFORMATION layout and
+// the growing query come from common/NtDefs.h, which checks the layout on x86
+// and x64 alike.
 #pragma once
 
 #include "PsKillCommon.h"
+#include "../common/ByteReader.h"
+#include "../common/NtDefs.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <set>
+#include <map>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace pskill
 {
-    // NtQuerySystemInformation information class for the process list.
-    constexpr ULONG kSystemProcessInformation = 5;
-
-    using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
-
-    // windows.h does not declare UNICODE_STRING, and winternl.h would collide with
-    // the struct below, so the counted string is spelled out here. On x64 the
-    // 4-byte gap after MaximumLength puts Buffer at offset 8, matching the OS.
-    struct CountedUnicodeString
-    {
-        USHORT Length = 0;
-        USHORT MaximumLength = 0;
-        PWSTR Buffer = nullptr;
-    };
-
-    // Layout of SYSTEM_PROCESS_INFORMATION on x64. Only the fields the tool reads
-    // are named, the rest are padding chosen so the named offsets land exactly
-    // where the original indexes them (PID at 0x50, parent at 0x58, creation time
-    // at 0x20, image-name UNICODE_STRING at 0x38).
-    struct SystemProcessInformation
-    {
-        ULONG nextEntryOffset;            // 0x00
-        ULONG numberOfThreads;            // 0x04
-        LARGE_INTEGER workingSetPrivate;  // 0x08
-        ULONG hardFaultCount;             // 0x10
-        ULONG numberOfThreadsHighWater;   // 0x14
-        ULONGLONG cycleTime;              // 0x18
-        LARGE_INTEGER createTime;         // 0x20
-        LARGE_INTEGER userTime;           // 0x28
-        LARGE_INTEGER kernelTime;         // 0x30
-        CountedUnicodeString imageName;   // 0x38
-        LONG basePriority;                // 0x48
-        ULONG_PTR uniqueProcessId;        // 0x50
-        ULONG_PTR inheritedFromProcessId; // 0x58
-    };
-
-    static_assert(offsetof(SystemProcessInformation, createTime) == 0x20);
-    static_assert(offsetof(SystemProcessInformation, imageName) == 0x38);
-    static_assert(offsetof(SystemProcessInformation, uniqueProcessId) == 0x50);
-    static_assert(offsetof(SystemProcessInformation, inheritedFromProcessId) == 0x58);
-
     // One row of the process snapshot in the form the tool actually uses.
     struct ProcessRecord
     {
@@ -65,60 +29,78 @@ namespace pskill
         std::string name;
     };
 
-    // Build the process snapshot through NtQuerySystemInformation. Mirrors
-    // sub_1400045F0, which grows the buffer until the query fits.
-    [[nodiscard]] inline std::vector<ProcessRecord> SnapshotProcesses()
+    // The image name of one record. The UNICODE_STRING points back into the
+    // snapshot buffer, so it is read only when it lies wholly inside it.
+    [[nodiscard]] inline std::string ImageNameOf(std::span<const BYTE> bytes, const rews::nt::UnicodeString& image)
+    {
+        if (image.Buffer == nullptr || image.Length == 0 || bytes.empty())
+        {
+            return {};
+        }
+        const auto base = reinterpret_cast<std::uintptr_t>(bytes.data());
+        const auto at = reinterpret_cast<std::uintptr_t>(image.Buffer);
+        if (at < base || at - base > bytes.size() || bytes.size() - (at - base) < image.Length)
+        {
+            return {};
+        }
+        std::wstring wide(image.Length / sizeof(wchar_t), L'\0');
+        std::memcpy(wide.data(), bytes.data() + (at - base), wide.size() * sizeof(wchar_t));
+        const int chars = static_cast<int>(wide.size());
+        const int need = ::WideCharToMultiByte(CP_ACP, 0, wide.data(), chars, nullptr, 0, nullptr, nullptr);
+        if (need <= 0)
+        {
+            return {};
+        }
+        std::string name(static_cast<size_t>(need), '\0');
+        if (::WideCharToMultiByte(CP_ACP, 0, wide.data(), chars, name.data(), need, nullptr, nullptr) != need)
+        {
+            return {};
+        }
+        return name;
+    }
+
+    // Walk the SystemProcessInformation records of a snapshot. Every record and
+    // every name is checked against the buffer, so a short or hostile buffer
+    // ends the walk instead of reading past it.
+    [[nodiscard]] inline std::vector<ProcessRecord> ParseProcessSnapshot(std::span<const BYTE> bytes)
     {
         std::vector<ProcessRecord> records;
-        const HMODULE ntdll = ::GetModuleHandleA("ntdll.dll");
-        if (ntdll == nullptr)
+        const rews::ByteReader reader(bytes.data(), bytes.size());
+        size_t offset = 0;
+        for (;;)
         {
-            return records;
-        }
-        const auto query = reinterpret_cast<NtQuerySystemInformationFn>(
-            reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQuerySystemInformation")));
-        if (query == nullptr)
-        {
-            return records;
-        }
-
-        ULONG size = 1000;
-        std::vector<BYTE> buffer(size);
-        ULONG needed = 0;
-        while (query(kSystemProcessInformation, buffer.data(), size, &needed) != 0)
-        {
-            size += 10000;
-            buffer.assign(size, 0);
-        }
-
-        for (ULONG offset = 0;;)
-        {
-            const auto* entry = reinterpret_cast<const SystemProcessInformation*>(buffer.data() + offset);
-            ProcessRecord record;
-            record.pid = static_cast<DWORD>(entry->uniqueProcessId);
-            record.parentPid = static_cast<DWORD>(entry->inheritedFromProcessId);
-            record.createTime = entry->createTime.QuadPart;
-            if (entry->imageName.Buffer != nullptr && entry->imageName.Length != 0)
-            {
-                const int chars = entry->imageName.Length / static_cast<USHORT>(sizeof(WCHAR));
-                const int bytes =
-                    ::WideCharToMultiByte(CP_ACP, 0, entry->imageName.Buffer, chars, nullptr, 0, nullptr, nullptr);
-                if (bytes > 0)
-                {
-                    record.name.resize(static_cast<size_t>(bytes));
-                    ::WideCharToMultiByte(CP_ACP, 0, entry->imageName.Buffer, chars, record.name.data(), bytes, nullptr,
-                                          nullptr);
-                }
-            }
-            records.push_back(std::move(record));
-
-            if (entry->nextEntryOffset == 0)
+            const auto entry = reader.At<rews::nt::SystemProcessInformation>(offset);
+            if (!entry)
             {
                 break;
             }
-            offset += entry->nextEntryOffset;
+            ProcessRecord record;
+            record.pid = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(entry->UniqueProcessId));
+            record.parentPid = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(entry->InheritedFromUniqueProcessId));
+            record.createTime = entry->CreateTime.QuadPart;
+            record.name = ImageNameOf(bytes, entry->ImageName);
+            records.push_back(std::move(record));
+
+            if (entry->NextEntryOffset == 0)
+            {
+                break;
+            }
+            offset += entry->NextEntryOffset;
         }
         return records;
+    }
+
+    // Build the process snapshot through NtQuerySystemInformation. Mirrors
+    // sub_1400045F0, which grows the buffer until the query fits. QuerySystem
+    // grows to the size the call reports, so a run makes two or three calls.
+    [[nodiscard]] inline std::vector<ProcessRecord> SnapshotProcesses()
+    {
+        std::vector<BYTE> buffer;
+        if (!rews::nt::NtSuccess(rews::nt::QuerySystem(rews::nt::kSystemProcessInformation, buffer)))
+        {
+            return {};
+        }
+        return ParseProcessSnapshot(buffer);
     }
 
     // A process name matches the target when the target is a case-insensitive
@@ -169,17 +151,20 @@ namespace pskill
         return false;
     }
 
+    // The kill set: each PID with the creation time the snapshot saw for it, so
+    // the kill can check it still names the same process (S-L35).
+    using KillSet = std::map<DWORD, long long>;
+
     // Collect the PIDs to terminate for a root, applying the creation-time guard
     // from the original: only a process created at or after the root can be part
     // of the root's tree. The root itself is always included.
-    inline void CollectTree(const std::vector<ProcessRecord>& procs, DWORD rootPid, long long rootTime,
-                            std::set<DWORD>& out)
+    inline void CollectTree(const std::vector<ProcessRecord>& procs, DWORD rootPid, long long rootTime, KillSet& out)
     {
         for (const auto& p : procs)
         {
             if (p.createTime >= rootTime && IsInTree(procs, p.pid, rootPid))
             {
-                out.insert(p.pid);
+                out.emplace(p.pid, p.createTime);
             }
         }
     }
