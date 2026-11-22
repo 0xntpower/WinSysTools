@@ -13,7 +13,6 @@
     <RootNamespace>DebugView</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>DebugView</ProjectName>
-    <RewsPermissive>true</RewsPermissive>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
@@ -68,18 +67,18 @@
     <ClInclude Include="Capture.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Filter.h" />
-    <ClInclude Include="Eula.h" />
     <ClInclude Include="Export.h" />
     <ClInclude Include="Columns.h" />
     <ClInclude Include="DbgRow.h" />
-    <ClInclude Include="RegKey.h" />
+    <ClInclude Include="LineStore.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="res\DebugView.rc" />
   </ItemGroup>
   <ItemGroup>
-    <Manifest Include="DebugView.manifest" />
+    <Manifest Include="DebugView.manifest" Condition="'$(Platform)'=='x64'" />
+    <Manifest Include="DebugView.Win32.manifest" Condition="'$(Platform)'=='Win32'" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

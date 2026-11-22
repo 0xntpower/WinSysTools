@@ -4,8 +4,8 @@
 // bodies are unchanged: the Win32 DBWIN capture feed, the owner-data report
 // list with its sequence, time, pid and message columns, the filter and
 // highlight view, find, save and clipboard, the config load and save, and the
-// toolbar-light fix (PinToolbarLight after the toolbar is made, OnEraseBkgnd
-// filling the frame with button-face).
+// toolbar-light fix (PinToolbarLight after the toolbar is made, the
+// LightToolbarFrame mixin filling the frame with button-face).
 #include "MainFrame.h"
 
 #include "Capture.h"
@@ -16,6 +16,8 @@
 #include "Export.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/Format.h"
 
 #include <algorithm>
 #include <string>
@@ -32,11 +34,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
         return TRUE;
     }
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
-}
-
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
 }
 
 // ---- creation -----------------------------------------------------------
@@ -82,6 +79,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
 
     ApplyCapture();
     UpdateStatus();
+    SetTimer(kStatusTimer, kStatusMs);
 
     if (m_cfg.havePlacement)
     {
@@ -262,67 +260,73 @@ void CMainFrame::ApplyCapture()
     }
 }
 
-LRESULT CMainFrame::OnDbgLine(UINT, WPARAM, LPARAM lParam, BOOL&)
+// One wake-up per batch (2B.D-H1): take every queued line, add them to the store
+// in one pass, and touch the list once. The status bar follows on the timer.
+LRESULT CMainFrame::OnDbgLine(UINT, WPARAM, LPARAM, BOOL&)
 {
-    DbgRow* row = reinterpret_cast<DbgRow*>(lParam);
-    if (!row)
+    std::vector<DbgRow> batch = m_capture.take();
+    if (batch.empty())
     {
         return 0;
     }
     if (!m_haveBase)
     {
-        m_baseQpc = row->qpc;
+        m_baseQpc = batch.front().qpc;
         m_haveBase = true;
     }
-    row->seq = m_nextSeq++;
-    m_rows.push_back(std::move(*row));
-    delete row;
-
-    TrimHistory();
-
-    int idx = static_cast<int>(m_rows.size()) - 1;
-    if (m_cfg.filter.shows(m_rows[idx].message))
+    const LineStore::AddResult r = m_store.add(std::move(batch), m_cfg.filter, m_cfg.historyDepth);
+    if (r.visible > 0 || r.trimmed)
     {
-        m_view.push_back(idx);
-        m_list.SetItemCountEx(static_cast<int>(m_view.size()), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
-        if (m_cfg.autoScroll && !m_view.empty())
+        const int count = static_cast<int>(m_store.viewSize());
+        if (r.trimmed)
         {
-            m_list.EnsureVisible(static_cast<int>(m_view.size()) - 1, FALSE);
+            // Rows moved up, so every visible row may show another line now.
+            m_list.SetItemCountEx(count, LVSICF_NOSCROLL);
+            m_list.Invalidate(FALSE);
+        }
+        else
+        {
+            m_list.SetItemCountEx(count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+        }
+        if (m_cfg.autoScroll && count > 0)
+        {
+            m_list.EnsureVisible(count - 1, FALSE);
         }
     }
-    UpdateStatus();
+    m_statusDirty = true;
     return 0;
 }
 
-// ponytail: history trim rebuilds the view on overflow, O(n) per trimmed
-// line. Only runs when a non-zero depth is set, the default keeps everything.
 void CMainFrame::TrimHistory()
 {
-    if (m_cfg.historyDepth <= 0 || static_cast<int>(m_rows.size()) <= m_cfg.historyDepth)
+    if (m_store.trim(m_cfg.historyDepth))
     {
-        return;
+        m_list.SetItemCountEx(static_cast<int>(m_store.viewSize()), LVSICF_NOINVALIDATEALL);
+        m_list.Invalidate();
     }
-    int drop = static_cast<int>(m_rows.size()) - m_cfg.historyDepth;
-    m_rows.erase(m_rows.begin(), m_rows.begin() + drop);
-    RebuildView();
 }
 
 void CMainFrame::RebuildView()
 {
-    m_view.clear();
-    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
-    {
-        if (m_cfg.filter.shows(m_rows[i].message))
-        {
-            m_view.push_back(i);
-        }
-    }
-    m_list.SetItemCountEx(static_cast<int>(m_view.size()), LVSICF_NOINVALIDATEALL);
+    m_store.refilter(m_cfg.filter);
+    m_list.SetItemCountEx(static_cast<int>(m_store.viewSize()), LVSICF_NOINVALIDATEALL);
     m_list.Invalidate();
 }
 
+void CMainFrame::OnTimer(UINT_PTR id)
+{
+    if (id != kStatusTimer)
+    {
+        SetMsgHandled(FALSE);
+        return;
+    }
+    if (m_statusDirty)
+    {
+        UpdateStatus();
+    }
+}
 // ---- cell formatting ----------------------------------------------------
-std::wstring CMainFrame::cell(const DbgRow& row, int col)
+std::wstring CMainFrame::cell(const DbgRow& row, int col) const
 {
     switch (col)
     {
@@ -339,7 +343,7 @@ std::wstring CMainFrame::cell(const DbgRow& row, int col)
     }
 }
 
-std::wstring CMainFrame::formatTime(const DbgRow& row)
+std::wstring CMainFrame::formatTime(const DbgRow& row) const
 {
     if (m_cfg.clockTime)
     {
@@ -369,7 +373,7 @@ LRESULT CMainFrame::OnGetDispInfo(int, LPNMHDR p, BOOL&)
 {
     auto* di = reinterpret_cast<NMLVDISPINFOW*>(p);
     int item = di->item.iItem;
-    if (item < 0 || item >= static_cast<int>(m_view.size()))
+    if (item < 0 || static_cast<size_t>(item) >= m_store.viewSize())
     {
         return 0;
     }
@@ -377,7 +381,7 @@ LRESULT CMainFrame::OnGetDispInfo(int, LPNMHDR p, BOOL&)
     {
         int col = m_visCols[di->item.iSubItem];
         static std::wstring text;
-        text = cell(m_rows[m_view[item]], col);
+        text = cell(m_store.viewAt(static_cast<size_t>(item)), col);
         di->item.pszText = const_cast<LPWSTR>(text.c_str());
     }
     return 0;
@@ -399,9 +403,9 @@ LRESULT CMainFrame::OnCustomDraw(int, LPNMHDR p, BOOL&)
     case CDDS_ITEMPREPAINT:
     {
         int item = static_cast<int>(cd->nmcd.dwItemSpec);
-        if (item >= 0 && item < static_cast<int>(m_view.size()))
+        if (item >= 0 && static_cast<size_t>(item) < m_store.viewSize())
         {
-            if (m_cfg.filter.highlights(m_rows[m_view[item]].message))
+            if (m_cfg.filter.highlights(m_store.viewAt(static_cast<size_t>(item)).message))
             {
                 cd->clrTextBk = RGB(255, 255, 0);
             }
@@ -467,17 +471,17 @@ LRESULT CMainFrame::OnToolTip(int, LPNMHDR p, BOOL&)
 
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[128];
-    int sel = m_list.GetSelectedCount();
-    if (sel > 0)
+    m_statusDirty = false;
+    const int lines = static_cast<int>(m_store.viewSize());
+    const int sel = m_list.GetSelectedCount();
+    std::wstring text = sel > 0 ? rews::FormatW(L"%d line(s), %d selected", lines, sel) : rews::FormatW(L"%d line(s)", lines);
+    if (m_store.bytes() > kHistoryWarnBytes)
     {
-        wsprintfW(buf, L"%d line(s), %d selected", static_cast<int>(m_view.size()), sel);
+        // Unbounded history is the default, as in the original. Past 1 GB the
+        // status bar says so, so the user can set a History Depth (2B.D-L2).
+        text += L", history over 1 GB";
     }
-    else
-    {
-        wsprintfW(buf, L"%d line(s)", static_cast<int>(m_view.size()));
-    }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(buf));
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
     const wchar_t* state = m_capture.running() ? L"Capture On" : L"Capture Off";
     ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(state));
 }
@@ -519,9 +523,7 @@ LRESULT CMainFrame::OnCaptureKernel(WORD, WORD, HWND, BOOL&)
 
 LRESULT CMainFrame::OnClear(WORD, WORD, HWND, BOOL&)
 {
-    m_rows.clear();
-    m_view.clear();
-    m_nextSeq = 0;
+    m_store.clear();
     m_haveBase = false;
     m_list.SetItemCount(0);
     m_list.Invalidate();
@@ -535,9 +537,9 @@ LRESULT CMainFrame::OnAutoScroll(WORD, WORD, HWND, BOOL&)
     m_cfg.autoScroll = !m_cfg.autoScroll;
     SyncMenuChecks();
     SyncToolbar();
-    if (m_cfg.autoScroll && !m_view.empty())
+    if (m_cfg.autoScroll && m_store.viewSize() > 0)
     {
-        m_list.EnsureVisible(static_cast<int>(m_view.size()) - 1, FALSE);
+        m_list.EnsureVisible(static_cast<int>(m_store.viewSize()) - 1, FALSE);
     }
     return 0;
 }
@@ -629,6 +631,18 @@ LRESULT CMainFrame::OnFilter(WORD, WORD, HWND, BOOL&)
 }
 
 // ---- selection / clipboard / save ---------------------------------------
+std::vector<std::wstring> CMainFrame::rowCells(size_t viewIdx)
+{
+    std::vector<std::wstring> r;
+    r.reserve(m_visCols.size());
+    const DbgRow& row = m_store.viewAt(viewIdx);
+    for (int c : m_visCols)
+    {
+        r.push_back(cell(row, c));
+    }
+    return r;
+}
+
 Report CMainFrame::buildReport(bool selectedOnly)
 {
     Report rep;
@@ -636,30 +650,22 @@ Report CMainFrame::buildReport(bool selectedOnly)
     {
         rep.headers.push_back(kColumns[c].title);
     }
-    auto addRow = [&](int viewIdx)
-    {
-        std::vector<std::wstring> r;
-        for (int c : m_visCols)
-        {
-            r.push_back(cell(m_rows[m_view[viewIdx]], c));
-        }
-        rep.rows.push_back(std::move(r));
-    };
+    const size_t count = m_store.viewSize();
     if (selectedOnly && m_list.GetSelectedCount() > 0)
     {
         for (int i = m_list.GetNextItem(-1, LVNI_SELECTED); i >= 0; i = m_list.GetNextItem(i, LVNI_SELECTED))
         {
-            if (i < static_cast<int>(m_view.size()))
+            if (static_cast<size_t>(i) < count)
             {
-                addRow(i);
+                rep.rows.push_back(rowCells(static_cast<size_t>(i)));
             }
         }
     }
     else
     {
-        for (int i = 0; i < static_cast<int>(m_view.size()); ++i)
+        for (size_t i = 0; i < count; ++i)
         {
-            addRow(i);
+            rep.rows.push_back(rowCells(i));
         }
     }
     return rep;
@@ -671,8 +677,9 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    std::wstring text = BuildReport(buildReport(true), ExportFormat::Tab, false);
-    CopyToClipboard(text);
+    const std::wstring text = BuildReport(buildReport(true), ExportFormat::Tab, false);
+    // A copy the clipboard refused stays silent, as before.
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, text));
     return 0;
 }
 
@@ -685,28 +692,23 @@ LRESULT CMainFrame::OnSave(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    ExportFormat fmt = (dlg.m_ofn.nFilterIndex == 3) ? ExportFormat::Csv : ExportFormat::Tab;
-    WriteReport(dlg.m_szFileName, buildReport(false), fmt, true);
+    const ExportFormat fmt = (dlg.m_ofn.nFilterIndex == 3) ? ExportFormat::Csv : ExportFormat::Tab;
+    std::vector<std::wstring> headers;
+    for (int c : m_visCols)
+    {
+        headers.push_back(kColumns[c].title);
+    }
+    const bool saved = SaveReport(
+        dlg.m_szFileName, headers, m_store.viewSize(), [this](size_t i) { return rowCells(i); }, fmt, true);
+    if (!saved)
+    {
+        // The save used to report success whatever happened (2B.D-M2).
+        const DWORD err = ::GetLastError();
+        const std::wstring msg = rews::FormatW(L"Could not save %s (error %lu).", dlg.m_szFileName, err);
+        MessageBoxW(msg.c_str(), L"DebugView", MB_OK | MB_ICONERROR);
+    }
     return 0;
 }
-
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
-}
-
 // ---- find ---------------------------------------------------------------
 LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
 {
@@ -715,8 +717,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
+    // The dialog deletes itself when it closes (CFindReplaceDialog::OnFinalMessage)
+    // and FR_DIALOGTERM clears m_pFind. If it is never created, it is deleted here (B-L12).
     m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, m_lastFind.c_str(), nullptr, FR_DOWN, m_hWnd);
+    if (m_pFind->Create(TRUE, m_lastFind.c_str(), nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        delete m_pFind;
+        m_pFind = nullptr;
+    }
     return 0;
 }
 LRESULT CMainFrame::OnFindNext(WORD, WORD, HWND, BOOL&)
@@ -752,20 +760,22 @@ void CMainFrame::OnFindReplaceMsg(LPARAM lParam)
 }
 void CMainFrame::FindText(const std::wstring& what, bool down)
 {
-    if (what.empty() || m_view.empty())
+    const size_t count = m_store.viewSize();
+    if (what.empty() || count == 0)
     {
         return;
     }
+    // Case-insensitive search over the stored text, without copying each line (2B.D-L1).
     std::wstring needle = what;
     std::transform(needle.begin(), needle.end(), needle.begin(), towlower);
-    int start = m_list.GetNextItem(-1, LVNI_FOCUSED);
-    int n = static_cast<int>(m_view.size());
+    auto sameNoCase = [](wchar_t a, wchar_t b) { return towlower(a) == b; };
+    const int start = m_list.GetNextItem(-1, LVNI_FOCUSED);
+    const int n = static_cast<int>(count);
     for (int step = 1; step <= n; ++step)
     {
-        int i = down ? (start + step) % n : ((start - step) % n + n) % n;
-        std::wstring v = m_rows[m_view[i]].message;
-        std::transform(v.begin(), v.end(), v.begin(), towlower);
-        if (v.find(needle) != std::wstring::npos)
+        const int i = down ? (start + step) % n : ((start - step) % n + n) % n;
+        const std::wstring& v = m_store.viewAt(static_cast<size_t>(i)).message;
+        if (std::search(v.begin(), v.end(), needle.begin(), needle.end(), sameNoCase) != v.end())
         {
             m_list.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
             m_list.SetItemState(i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -774,7 +784,6 @@ void CMainFrame::FindText(const std::wstring& what, bool down)
         }
     }
 }
-
 LRESULT CMainFrame::OnAbout(WORD, WORD, HWND, BOOL&)
 {
     CAboutDlg().DoModal(m_hWnd);
@@ -788,6 +797,7 @@ LRESULT CMainFrame::OnExit(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::OnDestroy()
 {
+    KillTimer(kStatusTimer);
     m_capture.stop();
     SyncWidths();
     m_cfg.placement.length = sizeof(m_cfg.placement);
@@ -795,6 +805,7 @@ void CMainFrame::OnDestroy()
     {
         m_cfg.havePlacement = true;
     }
-    m_cfg.save();
+    // The window is closing, so a failed write has nowhere to be shown.
+    static_cast<void>(m_cfg.save());
     PostQuitMessage(0);
 }

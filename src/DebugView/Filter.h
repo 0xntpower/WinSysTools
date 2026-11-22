@@ -3,8 +3,15 @@
 // wildcard, the same grammar the original Filter dialog documents. A line is
 // shown when it matches the include set and no exclude pattern, and is
 // highlighted when it matches the highlight set.
+//
+// The three fields are parsed into lower-cased pattern pieces once, when they
+// change, and each line is lower-cased into one reused buffer (2B.D-M1), so a
+// flood no longer splits and lower-cases every pattern for every line. The
+// fields stay plain public strings for the dialog and the config. A change to
+// any of them is noticed on the next match, which recompiles.
 #pragma once
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cwctype>
 
@@ -15,29 +22,66 @@ class Filter
     std::wstring exclude;
     std::wstring highlight;
 
-    bool shows(const std::wstring& line) const
+    [[nodiscard]] bool shows(std::wstring_view line) const
     {
-        std::wstring lo = lower(line);
-        if (!matchesAny(include, lo, true))
+        ensureCompiled();
+        if ((inc_.matchesAll || !inc_.any) && !exc_.any)
+        {
+            return true; // the default "*" with no exclude: nothing to look at
+        }
+        const std::wstring& lo = lowered(line);
+        if (!inc_.matches(lo, true))
         {
             return false;
         }
-        if (matchesAny(exclude, lo, false))
-        {
-            return false;
-        }
-        return true;
+        return !exc_.matches(lo, false);
     }
 
-    bool highlights(const std::wstring& line) const
+    [[nodiscard]] bool highlights(std::wstring_view line) const
     {
-        return matchesAny(highlight, lower(line), false);
+        ensureCompiled();
+        if (!hi_.any)
+        {
+            return false;
+        }
+        return hi_.matches(lowered(line), false);
     }
 
   private:
-    static std::wstring lower(const std::wstring& s)
+    // One field, compiled: each pattern as its non-empty star-separated pieces.
+    struct PatternSet
     {
-        std::wstring r = s;
+        std::vector<std::vector<std::wstring>> pieces;
+        bool any = false;        // the field held at least one pattern
+        bool matchesAll = false; // one of them was "*"
+
+        // emptyMatchesAll makes an empty field pass every line, which is what
+        // the include field wants. The exclude and highlight fields pass
+        // nothing when empty.
+        [[nodiscard]] bool matches(const std::wstring& lowLine, bool emptyMatchesAll) const
+        {
+            if (!any)
+            {
+                return emptyMatchesAll;
+            }
+            if (matchesAll)
+            {
+                return true;
+            }
+            for (const std::vector<std::wstring>& p : pieces)
+            {
+                if (wildContains(lowLine, p))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    static std::wstring lower(std::wstring_view s)
+    {
+        std::wstring r(s);
         for (wchar_t& c : r)
         {
             c = static_cast<wchar_t>(towlower(c));
@@ -45,34 +89,14 @@ class Filter
         return r;
     }
 
-    // emptyMatchesAll true makes an empty or absent set pass every line, which
-    // is what the include field wants. The exclude and highlight sets pass
-    // nothing when empty.
-    static bool matchesAny(const std::wstring& patterns, const std::wstring& lowLine, bool emptyMatchesAll)
+    const std::wstring& lowered(std::wstring_view s) const
     {
-        std::vector<std::wstring> parts = split(patterns);
-        if (parts.empty())
+        scratch_.assign(s);
+        for (wchar_t& c : scratch_)
         {
-            return emptyMatchesAll;
+            c = static_cast<wchar_t>(towlower(c));
         }
-        bool any = false;
-        for (const std::wstring& p : parts)
-        {
-            if (p.empty())
-            {
-                continue;
-            }
-            any = true;
-            if (p == L"*")
-            {
-                return true;
-            }
-            if (wildContains(lowLine, lower(p)))
-            {
-                return true;
-            }
-        }
-        return any ? false : emptyMatchesAll;
+        return scratch_;
     }
 
     static std::vector<std::wstring> split(const std::wstring& s)
@@ -96,31 +120,77 @@ class Filter
         return out;
     }
 
-    // Match when every wildcard-separated segment of the pattern appears in
-    // order, anywhere in the line. A pattern with no star is a plain substring.
-    static bool wildContains(const std::wstring& line, const std::wstring& pat)
+    static PatternSet compile(const std::wstring& field)
+    {
+        PatternSet set;
+        for (const std::wstring& p : split(field))
+        {
+            set.any = true;
+            if (p == L"*")
+            {
+                set.matchesAll = true;
+            }
+            std::vector<std::wstring> pieces;
+            const std::wstring lp = lower(p);
+            size_t seg = 0;
+            while (seg <= lp.size())
+            {
+                const size_t star = lp.find(L'*', seg);
+                const size_t end = star == std::wstring::npos ? lp.size() : star;
+                if (end > seg)
+                {
+                    pieces.push_back(lp.substr(seg, end - seg));
+                }
+                if (star == std::wstring::npos)
+                {
+                    break;
+                }
+                seg = star + 1;
+            }
+            set.pieces.push_back(std::move(pieces));
+        }
+        return set;
+    }
+
+    void ensureCompiled() const
+    {
+        if (compiled_ && srcInclude_ == include && srcExclude_ == exclude && srcHighlight_ == highlight)
+        {
+            return;
+        }
+        inc_ = compile(include);
+        exc_ = compile(exclude);
+        hi_ = compile(highlight);
+        srcInclude_ = include;
+        srcExclude_ = exclude;
+        srcHighlight_ = highlight;
+        compiled_ = true;
+    }
+
+    // Match when every piece of the pattern appears in order, anywhere in the
+    // line. A pattern with no star is a plain substring, and one made only of
+    // stars has no pieces and matches every line.
+    static bool wildContains(const std::wstring& line, const std::vector<std::wstring>& pieces)
     {
         size_t pos = 0;
-        size_t seg = 0;
-        while (seg < pat.size())
+        for (const std::wstring& piece : pieces)
         {
-            size_t star = pat.find(L'*', seg);
-            std::wstring piece = pat.substr(seg, star == std::wstring::npos ? std::wstring::npos : star - seg);
-            if (!piece.empty())
+            const size_t at = line.find(piece, pos);
+            if (at == std::wstring::npos)
             {
-                size_t at = line.find(piece, pos);
-                if (at == std::wstring::npos)
-                {
-                    return false;
-                }
-                pos = at + piece.size();
+                return false;
             }
-            if (star == std::wstring::npos)
-            {
-                break;
-            }
-            seg = star + 1;
+            pos = at + piece.size();
         }
         return true;
     }
+
+    mutable bool compiled_ = false;
+    mutable std::wstring srcInclude_;
+    mutable std::wstring srcExclude_;
+    mutable std::wstring srcHighlight_;
+    mutable PatternSet inc_;
+    mutable PatternSet exc_;
+    mutable PatternSet hi_;
+    mutable std::wstring scratch_;
 };

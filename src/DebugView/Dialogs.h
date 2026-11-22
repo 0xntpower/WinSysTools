@@ -135,7 +135,7 @@ class CHistoryDlg : public CDialogImpl<CHistoryDlg>
     BOOL OnInitDialog(CWindow, LPARAM)
     {
         SetWindowTextW(L"DebugView History Depth");
-        if (CUpDownCtrl spin = GetDlgItem(IDC_HISTORY_SPIN); spin.IsWindow())
+        if (CUpDownCtrl spin{GetDlgItem(IDC_HISTORY_SPIN)}; spin.IsWindow())
         {
             spin.SetRange32(0, 100000000);
         }
