@@ -1,8 +1,11 @@
 // CredFile.cpp -- Credentials file parsing and DPAPI decode.
 #include "CredFile.h"
 #include "resource.h"
+#include "../common/ByteReader.h"
+#include "../common/UniqueHandle.h"
 #include <windows.h>
 #include <dpapi.h>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -14,6 +17,12 @@ namespace
     const BYTE kDpapiProvider[16] = {0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15, 0xD1, 0x11,
                                      0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97, 0xEB};
 
+    // sub_140019598 drops a file of 0x50 bytes or less, sub_1400193B8 a plaintext of 0x10 or less.
+    constexpr size_t kMinFileBytes = 0x50;
+    constexpr size_t kMinPlainBytes = 0x10;
+    constexpr size_t kVistaHeaderBytes = 0x34;
+    constexpr size_t kXpEntryGap = 16;
+
     std::wstring loadStr(UINT id)
     {
         wchar_t buf[256]{};
@@ -21,14 +30,14 @@ namespace
         return buf;
     }
 
-    DWORD rd32(const BYTE* p)
+    DWORD rd32(const rews::ByteReader& r, size_t off)
     {
-        return p[0] | (p[1] << 8) | (p[2] << 16) | ((DWORD)p[3] << 24);
+        return r.At<DWORD>(off).value_or(0);
     }
 
     long long fileTimeToLL(FILETIME ft)
     {
-        return ((long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        return (static_cast<long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
     }
 
     std::wstring formatFileTime(long long ll, bool gmt)
@@ -37,11 +46,11 @@ namespace
         {
             return L"";
         }
-        FILETIME ft{(DWORD)(ll & 0xFFFFFFFF), (DWORD)((ll >> 32) & 0xFFFFFFFF)};
+        FILETIME ft{static_cast<DWORD>(ll & 0xFFFFFFFF), static_cast<DWORD>((ll >> 32) & 0xFFFFFFFF)};
         FILETIME shown = ft;
-        if (!gmt)
+        if (!gmt && !::FileTimeToLocalFileTime(&ft, &shown))
         {
-            ::FileTimeToLocalFileTime(&ft, &shown);
+            shown = ft; // as before: an unconvertible time shows as stored
         }
         SYSTEMTIME st{};
         if (!::FileTimeToSystemTime(&shown, &st))
@@ -54,26 +63,31 @@ namespace
         return std::wstring(date) + L" " + time;
     }
 
-    // A length-prefixed unicode string -- DWORD byte length, then the bytes.
-    std::wstring readLpwstr(const BYTE* base, size_t size, size_t& cursor)
+    // A length-prefixed unicode string -- DWORD byte length, then the bytes. A
+    // length that runs past the buffer poisons the cursor, so every later field
+    // reads empty too.
+    std::wstring readLpwstr(const rews::ByteReader& r, size_t& cursor)
     {
-        if (cursor + 4 > size)
+        const std::optional<DWORD> len = r.At<DWORD>(cursor);
+        if (!len)
         {
-            cursor = size + 1;
+            cursor = r.Size() + 1;
             return L"";
         }
-        DWORD len = rd32(base + cursor);
-        cursor += 4;
-        if (len == 0 || cursor + len > size)
+        cursor += sizeof(DWORD);
+        if (*len == 0)
         {
-            if (cursor + len > size)
-            {
-                cursor = size + 1;
-            }
             return L"";
         }
-        std::wstring s(reinterpret_cast<const wchar_t*>(base + cursor), len / sizeof(wchar_t));
-        cursor += len;
+        const auto bytes = r.Slice(cursor, *len);
+        if (!bytes)
+        {
+            cursor = r.Size() + 1;
+            return L"";
+        }
+        cursor += *len;
+        std::wstring s(*len / sizeof(wchar_t), L'\0');
+        std::memcpy(s.data(), bytes->data(), s.size() * sizeof(wchar_t));
         if (!s.empty() && s.back() == L'\0')
         {
             s.pop_back();
@@ -83,8 +97,10 @@ namespace
 
     // The credential blob holds the password, usually UTF-16 but sometimes ASCII
     // (the v1.12 fix). Treat it as UTF-16 when a high byte is zero, else ANSI.
-    std::wstring passwordFromBlob(const BYTE* p, size_t n)
+    std::wstring passwordFromBlob(std::span<const std::byte> blob)
     {
+        const auto* p = reinterpret_cast<const BYTE*>(blob.data());
+        const size_t n = blob.size();
         if (n == 0)
         {
             return L"";
@@ -102,8 +118,9 @@ namespace
             }
             if (utf16)
             {
-                std::wstring s(reinterpret_cast<const wchar_t*>(p), n / 2);
-                size_t z = s.find(L'\0');
+                std::wstring s(n / 2, L'\0');
+                std::memcpy(s.data(), p, s.size() * sizeof(wchar_t));
+                const size_t z = s.find(L'\0');
                 if (z != std::wstring::npos)
                 {
                     s.resize(z);
@@ -111,10 +128,17 @@ namespace
                 return s;
             }
         }
-        int wn = ::MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(p), (int)n, nullptr, 0);
-        std::wstring w(wn, L'\0');
-        ::MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(p), (int)n, w.data(), wn);
-        size_t z = w.find(L'\0');
+        const int wn = ::MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(p), static_cast<int>(n), nullptr, 0);
+        if (wn <= 0)
+        {
+            return L"";
+        }
+        std::wstring w(static_cast<size_t>(wn), L'\0');
+        if (::MultiByteToWideChar(CP_ACP, 0, reinterpret_cast<const char*>(p), static_cast<int>(n), w.data(), wn) != wn)
+        {
+            return L"";
+        }
+        const size_t z = w.find(L'\0');
         if (z != std::wstring::npos)
         {
             w.resize(z);
@@ -146,36 +170,69 @@ namespace
         return slash == std::wstring::npos ? path : path.substr(slash + 1);
     }
 
+    // Reads the whole file in one call. A file over kMaxCredFileBytes is not a
+    // Credentials file and is skipped before anything is read (error stays 0).
     bool readWholeFile(const std::wstring& path, std::vector<BYTE>& out, FILETIME& created, FILETIME& modified,
-                       long long& size)
+                       long long& size, DWORD& error)
     {
-        HANDLE h = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        error = 0;
+        const rews::UniqueFile h{::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        if (!h)
+        {
+            error = ::GetLastError();
+            return false;
+        }
+        LARGE_INTEGER li{};
+        if (!::GetFileSizeEx(h.get(), &li) || !::GetFileTime(h.get(), &created, nullptr, &modified))
+        {
+            error = ::GetLastError();
+            return false;
+        }
+        if (li.QuadPart < 0 || li.QuadPart > kMaxCredFileBytes)
         {
             return false;
         }
-        ::GetFileTime(h, &created, nullptr, &modified);
-        LARGE_INTEGER li{};
-        ::GetFileSizeEx(h, &li);
         size = li.QuadPart;
-        out.resize((size_t)li.QuadPart);
+        out.resize(static_cast<size_t>(li.QuadPart));
         DWORD got = 0;
-        bool ok = out.empty() || (::ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
-        ::CloseHandle(h);
-        return ok;
+        if (!out.empty() && (!::ReadFile(h.get(), out.data(), static_cast<DWORD>(out.size()), &got, nullptr) || got != out.size()))
+        {
+            error = ::GetLastError();
+            return false;
+        }
+        return true;
+    }
+
+    // Wipes a plaintext buffer before it is freed (S-L38).
+    void wipe(std::vector<BYTE>& v) noexcept
+    {
+        if (!v.empty())
+        {
+            ::SecureZeroMemory(v.data(), v.size());
+        }
+        v.clear();
     }
 } // namespace
 
+void RenderTimes(CredRecord& rec, bool gmt)
+{
+    rec.cells[3] = formatFileTime(rec.modifiedKey, gmt);
+    rec.cells[11] = formatFileTime(rec.fileModifiedKey, gmt);
+    rec.cells[12] = formatFileTime(rec.fileCreatedKey, gmt);
+}
+
 int LocateDpapiBlob(const BYTE* data, size_t size)
 {
+    const rews::ByteReader r(data, size);
     for (int off = 0; off < 16; ++off)
     {
-        if ((size_t)off + 4 + sizeof(kDpapiProvider) > size)
+        const auto guid = r.Slice(static_cast<size_t>(off) + 4, sizeof(kDpapiProvider));
+        if (!guid)
         {
             break;
         }
-        if (memcmp(data + off + 4, kDpapiProvider, sizeof(kDpapiProvider)) == 0)
+        if (std::memcmp(guid->data(), kDpapiProvider, sizeof(kDpapiProvider)) == 0)
         {
             return off;
         }
@@ -185,30 +242,29 @@ int LocateDpapiBlob(const BYTE* data, size_t size)
 
 bool ParseVistaEntry(const BYTE* plain, size_t size, const DisplayOptions& disp, CredRecord& rec)
 {
-    if (size < 0x34)
+    const rews::ByteReader r(plain, size);
+    if (r.Size() < kVistaHeaderBytes)
     {
         return false;
     }
 
-    DWORD type = rd32(plain + 0x0C);
-    long long lastWritten = (long long)rd32(plain + 0x14) | ((long long)rd32(plain + 0x18) << 32);
-    DWORD persist = rd32(plain + 0x20);
+    const DWORD type = rd32(r, 0x0C);
+    const long long lastWritten = static_cast<long long>(rd32(r, 0x14)) | (static_cast<long long>(rd32(r, 0x18)) << 32);
+    const DWORD persist = rd32(r, 0x20);
 
     size_t cursor = 0x30;
-    std::wstring target = readLpwstr(plain, size, cursor);   // Entry Name
-    readLpwstr(plain, size, cursor);                         // TargetAlias
-    readLpwstr(plain, size, cursor);                         // Comment
-    readLpwstr(plain, size, cursor);                         // UnkData
-    std::wstring userName = readLpwstr(plain, size, cursor); // User Name
+    const std::wstring target = readLpwstr(r, cursor);   // Entry Name
+    static_cast<void>(readLpwstr(r, cursor));             // TargetAlias
+    static_cast<void>(readLpwstr(r, cursor));             // Comment
+    static_cast<void>(readLpwstr(r, cursor));             // UnkData
+    const std::wstring userName = readLpwstr(r, cursor); // User Name
 
     std::wstring password;
-    if (cursor + 4 <= size)
+    if (const std::optional<DWORD> blobSize = r.At<DWORD>(cursor))
     {
-        DWORD blobSize = rd32(plain + cursor);
-        cursor += 4;
-        if (cursor + blobSize <= size)
+        if (const auto blob = r.Slice(cursor + sizeof(DWORD), *blobSize))
         {
-            password = passwordFromBlob(plain + cursor, blobSize);
+            password = passwordFromBlob(*blob);
         }
     }
 
@@ -219,25 +275,67 @@ bool ParseVistaEntry(const BYTE* plain, size_t size, const DisplayOptions& disp,
     rec.cells[7] = userName;                                        // User Name
     rec.cells[8] = password;                                        // Password
     rec.modifiedKey = lastWritten;
-    rec.decryptedSize = (long long)size;
+    rec.decryptedSize = static_cast<long long>(size);
     rec.cells[2] = std::to_wstring(size); // Decrypted Size
     return true;
 }
 
+std::vector<CredRecord> ParsePlaintext(const std::vector<BYTE>& plain, const DisplayOptions& disp, bool& xp)
+{
+    std::vector<CredRecord> out;
+    const rews::ByteReader r(plain.data(), plain.size());
+    xp = rd32(r, 0) == 1 && r.Size() >= sizeof(DWORD);
+    if (xp)
+    {
+        // XP -- several entries, each prefixed, advancing by the entry size plus 16.
+        size_t cursor = 8;
+        while (cursor < r.Size() && r.Size() - cursor > sizeof(DWORD))
+        {
+            const size_t entrySize = rd32(r, cursor);
+            const auto entry = r.Slice(cursor, entrySize);
+            if (entrySize == 0 || !entry)
+            {
+                break;
+            }
+            CredRecord rec;
+            const auto* p = reinterpret_cast<const BYTE*>(entry->data());
+            if (ParseVistaEntry(p, entrySize, disp, rec))
+            {
+                rec.plain.assign(p, p + entrySize);
+                out.push_back(std::move(rec));
+            }
+            cursor += entrySize + kXpEntryGap;
+        }
+    }
+    else
+    {
+        CredRecord rec;
+        if (ParseVistaEntry(plain.data(), plain.size(), disp, rec))
+        {
+            rec.plain = plain;
+            out.push_back(std::move(rec));
+        }
+    }
+    return out;
+}
+
 namespace
 {
-    // Decrypt a DPAPI blob with the running system's key. Returns the plaintext.
+    // Decrypt a DPAPI blob with the running system's key. The original passes no
+    // flags (sub_140018D58). UI_FORBIDDEN makes a blob that wants a prompt fail
+    // instead of raising one. The output is wiped before it is freed.
     bool decryptBlob(const BYTE* blob, size_t size, std::vector<BYTE>& out)
     {
-        DATA_BLOB in{(DWORD)size, const_cast<BYTE*>(blob)};
+        DATA_BLOB in{static_cast<DWORD>(size), const_cast<BYTE*>(blob)};
         DATA_BLOB res{};
-        if (!::CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, 0, &res))
+        if (!::CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &res))
         {
             return false;
         }
-        out.assign(res.pbData, res.pbData + res.cbData);
-        if (res.pbData)
+        if (res.pbData != nullptr)
         {
+            out.assign(res.pbData, res.pbData + res.cbData);
+            ::SecureZeroMemory(res.pbData, res.cbData);
             ::LocalFree(res.pbData);
         }
         return true;
@@ -258,72 +356,52 @@ namespace
     }
 } // namespace
 
-int DecodeFile(const std::wstring& path, const DecodeRequest& req, std::vector<CredRecord>& out)
+int DecodeFile(const std::wstring& path, const DecodeRequest& req, std::vector<CredRecord>& out, DWORD* readError)
 {
     std::vector<BYTE> raw;
     FILETIME created{}, modified{};
     long long fileSize = 0;
-    if (!readWholeFile(path, raw, created, modified, fileSize) || raw.size() <= 0x50)
+    DWORD error = 0;
+    const bool read = readWholeFile(path, raw, created, modified, fileSize, error);
+    if (readError != nullptr)
+    {
+        *readError = error;
+    }
+    if (!read || raw.size() <= kMinFileBytes)
     {
         return 0;
     }
 
-    int blobOff = LocateDpapiBlob(raw.data(), raw.size());
+    const int blobOff = LocateDpapiBlob(raw.data(), raw.size());
     if (blobOff < 0)
     {
         return 0;
     }
 
     std::vector<BYTE> plain;
-    if (!decryptBlob(raw.data() + blobOff, raw.size() - blobOff, plain) || plain.size() <= 0x10)
+    if (!decryptBlob(raw.data() + blobOff, raw.size() - static_cast<size_t>(blobOff), plain) || plain.size() <= kMinPlainBytes)
     {
+        wipe(plain);
         return 0;
     }
 
-    int added = 0;
-    bool xp = plain.size() >= 4 && rd32(plain.data()) == 1;
-    if (xp)
+    bool xp = false;
+    std::vector<CredRecord> recs = ParsePlaintext(plain, req.display, xp);
+    wipe(plain);
+    for (CredRecord& rec : recs)
     {
-        // XP -- several entries, each prefixed, advancing by the entry size plus 16.
-        size_t cursor = 8;
-        while (cursor + 4 < plain.size())
-        {
-            size_t entrySize = rd32(plain.data() + cursor);
-            if (entrySize == 0 || cursor + entrySize > plain.size())
-            {
-                break;
-            }
-            CredRecord rec;
-            if (ParseVistaEntry(plain.data() + cursor, entrySize, req.display, rec))
-            {
-                rec.plain.assign(plain.data() + cursor, plain.data() + cursor + entrySize);
-                fillFileColumns(rec, path, fileSize, created, modified, true, req.display.showTimeInGmt);
-                out.push_back(std::move(rec));
-                ++added;
-            }
-            cursor += entrySize + 16;
-        }
+        fillFileColumns(rec, path, fileSize, created, modified, xp, req.display.showTimeInGmt);
+        out.push_back(std::move(rec));
     }
-    else
-    {
-        CredRecord rec;
-        if (ParseVistaEntry(plain.data(), plain.size(), req.display, rec))
-        {
-            rec.plain = plain;
-            fillFileColumns(rec, path, fileSize, created, modified, false, req.display.showTimeInGmt);
-            out.push_back(std::move(rec));
-            ++added;
-        }
-    }
-    return added;
+    return static_cast<int>(recs.size());
 }
 
-int DecodeFolders(const DecodeRequest& req, std::vector<CredRecord>& out)
+rews::ScanResult<CredRecord> DecodeFolders(const DecodeRequest& req, rews::CancelToken stop)
 {
-    int added = 0;
+    rews::ScanResult<CredRecord> result;
     for (const std::wstring& folder : req.credFolders)
     {
-        if (folder.empty())
+        if (folder.empty() || stop.stop_requested())
         {
             continue;
         }
@@ -332,11 +410,17 @@ int DecodeFolders(const DecodeRequest& req, std::vector<CredRecord>& out)
         {
             spec += L"\\";
         }
-        std::wstring pattern = spec + L"*";
+        const std::wstring pattern = spec + L"*";
         WIN32_FIND_DATAW fd{};
         HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE)
         {
+            // A folder that does not exist is normal (each source lists several).
+            const DWORD e = ::GetLastError();
+            if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND)
+            {
+                result.FailWin32(e, folder);
+            }
             continue;
         }
         do
@@ -345,11 +429,22 @@ int DecodeFolders(const DecodeRequest& req, std::vector<CredRecord>& out)
             {
                 continue;
             }
-            added += DecodeFile(spec + fd.cFileName, req, out);
-        } while (::FindNextFileW(h, &fd));
+            // The find data already gives the size, so an oversize file is never opened.
+            const unsigned long long size = (static_cast<unsigned long long>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            if (size > static_cast<unsigned long long>(kMaxCredFileBytes))
+            {
+                continue;
+            }
+            DWORD readError = 0;
+            static_cast<void>(DecodeFile(spec + fd.cFileName, req, result.items, &readError));
+            if (readError != 0)
+            {
+                result.FailWin32(readError, spec + fd.cFileName);
+            }
+        } while (!stop.stop_requested() && ::FindNextFileW(h, &fd));
         ::FindClose(h);
     }
-    return added;
+    return result;
 }
 
 bool CredSelfTest(std::wstring& detail)
@@ -359,43 +454,43 @@ bool CredSelfTest(std::wstring& detail)
     // is read, written or displayed.
     auto putW = [](std::vector<BYTE>& b, const std::wstring& s)
     {
-        DWORD bytes = (DWORD)(s.size() * sizeof(wchar_t));
-        b.push_back(bytes & 0xFF);
-        b.push_back((bytes >> 8) & 0xFF);
-        b.push_back((bytes >> 16) & 0xFF);
-        b.push_back((bytes >> 24) & 0xFF);
+        DWORD bytes = static_cast<DWORD>(s.size() * sizeof(wchar_t));
+        b.push_back(static_cast<BYTE>(bytes & 0xFF));
+        b.push_back(static_cast<BYTE>((bytes >> 8) & 0xFF));
+        b.push_back(static_cast<BYTE>((bytes >> 16) & 0xFF));
+        b.push_back(static_cast<BYTE>((bytes >> 24) & 0xFF));
         const BYTE* p = reinterpret_cast<const BYTE*>(s.data());
         b.insert(b.end(), p, p + bytes);
     };
     auto put32 = [](std::vector<BYTE>& b, DWORD v)
     {
-        b.push_back(v & 0xFF);
-        b.push_back((v >> 8) & 0xFF);
-        b.push_back((v >> 16) & 0xFF);
-        b.push_back((v >> 24) & 0xFF);
+        b.push_back(static_cast<BYTE>(v & 0xFF));
+        b.push_back(static_cast<BYTE>((v >> 8) & 0xFF));
+        b.push_back(static_cast<BYTE>((v >> 16) & 0xFF));
+        b.push_back(static_cast<BYTE>((v >> 24) & 0xFF));
     };
 
     const long long knownTime = 0x01D9A1B2C3D4E5F6LL; // arbitrary fixed FILETIME
     std::vector<BYTE> blob;
-    put32(blob, 0);                                       // 0x00 credFlags
-    put32(blob, 0);                                       // 0x04 credSize
-    put32(blob, 0);                                       // 0x08 credUnk0
-    put32(blob, 1);                                       // 0x0C type = Generic
-    put32(blob, 0);                                       // 0x10 flags
-    put32(blob, (DWORD)(knownTime & 0xFFFFFFFF));         // 0x14 lastWritten low
-    put32(blob, (DWORD)((knownTime >> 32) & 0xFFFFFFFF)); // 0x18 lastWritten high
-    put32(blob, 0);                                       // 0x1C unk
-    put32(blob, 2);                                       // 0x20 persist = Local Machine
-    put32(blob, 0);                                       // 0x24 attributeCount
-    put32(blob, 0);                                       // 0x28 unk0
-    put32(blob, 0);                                       // 0x2C unk1
-    putW(blob, L"SelfTestEntry");                         // Target -> Entry Name
-    putW(blob, L"");                                      // TargetAlias
-    putW(blob, L"");                                      // Comment
-    putW(blob, L"");                                      // UnkData
-    putW(blob, L"SelfTestUser");                          // UserName
-    std::wstring pw = L"SyntheticPass123";                // synthetic, not a real secret
-    put32(blob, (DWORD)(pw.size() * sizeof(wchar_t)));
+    put32(blob, 0);                                                   // 0x00 credFlags
+    put32(blob, 0);                                                   // 0x04 credSize
+    put32(blob, 0);                                                   // 0x08 credUnk0
+    put32(blob, 1);                                                   // 0x0C type = Generic
+    put32(blob, 0);                                                   // 0x10 flags
+    put32(blob, static_cast<DWORD>(knownTime & 0xFFFFFFFF));         // 0x14 lastWritten low
+    put32(blob, static_cast<DWORD>((knownTime >> 32) & 0xFFFFFFFF)); // 0x18 lastWritten high
+    put32(blob, 0);                                                   // 0x1C unk
+    put32(blob, 2);                                                   // 0x20 persist = Local Machine
+    put32(blob, 0);                                                   // 0x24 attributeCount
+    put32(blob, 0);                                                   // 0x28 unk0
+    put32(blob, 0);                                                   // 0x2C unk1
+    putW(blob, L"SelfTestEntry");                                     // Target -> Entry Name
+    putW(blob, L"");                                                  // TargetAlias
+    putW(blob, L"");                                                  // Comment
+    putW(blob, L"");                                                  // UnkData
+    putW(blob, L"SelfTestUser");                                      // UserName
+    std::wstring pw = L"SyntheticPass123";                            // synthetic, not a real secret
+    put32(blob, static_cast<DWORD>(pw.size() * sizeof(wchar_t)));
     const BYTE* pwb = reinterpret_cast<const BYTE*>(pw.data());
     blob.insert(blob.end(), pwb, pwb + pw.size() * sizeof(wchar_t));
 

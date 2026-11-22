@@ -166,7 +166,7 @@ class CDecryptOptionsDlg : public CDialogImpl<CDecryptOptionsDlg>
     {
         SetWindowTextW(L"Credentials Decryption Options");
 
-        CComboBox source = GetDlgItem(IDC_DEC_SOURCE);
+        CComboBox source{GetDlgItem(IDC_DEC_SOURCE)};
         for (UINT id = IDS_SOURCE_BASE + 1; id <= IDS_SOURCE_BASE + 4; ++id)
         {
             wchar_t buf[256]{};
@@ -196,7 +196,7 @@ class CDecryptOptionsDlg : public CDialogImpl<CDecryptOptionsDlg>
         SetDlgItemTextW(IDC_DEC_REGHIVE, hive.c_str());
         SetDlgItemTextW(IDC_DEC_PASSWORD, m_cfg.password_.c_str());
 
-        if (CComboBox user = GetDlgItem(IDC_DEC_USERNAME); user.m_hWnd)
+        if (CComboBox user{GetDlgItem(IDC_DEC_USERNAME)}; user.m_hWnd)
         {
             wchar_t name[256]{};
             DWORD cch = 256;
@@ -211,7 +211,7 @@ class CDecryptOptionsDlg : public CDialogImpl<CDecryptOptionsDlg>
 
     LRESULT OnOK(WORD, WORD, HWND, BOOL&)
     {
-        CComboBox source = GetDlgItem(IDC_DEC_SOURCE);
+        CComboBox source{GetDlgItem(IDC_DEC_SOURCE)};
         int sel = source.GetCurSel();
         m_cfg.dataSource = (sel >= 0 && sel <= 3) ? sel + 1 : 2;
         m_cfg.credFolder1 = textOf(GetDlgItem(IDC_DEC_CREDFOLDER1));

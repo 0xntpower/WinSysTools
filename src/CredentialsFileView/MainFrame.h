@@ -19,8 +19,10 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <thread>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/FileOut.h"
 #include "CredRecord.h"
 #include "CredFile.h"
 #include "Columns.h"
@@ -46,11 +48,17 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     int m_splitPos = 0;
     bool m_dragging = false;
 
-    std::vector<CredRecord> m_all;
+    // The decoded entries, sorted in place (no second copy of the secrets, N-L3).
     std::vector<CredRecord> m_items;
     Config m_cfg;
     HACCEL m_hAccel = nullptr;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr; // owned by its window, it deletes itself
+    rews::TempReportList m_reports;        // HTML reports, deleted at exit (S-M20)
+
+    // The folder scan runs on a worker (Q-M18) and posts its ScanResult back.
+    static constexpr UINT kScanDoneMsg = WM_APP + 0x51;
+    std::jthread m_scan;
+    std::wstring m_scanError; // the scan's first error, shown in status bar part 1 (A-M5)
     int m_rclickRow = -1, m_rclickCol = -1;
     UINT m_uFindMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
     bool m_promptOnShow = true; // show the Decryption Options dialog on first display
@@ -66,6 +74,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
         lResult = 0;
         return TRUE;
     }
+    MESSAGE_HANDLER(kScanDoneMsg, OnScanDone)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MSG_WM_SIZE(OnSize)
@@ -136,6 +145,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     // ---- data -----------------------------------------------------------
     void Refresh();
+    void StopScan();
+    LRESULT OnScanDone(UINT, WPARAM, LPARAM lParam, BOOL&);
     void ApplyFilterAndSort();
     void SortItems();
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&);
@@ -188,6 +199,5 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     // ---- notifications --------------------------------------------------
     LRESULT OnDblClk(int, LPNMHDR, BOOL&);
     LRESULT OnRClick(int, LPNMHDR p, BOOL&);
-    void CopyToClipboard(const std::wstring& text);
     void OnDestroy();
 };

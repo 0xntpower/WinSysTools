@@ -10,6 +10,7 @@
 // shared config layer encodes them. The login password is never persisted.
 #pragma once
 #include "Columns.h"
+#include "../common/CfgIni.h"
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -51,17 +52,11 @@ struct Config
         resetColumns();
     }
 
+    // The module path at any length, its extension (never a dot in a folder name)
+    // replaced by .cfg, as sub_140007E14 builds it.
     [[nodiscard]] static std::wstring DefaultPath()
     {
-        wchar_t exe[MAX_PATH]{};
-        ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring p = exe;
-        size_t dot = p.rfind(L'.');
-        if (dot != std::wstring::npos)
-        {
-            p.resize(dot);
-        }
-        return p + L".cfg";
+        return cfgini::DefaultPath();
     }
 
     void resetColumns()
@@ -87,9 +82,7 @@ struct Config
         };
         auto gs = [&](const wchar_t* n)
         {
-            wchar_t buf[1024]{};
-            ::GetPrivateProfileStringW(L"General", n, L"", buf, 1024, f);
-            return std::wstring(buf);
+            return cfgini::GetStr(path, n); // any length, a long folder path is not cut
         };
 
         markOddEvenRows = gi(L"MarkOddEvenRows", markOddEvenRows) != 0;
@@ -205,7 +198,10 @@ struct Config
     }
 
   private:
-    // The INI layer encodes a blob as space-separated uppercase hex bytes ("%02X ").
+    // A blob is uppercase hex bytes separated by one space, with no trailing space:
+    // the original's writer (FUN_140011e64, rea) prints "%2.2X " per byte and then
+    // ends the string on the last space. cfgini::PutBlob keeps that space, so it is
+    // not used here (requests\G4.md R1).
     [[nodiscard]] static std::wstring toHex(const void* data, size_t bytes)
     {
         const BYTE* p = static_cast<const BYTE*>(data);
