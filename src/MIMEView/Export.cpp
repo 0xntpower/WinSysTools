@@ -2,8 +2,9 @@
 #include "Export.h"
 #include "Columns.h"
 #include <windows.h>
-#include <fstream>
 #include <algorithm>
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 
 namespace
 {
@@ -30,9 +31,11 @@ namespace
     std::string toUtf8(const std::wstring& w)
     {
         if (w.empty()) return {};
-        int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
+        const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (n <= 0) return {};
+        std::string out(static_cast<size_t>(n), '\0');
+        if (::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr) != n)
+            return {};
         return out;
     }
 }
@@ -135,10 +138,19 @@ bool WriteReport(const std::wstring& path,
                  const std::vector<int>& columns,
                  ExportFormat format)
 {
-    std::ofstream f(path, std::ios::binary);
+    // CreateFile and a checked WriteFile, so GetLastError says why a save failed.
+    const rews::UniqueFile f{::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (!f) return false;
-    f << toUtf8(BuildReport(items, columns, format));
-    return f.good();
+    return WriteReport(f.get(), items, columns, format);
+}
+
+bool WriteReport(void* file,
+                 const std::vector<MimeType>& items,
+                 const std::vector<int>& columns,
+                 ExportFormat format)
+{
+    return rews::WriteAll(static_cast<HANDLE>(file), toUtf8(BuildReport(items, columns, format)));
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

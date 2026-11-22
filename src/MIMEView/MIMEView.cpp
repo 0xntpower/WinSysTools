@@ -9,7 +9,6 @@
 #include "MimeType.h"
 #include "Export.h"
 #include "Columns.h"
-#include "RegKey.h"
 
 CAppModule _Module;
 
@@ -39,7 +38,8 @@ namespace
                 if (file.empty()) return true; // switch present but no file: nothing to do, still "handled"
                 std::vector<int> cols;
                 for (int c = 0; c < kColumnCount; ++c) cols.push_back(c);
-                WriteReport(file, EnumerateMimeTypes(), cols, fmt);
+                // The original exits 0 whether or not the file could be written.
+                static_cast<void>(WriteReport(file, EnumerateMimeTypes().items, cols, fmt));
                 return true;
             }
         }
@@ -59,7 +59,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
         return 0;
 
     PinToLightMode();
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES };
     ::InitCommonControlsEx(&icc);
 
