@@ -60,6 +60,8 @@ Reproduced faithfully:
   `-md`, `-mp`, `-vsym`, `-b`, `-y`, `-?`) and the pass-through of every other token
   to the debugger command line.
 - The usage text (byte-identical, 39 lines).
+- Superseded 2026-11-22. The current directory and `C:\debuggers` are no longer
+  searched, see "Debugger discovery hardened".
 - Debugger discovery (sub_14000B7D0 and sub_14000B570): the `-k` override, `-w`
   windbg versus the default kd, the candidate directories
   `%ProgramFiles%\Debugging Tools for Windows (x64)`,
@@ -155,8 +157,7 @@ MSBuild src\LiveKd\LiveKd.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 Output `src\LiveKd\x64\{Debug,Release}\LiveKd.exe`. The repo-wide
 `Directory.Build.targets` applies the Release hardening and optimization flags. The
 only build warning is the benign `D9025: overriding '/Ob2' with '/Ob3'` that every
-tool in the repo emits from that shared targets file. The project is not added to
-`sysinternals.sln`, per the task.
+tool in the repo emits from that shared targets file. Built from `sysinternals.sln`.
 
 ## Refactor into units (HRC v1.1 style pass)
 
@@ -230,3 +231,100 @@ were not exercised.
 Deliberate deviation for safety. The original sets each install folder as the current directory and calls `SearchPath(nullptr)`, so it also runs a `kd.exe` from the folder LiveKd was started in and from `C:\debuggers`, which any authenticated user can create. LiveKd runs elevated, so that is a standard-user to admin path. `DiscoverDebugger` now checks absolute candidates only, in the original order: LiveKd's own folder, `%ProgramFiles%\Debugging Tools for Windows (x64)`, the absolute entries of PATH, `%ProgramFiles%\Debugging Tools for Windows 64-bit`, then `WindowsDebuggersRoot\x64`. The current directory, relative PATH entries and `C:\debuggers` are no longer searched. `-k` is unchanged. The registry read now uses `RegGetValueA` with `RRF_RT_REG_SZ`, so the root is always terminated.
 
 Validated with a harness built against the old and new `Debugger.h`, started from a folder holding a planted `kd.exe`. The old code picks the planted file. The new code picks `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe` through PATH, also with `.` prepended to PATH. Debug and Release x64 build clean.
+
+## Deviations
+
+1. **Debugger discovery.** The current directory, relative PATH entries and
+   `C:\debuggers` are not searched, see "Debugger discovery hardened" above.
+2. **Dump file creation (S-M3, 2026-11-22).** See "Review fix pass" below.
+3. **Symbol folder and server (S-M12, 2026-11-22).** See "Review fix pass" below.
+4. **Out of scope by design.** The legacy driver path, the mirror dump and Hyper-V
+   debugging, see "Scope and safety".
+
+## Exit codes
+
+| Code | When |
+|------|------|
+| 0 | `-o` wrote the dump, or the debugger loop ended ("Exiting LiveKd.") |
+| -1 | not elevated, `SeDebugPrivilege` not enabled, usage or `-?`, `-mp` naming no openable process, a Windows older than 8.1, the dump failed, no debugger found, `-k` without a full path, symbols declined or the symbol folder refused, the debugger could not start |
+| 1 | the EULA is not accepted |
+
+Unelevated, every argument ends at the elevation check with -1, which is what the
+validation rows record. The original returns the same -1 there.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. LiveKd has no `-nobanner`, so the regress cases drop those two lines
+on both sides.
+
+## Review fix pass (2026-11-22)
+
+Rows S-M3, S-M12, T-H3 (the local half), A-M3, B-L3, D-H1, D-M5, D-M6, D-M7 and
+D-M13 of the review. Nothing in this pass took a live dump or started a debugger on
+this machine. Every LiveKd run here was unelevated and stopped at the elevation
+check, and the dump-file and symbol code was exercised through `tests\LiveKdTests`.
+
+### What changed
+
+- **Dump file (S-M3).** IDA on `sub_140009830` shows the original creating the
+  dump with `CREATE_ALWAYS`, share 7, then setting the protected DACL through
+  `SetSecurityInfo` (`sub_1400023D0`). `CREATE_ALWAYS` writes through a symbolic
+  or hard link planted at the name, and the recreation never re-applied the DACL,
+  so an existing file kept its old one. `CreateDumpFile` now refuses a path through
+  a junction or directory symbolic link, removes an existing name with POSIX delete
+  semantics (the link itself, never what it points at), and creates a new file with
+  `CREATE_NEW`, `FILE_FLAG_OPEN_REPARSE_POINT`, no sharing and the protected DACL
+  from the start, then checks it has one link. An existing regular file at the
+  `-o` path is still replaced, as before. No overwrite switch was added (lead
+  decision: no new options).
+- **Symbol path (S-M12).** IDA on `sub_14000AAD0` shows `fgetchar()` for the y/n
+  answer followed by `fflush(stdin)`, then `fgets` for the folder, the default
+  `c:\Symbols`, and `srv*%s*http://msdl.microsoft.com/download/symbols`. The
+  recreation read the answer with `getchar` and no flush, so the line end was taken
+  as an empty folder and the default always won. Now each answer is one `fgets`
+  line. Only an answer starting with `n` declines, as in the original, and no input
+  at all declines.
+- **Handles (B-L3).** The local `ScopedHandle` is gone, replaced by
+  `rews::UniqueHandle` and `rews::UniqueFile` at each site.
+- **EULA (A-M3).** The keys come from `common\Eula.h`: the suite-wide flags under
+  HKLM and HKCU `Software\Sysinternals`, then `Software\Sysinternals\LiveKd`, the
+  64-bit view, any nonzero value, written on every accepted run. The console
+  notice keeps LiveKd's own wording.
+- **Windows directory.** `GetWindowsDirectoryA` is checked before the default dump
+  path is built (an `/analyze` finding).
+
+### Deliberate deviations
+
+1. **Symbol folder and server (S-M12).** The default folder is
+   `C:\ProgramData\Symbols` instead of `c:\Symbols`, the prompt says so, and the
+   symbol path is `srv*<folder>*https://msdl.microsoft.com/download/symbols`. Any
+   user can create `c:\Symbols` at the drive root and fill it with symbol files the
+   elevated debugger then parses. The folder, default or typed, is created with a
+   protected DACL for SYSTEM, Administrators and the current user. An existing one
+   is accepted only when it is a real directory owned by one of those, otherwise
+   LiveKd prints "The symbol folder <path> could not be made, or is not owned by an
+   administrator." and exits -1. The original kept a typed folder's line end in the
+   path. The recreation strips it.
+2. **Dump creation refusals (S-M3).** A dump path through a junction or directory
+   symbolic link, or a new file that already has a second link, fails with
+   "Error creating livekd dump data:" where the original wrote through it.
+
+### Validation
+
+| Case | Original | After | Exit |
+|------|----------|-------|------|
+| `-accepteula`, `-?`, `-o x.dmp` unelevated | the elevation message | identical but the credit lines | -1 |
+
+`tests\LiveKdTests` (Debug, Release, Asan, Analyze x64), 48 checks: a new dump
+file gets one link and the protected DACL, an existing file with an open DACL is
+replaced by an empty new one, a hard link planted at the name leaves the file it
+shares untouched, a junction on the way is refused and nothing lands in its target,
+a directory at the name is left alone, the symbol prompt with scripted input
+(default, typed folder, CRLF, `n`, no input, `N`), the symbol path text, the folder
+DACL and the junction and file refusals, a `kd.exe` planted in the current
+directory is never picked, and the EULA descriptor. The symbolic-link case needs
+Developer Mode and was skipped here (error 1314). The elevated half of T-H3, a
+marker `kd.exe` in the start folder and in `C:\debuggers` with LiveKd run elevated,
+belongs in the WinLab VM, see the G8 report.

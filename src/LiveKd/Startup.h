@@ -5,41 +5,28 @@
 
 #include "LiveKdCommon.h"
 
+#include "../common/Eula.h"
+
 namespace livekd
 {
     using RtlGetVersionFn = LONG(NTAPI*)(PRTL_OSVERSIONINFOW);
 
-    // EULA gate (sub_1400018B0). Matches the standalone Sysinternals pattern: the
-    // suite-wide flag under HKLM or HKCU\Software\Sysinternals, or the per-tool
-    // flag under HKCU\Software\Sysinternals\LiveKd.
-    constexpr wchar_t kSysinternalsKey[] = L"Software\\Sysinternals";
-    constexpr wchar_t kLiveKdKey[] = L"Software\\Sysinternals\\LiveKd";
-
-    [[nodiscard]] inline bool EulaFlagSet(HKEY root, const wchar_t* sub)
+    // EULA gate (sub_1400018B0) through the shared descriptor (A-M3). Matches the
+    // standalone Sysinternals pattern: the suite-wide flag under HKLM or
+    // HKCU\Software\Sysinternals, or the per-tool flag under
+    // HKCU\Software\Sysinternals\LiveKd, read from the 64-bit view, any nonzero
+    // value, and the per-tool flag written on every accepted run. The notice text
+    // is LiveKd's own, so the prompt stays here.
+    [[nodiscard]] inline rews::eula::Descriptor EulaDescriptor()
     {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0;
-        DWORD cb = sizeof(data);
-        const LSTATUS st =
-            RegQueryValueExW(key, L"EulaAccepted", nullptr, nullptr, reinterpret_cast<LPBYTE>(&data), &cb);
-        RegCloseKey(key);
-        return st == ERROR_SUCCESS && data != 0;
-    }
-
-    inline void WriteEulaAccepted()
-    {
-        HKEY key = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, kLiveKdKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) ==
-            ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            RegSetValueExW(key, L"EulaAccepted", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            RegCloseKey(key);
-        }
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\LiveKd";
+        d.title = L"LiveKd";
+        d.checks = rews::eula::Checks::SuiteAndApp;
+        d.view = KEY_WOW64_64KEY;
+        d.requireDword = false;
+        d.record = rews::eula::Record::Always;
+        return d;
     }
 
     // ponytail: the original pops a RichEdit GUI dialog on an interactive desktop
@@ -47,10 +34,10 @@ namespace livekd
     // CLI tool, so the dialog is skipped by design.
     [[nodiscard]] inline bool EnsureEula(bool acceptFlag)
     {
-        if (acceptFlag || EulaFlagSet(HKEY_LOCAL_MACHINE, kSysinternalsKey) ||
-            EulaFlagSet(HKEY_CURRENT_USER, kSysinternalsKey) || EulaFlagSet(HKEY_CURRENT_USER, kLiveKdKey))
+        const rews::eula::Descriptor d = EulaDescriptor();
+        if (acceptFlag || rews::eula::IsAccepted(d))
         {
-            WriteEulaAccepted();
+            static_cast<void>(rews::eula::RecordAccepted(d)); // the run goes ahead even if the write fails, as before
             return true;
         }
         std::fputs("\nLiveKd License Agreement\n", stderr);
@@ -91,7 +78,7 @@ namespace livekd
         {
             return false;
         }
-        ScopedHandle token(rawToken);
+        const rews::UniqueHandle token(rawToken);
         LUID luid{};
         if (!LookupPrivilegeValueW(nullptr, name, &luid))
         {
@@ -101,7 +88,7 @@ namespace livekd
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        if (!AdjustTokenPrivileges(token.Get(), FALSE, &tp, sizeof(tp), nullptr, nullptr))
+        if (!AdjustTokenPrivileges(token.get(), FALSE, &tp, sizeof(tp), nullptr, nullptr))
         {
             return false;
         }

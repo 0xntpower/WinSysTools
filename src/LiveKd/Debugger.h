@@ -172,6 +172,116 @@ namespace livekd
         return ok;
     }
 
+    // The symbol cache LiveKd offers (S-M12). The original offered c:\Symbols, a
+    // folder any user can create at the drive root and fill with symbol files the
+    // elevated debugger then parses, and fetched over http. The default is now
+    // under ProgramData, the folder is made so only SYSTEM, Administrators and the
+    // current user can change it, and the server is reached over https.
+    constexpr char kDefaultSymbolFolder[] = "C:\\ProgramData\\Symbols";
+    constexpr char kSymbolServer[] = "https://msdl.microsoft.com/download/symbols";
+
+    [[nodiscard]] inline std::string SymbolPathFor(const std::string& folder)
+    {
+        return "srv*" + folder + "*" + kSymbolServer;
+    }
+
+    // The two questions of sub_14000AAD0, each answered with one line, so the line
+    // end of the first answer is not taken as an empty second one. Only an answer
+    // that starts with 'n' declines, as in the original. No input at all declines.
+    [[nodiscard]] inline bool AskSymbolFolder(FILE* in, FILE* out, std::string& folder)
+    {
+        std::fputs("\nSymbols are not configured. Would you like LiveKd to set the _NT_SYMBOL_PATH\n", out);
+        std::fputs("directory to reference the Microsoft symbol server so that symbols can be\n", out);
+        std::fputs("obtained automatically? (y/n) ", out);
+        std::fflush(out);
+        char line[MAX_PATH] = {};
+        if (std::fgets(line, static_cast<int>(std::size(line)), in) == nullptr || line[0] == 'n')
+        {
+            std::fputs("\nLivekd will now exit.\n\n", out);
+            return false;
+        }
+
+        std::fputs("\nEnter the folder to which symbols download (default is C:\\ProgramData\\Symbols): ", out);
+        std::fflush(out);
+        folder = kDefaultSymbolFolder;
+        char answer[MAX_PATH] = {};
+        if (std::fgets(answer, static_cast<int>(std::size(answer)), in) != nullptr)
+        {
+            answer[std::strcspn(answer, "\r\n")] = '\0';
+            if (answer[0] != '\0')
+            {
+                folder = answer;
+            }
+        }
+        return true;
+    }
+
+    // Make the symbol folder, or accept an existing one, only when no one but
+    // SYSTEM, Administrators or the current user can have made it. A folder some
+    // other user created first, or a link in its place, is refused.
+    [[nodiscard]] inline bool PrepareSymbolFolder(const std::string& folder)
+    {
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+        {
+            return false;
+        }
+        const rews::UniqueHandle token(rawToken);
+        std::vector<BYTE> userBuffer(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE);
+        DWORD got = 0;
+        if (!GetTokenInformation(token.get(), TokenUser, userBuffer.data(), static_cast<DWORD>(userBuffer.size()),
+                                 &got))
+        {
+            return false;
+        }
+        const PSID user = reinterpret_cast<const TOKEN_USER*>(userBuffer.data())->User.Sid;
+        LPWSTR userText = nullptr;
+        if (!ConvertSidToStringSidW(user, &userText))
+        {
+            return false;
+        }
+        const rews::UniqueLocal userTextOwner(userText);
+
+        const std::wstring sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + std::wstring(userText) + L")";
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
+        {
+            return false;
+        }
+        const rews::UniqueLocal sdOwner(sd);
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        if (CreateDirectoryA(folder.c_str(), &sa))
+        {
+            return true;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS)
+        {
+            return false;
+        }
+
+        const rews::UniqueFile dir(CreateFileA(folder.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                               nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!dir || !GetFileInformationByHandle(dir.get(), &info) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            return false;
+        }
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR existing = nullptr;
+        if (GetSecurityInfo(dir.get(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
+                            &existing) != ERROR_SUCCESS)
+        {
+            return false;
+        }
+        const rews::UniqueLocal existingOwner(existing);
+        return EqualSid(owner, user) || IsWellKnownSid(owner, WinLocalSystemSid) ||
+               IsWellKnownSid(owner, WinBuiltinAdministratorsSid);
+    }
+
     [[nodiscard]] inline bool EnsureSymbolPath()
     {
         if (!DbghelpPresent())
@@ -187,39 +297,26 @@ namespace livekd
             return true;
         }
 
-        std::fputs("\nSymbols are not configured. Would you like LiveKd to set the _NT_SYMBOL_PATH\n", stdout);
-        std::fputs("directory to reference the Microsoft symbol server so that symbols can be\n", stdout);
-        std::fputs("obtained automatically? (y/n) ", stdout);
-        std::fflush(stdout);
-        const int answer = std::getchar();
-        if ((answer & ~0x20) == 'N')
+        std::string folder;
+        if (!AskSymbolFolder(stdin, stdout, folder))
         {
-            std::fputs("\nLivekd will now exit.\n\n", stdout);
+            return false;
+        }
+        if (!PrepareSymbolFolder(folder))
+        {
+            std::fprintf(stdout, "\nThe symbol folder %s could not be made, or is not owned by an administrator.\n\n",
+                         folder.c_str());
             return false;
         }
 
-        std::fputs("\nEnter the folder to which symbols download (default is c:\\symbols): ", stdout);
-        std::fflush(stdout);
-        char folder[MAX_PATH] = "c:\\Symbols";
-        char line[MAX_PATH] = {};
-        if (std::fgets(line, static_cast<int>(std::size(line)), stdin) != nullptr)
-        {
-            line[std::strcspn(line, "\r\n")] = '\0';
-            if (line[0] != '\0')
-            {
-                std::snprintf(folder, std::size(folder), "%s", line);
-            }
-        }
-
-        char sympath[MAX_PATH * 2] = {};
-        std::snprintf(sympath, std::size(sympath), "srv*%s*http://msdl.microsoft.com/download/symbols", folder);
-        SetEnvironmentVariableA("_NT_SYMBOL_PATH", sympath);
+        const std::string sympath = SymbolPathFor(folder);
+        SetEnvironmentVariableA("_NT_SYMBOL_PATH", sympath.c_str());
 
         HKEY env = nullptr;
         if (RegOpenKeyExA(HKEY_CURRENT_USER, "Environment", 0, KEY_SET_VALUE, &env) == ERROR_SUCCESS)
         {
-            RegSetValueExA(env, "_NT_SYMBOL_PATH", 0, REG_SZ, reinterpret_cast<const BYTE*>(sympath),
-                           static_cast<DWORD>(std::strlen(sympath) + 1));
+            RegSetValueExA(env, "_NT_SYMBOL_PATH", 0, REG_SZ, reinterpret_cast<const BYTE*>(sympath.c_str()),
+                           static_cast<DWORD>(sympath.size() + 1));
             RegCloseKey(env);
         }
         return true;
@@ -232,7 +329,12 @@ namespace livekd
     [[nodiscard]] inline int LaunchDebugger(const Config& cfg, const std::string& debuggerFull, HANDLE processHandle)
     {
         char windir[MAX_PATH] = {};
-        GetWindowsDirectoryA(windir, static_cast<DWORD>(std::size(windir)));
+        const UINT windirLength = GetWindowsDirectoryA(windir, static_cast<UINT>(std::size(windir)));
+        if (windirLength == 0 || windirLength >= std::size(windir))
+        {
+            std::fprintf(stdout, "Error %lu finding the Windows directory.\n", GetLastError());
+            return kExitError;
+        }
         const std::string dumpPath = std::string(windir) + "\\" + kDefaultDumpName;
 
         // "Dumpchk" wants -e, every other debugger wants -z to open the dump.
