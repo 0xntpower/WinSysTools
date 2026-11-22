@@ -258,6 +258,57 @@ Validation:
 - Window, config cleared, on the hidden desktop with the startup Scan Options dialog up (no
   scan): original and rebuild both 1920 by 1023 from CW_USEDEFAULT, toolbar empty area
   240,240,240 in dark mode. The original's toolbar reports nine buttons (separators
-  included), the rebuild's six. Not changed in this pass.
+  included), the rebuild's six. Not changed in this pass. (Closed by F3a, see below.)
 - Build: Debug and Release x64, no warnings, `RewsCrtDeprecated` removed, hardening clean,
   `/selftest` exit 0 in both.
+
+## Toolbar, Sort By, config blobs, manifest and defaults (F3a, 2026-11-22)
+
+- **Toolbar.** `sub_14000B5E4` passes `CreateToolbarEx` nine records over bitmap 110: a
+  separator, then Scan Options (40032, image 6), Save (40001, image 1), Refresh (40004,
+  image 5), Copy (40008, image 2), Properties (40009, image 3), Find (40014, image 0), Sort By
+  (49902, image 7, `BTNS_WHOLEDROPDOWN`) and Exit (40002, image 4). The recreation had six
+  buttons on images 0 to 5, so most showed the wrong glyph. It now builds the same nine.
+- **Sort By.** The toolbar's ninth glyph is the original's Sort By drop-down, which the
+  recreation lacked along with its menu. `sub_14000BAF0` builds a popup with one item per
+  column of the table (ids from 51100, the column titles) and `sub_14000BFB4` inserts it at
+  the top of View under string 10, `Sort By`. A command in that range sorts by the column
+  and `sub_14000A828` checks the sort column. On `TBN_DROPDOWN` from button 49902 the popup
+  opens under the button. The recreation now does all of this (`CreateSortMenu`,
+  `OnSortBy`, `OnToolbarDropDown`). A choice sorts like a header click: the same column
+  reverses the order. The original's Shift for a secondary sort key is not reproduced, the
+  recreation sorts on one column only, as before.
+- **Config blobs.** The original has one hex writer, `sub_140004FE4`, reached through the
+  config object's blob slot (`sub_140011FC8`, `sub_140011880`). It formats every byte as
+  `%2.2X ` and then puts the terminator over the last byte's space, so `WinPos`, `Columns`
+  and `MainFont` end without a trailing space. The three `PutBlob` calls now pass
+  `cfgini::BlobEnd::NoTrailingSpace`. Not round-tripped against the original's own file:
+  the original writes its config only on close, after its startup dialog, where a scan of
+  this machine's real keys would follow.
+- **Manifest.** The original's RT_MANIFEST has no trustInfo. It carries the comctl6
+  dependency (amd64), `dpiAware` true and five `supportedOS` entries. The rebuild embedded
+  the linker's own manifest instead: asInvoker trustInfo, comctl6, no `dpiAware`, no
+  `supportedOS`. The .rc now embeds the extracted original (`MANIFEST1_1.txt`) and the
+  project turns the linker manifest off, as VNCPassView does. The embedded bytes are
+  identical to the original's (1,095 bytes, Debug and Release). The rebuild is now DPI aware
+  like the original, which changes nothing at 96 DPI.
+- **Defaults.** The settings table `sub_1400021BC` gives `ShowGridLines` 0 and
+  `AddExportHeaderLine` 1, where the recreation started with grid lines on and the header
+  line off. A fresh folder now opens with the original's menu state.
+
+Evidence, on the hidden desktop with the Scan Options dialog up and no scan run:
+
+- uiprobe: original and rebuild 9 buttons, the last ending at x 201 (the rebuild had 6
+  before), empty area 240,240,240. A capture of the top strip shows the same glyphs in the
+  same places, the Sort By arrow included.
+- A menu dump of both windows from fresh folders: the View menu starts with the same `Sort
+  By` popup, ids 51100 to 51106, the seven column titles, Product ID checked. Grid Lines and
+  Add Header Line now match. What still differs is enable state only: the original greys
+  Save, Properties, Find, Copy, Copy Product Key, both HTML reports and both Auto Size
+  commands while the list is empty, the recreation keeps them enabled.
+- Debug and Release x64 build clean, hardening clean, `ProductKeyScannerTests` 4 of 4. No
+  regress case (every export holds this machine's keys).
+
+Deliberate deviations:
+
+- 2026-11-22: Sort By sorts on one column. The original adds a secondary key with Shift.

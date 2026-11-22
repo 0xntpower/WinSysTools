@@ -82,6 +82,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     RebuildColumns();
     ApplyGridLines();
     ApplyFont();
+    CreateSortMenu();
     UpdateMenuChecks();
 
     if (CMessageLoop* pLoop = _Module.GetMessageLoop())
@@ -102,18 +103,78 @@ void CMainFrame::CreateToolbar()
     tb.SetButtonStructSize(sizeof(TBBUTTON));
     PinToolbarLight(tb);
     tb.SetImageList(LoadToolbarImageList(ModuleHelper::GetResourceInstance(), IDB_TOOLBAR));
-    const int cmds[] = {ID_FILE_SCANOPTIONS, ID_FILE_SAVE, ID_EDIT_COPY,
-                        ID_FILE_PROPERTIES,  ID_EDIT_FIND, ID_VIEW_REFRESH};
-    TBBUTTON b[6] = {};
-    for (int i = 0; i < 6; ++i)
+    // The original's nine buttons (sub_14000B5E4): a leading separator, then
+    // strip image and command pairs, Sort By as a whole-button drop-down.
+    struct Button
     {
-        b[i].iBitmap = i;
-        b[i].idCommand = cmds[i];
-        b[i].fsState = TBSTATE_ENABLED;
-        b[i].fsStyle = TBSTYLE_BUTTON;
+        int image;
+        int cmd;
+        BYTE style;
+    };
+    constexpr Button kButtons[] = {
+        {0, 0, BTNS_SEP},
+        {6, ID_FILE_SCANOPTIONS, BTNS_BUTTON},
+        {1, ID_FILE_SAVE, BTNS_BUTTON},
+        {5, ID_VIEW_REFRESH, BTNS_BUTTON},
+        {2, ID_EDIT_COPY, BTNS_BUTTON},
+        {3, ID_FILE_PROPERTIES, BTNS_BUTTON},
+        {0, ID_EDIT_FIND, BTNS_BUTTON},
+        {7, ID_TB_SORTBY, BTNS_WHOLEDROPDOWN},
+        {4, ID_FILE_EXIT, BTNS_BUTTON},
+    };
+    TBBUTTON b[std::size(kButtons)] = {};
+    for (size_t i = 0; i < std::size(kButtons); ++i)
+    {
+        b[i].iBitmap = kButtons[i].image;
+        b[i].idCommand = kButtons[i].cmd;
+        b[i].fsState = kButtons[i].style == BTNS_SEP ? 0 : TBSTATE_ENABLED;
+        b[i].fsStyle = kButtons[i].style;
     }
-    tb.AddButtons(6, b);
+    tb.AddButtons(static_cast<int>(std::size(b)), b);
     m_hWndToolBar = tb;
+}
+
+// The original's Sort By submenu (sub_14000BAF0, sub_14000BFB4): one item per
+// column of the table, ids from ID_SORTBY_BASE, inserted at the top of View
+// with the title from string 10. The toolbar drop-down shows the same menu.
+void CMainFrame::CreateSortMenu()
+{
+    m_sortMenu = ::CreatePopupMenu();
+    if (!m_sortMenu)
+    {
+        return;
+    }
+    for (int i = 0; i < kColumnCount; ++i)
+    {
+        static_cast<void>(::AppendMenuW(m_sortMenu, MF_STRING, ID_SORTBY_BASE + i, kColumns[i].title));
+    }
+    wchar_t title[64] = {};
+    if (::LoadStringW(ModuleHelper::GetResourceInstance(), IDS_SORTBY, title, static_cast<int>(std::size(title))) <= 0)
+    {
+        wcscpy_s(title, L"Sort By");
+    }
+    const HMENU view = ::GetSubMenu(GetMenu(), kViewMenuPos);
+    if (!view || !::InsertMenuW(view, 0, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(m_sortMenu), title))
+    {
+        ::DestroyMenu(m_sortMenu);
+        m_sortMenu = nullptr;
+    }
+}
+
+LRESULT CMainFrame::OnToolbarDropDown(int, LPNMHDR p, BOOL&)
+{
+    const auto* nm = reinterpret_cast<const NMTOOLBARW*>(p);
+    if (nm->iItem != ID_TB_SORTBY || !m_sortMenu)
+    {
+        return TBDDRET_NODEFAULT;
+    }
+    RECT rc{};
+    if (::SendMessageW(p->hwndFrom, TB_GETRECT, static_cast<WPARAM>(nm->iItem), reinterpret_cast<LPARAM>(&rc)))
+    {
+        ::MapWindowPoints(p->hwndFrom, nullptr, reinterpret_cast<POINT*>(&rc), 2);
+        static_cast<void>(::TrackPopupMenu(m_sortMenu, TPM_VERTICAL, rc.left, rc.bottom, 0, m_hWnd, nullptr));
+    }
+    return TBDDRET_DEFAULT;
 }
 
 void CMainFrame::UpdateMenuChecks()
@@ -124,6 +185,14 @@ void CMainFrame::UpdateMenuChecks()
         ::CheckMenuItem(menu, ID_VIEW_TOOLTIPS, MF_BYCOMMAND | (m_showInfoTip ? MF_CHECKED : MF_UNCHECKED));
         ::CheckMenuItem(menu, ID_VIEW_MARKODDEVEN, MF_BYCOMMAND | (m_markOddEven ? MF_CHECKED : MF_UNCHECKED));
         ::CheckMenuItem(menu, ID_OPTIONS_ADDHEADER, MF_BYCOMMAND | (m_addHeader ? MF_CHECKED : MF_UNCHECKED));
+    }
+    // The sort column carries the check, as sub_14000A828 does.
+    if (m_sortMenu)
+    {
+        for (int i = 0; i < kColumnCount; ++i)
+        {
+            ::CheckMenuItem(m_sortMenu, i, MF_BYPOSITION | (i == m_sortCol ? MF_CHECKED : MF_UNCHECKED));
+        }
     }
 }
 
@@ -238,7 +307,19 @@ void CMainFrame::SortItems()
 
 LRESULT CMainFrame::OnColumnClick(int, LPNMHDR p, BOOL&)
 {
-    int clicked = m_visible[reinterpret_cast<LPNMLISTVIEW>(p)->iSubItem];
+    SortByColumn(m_visible[reinterpret_cast<LPNMLISTVIEW>(p)->iSubItem]);
+    return 0;
+}
+
+LRESULT CMainFrame::OnSortBy(WORD, WORD id, HWND, BOOL&)
+{
+    SortByColumn(id - ID_SORTBY_BASE);
+    return 0;
+}
+
+// A click on the sort column reverses the order, another column sorts by it.
+void CMainFrame::SortByColumn(int clicked)
+{
     if (clicked == m_sortCol)
     {
         m_sortAsc = !m_sortAsc;
@@ -250,7 +331,7 @@ LRESULT CMainFrame::OnColumnClick(int, LPNMHDR p, BOOL&)
     }
     SortItems();
     m_list.Invalidate();
-    return 0;
+    UpdateMenuChecks();
 }
 
 // ---- owner-data feed ----------------------------------------------------
@@ -741,9 +822,12 @@ void CMainFrame::SaveConfig()
     cfgini::PutInt(p, L"UseBIOS", m_opts.useBIOS ? 1 : 0);
     cfgini::PutInt(p, L"DataSource", m_opts.source == ScanSource::ExternalHive ? 2 : 1);
     cfgini::PutStr(p, L"SoftwareHivePath", m_opts.hivePath);
+    // The original's one hex writer (sub_140004FE4) puts its terminator over the
+    // last byte's space, so every blob ends without a trailing space.
+    constexpr cfgini::BlobEnd kBlobEnd = cfgini::BlobEnd::NoTrailingSpace;
     if (m_haveFont)
     {
-        cfgini::PutBlob(p, L"MainFont", &m_logFont, sizeof(m_logFont));
+        cfgini::PutBlob(p, L"MainFont", &m_logFont, sizeof(m_logFont), kBlobEnd);
     }
 
     std::vector<BYTE> blob;
@@ -768,12 +852,12 @@ void CMainFrame::SaveConfig()
     }
     if (!blob.empty())
     {
-        cfgini::PutBlob(p, L"Columns", blob.data(), blob.size());
+        cfgini::PutBlob(p, L"Columns", blob.data(), blob.size(), kBlobEnd);
     }
 
     WINDOWPLACEMENT pl{sizeof(pl)};
     GetWindowPlacement(&pl);
-    cfgini::PutBlob(p, L"WinPos", &pl, sizeof(pl));
+    cfgini::PutBlob(p, L"WinPos", &pl, sizeof(pl), kBlobEnd);
 }
 
 void CMainFrame::OnDestroy()

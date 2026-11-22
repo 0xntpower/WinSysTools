@@ -56,14 +56,17 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>,
     ScanOptions m_opts;
     int m_sortCol = 0; // default sort on Product ID (matches the original)
     bool m_sortAsc = true;
-    bool m_gridLines = true;
+    // Defaults from the original's settings table (sub_1400021BC).
+    bool m_gridLines = false;   // ShowGridLines
     bool m_showInfoTip = true;  // ShowInfoTip
     bool m_markOddEven = false; // MarkOddEvenRows
-    bool m_addHeader = false;   // AddExportHeaderLine
+    bool m_addHeader = true;    // AddExportHeaderLine
     bool m_noSaveLoad = false;  // /nosaveload
     int m_saveFilterIndex = 1;  // SaveFilterIndex
     int m_startShowCmd = SW_SHOWNORMAL;
     HACCEL m_hAccel = nullptr;
+    HMENU m_sortMenu = nullptr; // Sort By popup, owned by the View menu once inserted
+    static constexpr int kViewMenuPos = 2;
     HFONT m_font = nullptr;
     LOGFONTW m_logFont{};
     bool m_haveFont = false;
@@ -90,6 +93,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>,
     NOTIFY_HANDLER(IDC_LISTVIEW, NM_RCLICK, OnRClick)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_ITEMCHANGED, OnItemChanged)
     NOTIFY_HANDLER(IDC_LISTVIEW, NM_CUSTOMDRAW, OnCustomDraw)
+    NOTIFY_HANDLER(IDC_TOOLBAR, TBN_DROPDOWN, OnToolbarDropDown)
+    COMMAND_RANGE_HANDLER(ID_SORTBY_BASE, ID_SORTBY_BASE + kColumnCount - 1, OnSortBy)
     COMMAND_ID_HANDLER(ID_FILE_SCANOPTIONS, OnScanOptions)
     COMMAND_ID_HANDLER(ID_VIEW_REFRESH, OnRefresh)
     COMMAND_ID_HANDLER(ID_STOP, OnStop)
@@ -119,6 +124,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>,
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
     void CreateToolbar();
+    void CreateSortMenu();
+    LRESULT OnToolbarDropDown(int, LPNMHDR p, BOOL&);
     void UpdateMenuChecks();
 
     // ---- columns --------------------------------------------------------
@@ -133,7 +140,9 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>,
 
     // ---- sorting --------------------------------------------------------
     void SortItems();
+    void SortByColumn(int column);
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&);
+    LRESULT OnSortBy(WORD, WORD id, HWND, BOOL&);
 
     // ---- owner-data feed ------------------------------------------------
     LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL&);

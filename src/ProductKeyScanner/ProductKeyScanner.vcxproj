@@ -30,6 +30,9 @@
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
     <IncludePath>$(WtlIncludeDir);$(IncludePath)</IncludePath>
+    <!-- The .rc embeds the original RT_MANIFEST (id 1), which has no trustInfo, so the build must not add its own. -->
+    <GenerateManifest>false</GenerateManifest>
+    <EmbedManifest>false</EmbedManifest>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
