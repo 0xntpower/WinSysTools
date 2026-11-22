@@ -122,7 +122,7 @@ argument is read.
 
 New x64 console vcxproj, Application, SubSystem Console, v143, stdcpp20,
 Unicode, static CRT (MultiThreadedDebug for Debug, MultiThreaded for Release via
-`Directory.Build.targets`). Not added to any solution.
+`Directory.Build.targets`). Built from `sysinternals.sln`.
 
 ```
 MSBuild src\NTFSInfo\NTFSInfo.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -152,3 +152,45 @@ mirror, MFT zone layout, and the empty metadata-file section.
 Non-elevated checks also match the original: `/?` prints banner and usage,
 `-nobanner c:` prints `Error opening volume: Access is denied.`, a non-letter
 drive prints `illegal drive: <c>`.
+
+## Exit codes
+
+| Code | When |
+|------|------|
+| 0 | the report printed, or `-?`, `-h` or `-help` printed usage |
+| 1 | no drive or a bad switch (usage), an illegal drive, the volume could not be opened or queried, the EULA is not accepted, `NtFsControlFile` is missing, an argument cannot be represented in the ANSI code page (2026-11-22) |
+
+The original returns the same codes on the unelevated paths, checked through
+quietrun on 2026-11-22: 1 for no drive, a bad switch, `1`, `Q` and an unelevated
+`C`, and 0 for `-?`.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows S-L18, B-L4, B-M5, B-L3, A-M3, D-H1, D-M5 and D-M7 of the review. All runs in
+this pass were unelevated, so the report path itself was not re-run. Its code did
+not change.
+
+- **Error text (S-L18).** The volume-open error is formatted with
+  `FORMAT_MESSAGE_IGNORE_INSERTS`, and an empty message prints as an empty line
+  instead of `(null)`.
+- **EULA (A-M3, B-L4).** The flag through `common\Eula.h`:
+  `HKCU\Software\Sysinternals\NTFSInfo` only, a nonzero REG_DWORD, written on every
+  accepted run. That replaces the old `RegCreateKeyA`. The one-line notice stays the
+  recreation's own. One small change: an accepted run writes the value 1, where it
+  used to write back whatever nonzero value was stored.
+- **Handles (B-L3).** The volume handle is `rews::UniqueFile`, the local wrappers are
+  gone.
+- **Entry (B-M5).** `main` is `AnsiMain`, entered through `wmain`. Deliberate
+  deviation: an argument the ANSI code page cannot hold exactly is refused with one
+  line on stderr and exit 1.
+
+Validation: no drive, `-?`, a bad switch, `1`, a missing `Q:` and an unelevated `C`
+print the same as `ntfsinfo64.exe` and as the build of the code before this pass,
+exit codes included, the echoed exe path aside.
+`tests\NTFSInfoTests\regress.cases.psd1` holds four of them.
