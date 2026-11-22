@@ -144,8 +144,9 @@ exactly as the original, and was not exercised during validation.
 ## Build
 
 VS 2022 Community MSBuild, PlatformToolset v143, stdcpp20, Unicode, static CRT,
-x64 Debug and Release. Both configurations build clean. WTL headers from
-`C:\WTL10_10320_Release\Include`. Built from `sysinternals.sln`.
+x64 Debug and Release. Both configurations build clean. WTL headers from the
+vendored copy in `third_party\wtl\include` through `$(WtlIncludeDir)`. Built from
+`sysinternals.sln`.
 
 ## Validation
 

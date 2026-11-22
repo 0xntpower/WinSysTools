@@ -136,11 +136,11 @@ toolbar is built with `LoadToolbarImageList(IDB_TOOLBAR)` from the shared
 render correctly rather than as a dark box.
 
 ## Build environment note
-ATL ships only with the v145 toolset (14.51.36231) on this machine. The
-v143-compatible toolset (14.44.35207) that the other projects name has no
-`atlmfc` folder, so this project sets PlatformToolset to v145. The error from VC
-itself recommends v145 for this toolset version. The other projects in the tree
-would need the same bump or an ATL-for-v143 install to compile here.
+Superseded 2026-11-22. The project uses PlatformToolset v143, like every other
+project in the tree, built with the VS 2022 17.14 MSBuild, whose 14.44 toolset
+carries ATL. The v145 bump this section once described is gone. WTL comes from
+the vendored copy through `$(WtlIncludeDir)`. See the README Prerequisites for
+the ATL detail.
 
 ## Deviations
 - The direct task-file reading paths (local database and the remote `admin$` share) are documented but not implemented. The recreation uses the COM API for the local machine and a remote `Connect` for `LoadFrom = 2`, which is the default and validated core.

@@ -132,8 +132,10 @@ the original posts to its window. The toolbar is built with
 `LoadToolbarImageList(IDB_TOOLBAR)` from the shared `common/UiUtil.h`, which keys
 the strip corner transparent, so the icons render as colour rather than a dark box.
 Links comctl32, shell32, advapi32, comdlg32, ole32, gdi32, version and psapi. The
-project uses PlatformToolset v143 with the atlmfc include and library path, the
-same arrangement as the other x64 tools in the tree.
+project uses PlatformToolset v143 with no extra ATL path: ATL comes from the
+toolset's own include and library paths, and WTL from the vendored copy through
+`$(WtlIncludeDir)`, the same arrangement as the other x64 tools in the tree
+(corrected 2026-11-22).
 
 ## Build environment note
 `GetModuleFileNameEx` is not reliably queryable while the target is frozen at a

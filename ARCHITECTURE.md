@@ -97,8 +97,8 @@ Every tool appears once in the level table.
 | `requireAdministrator` manifest | Autologon, FileTypesMan, PreviousFilesRecovery, RamMap, ShadowCopyView, SniffPass, smsniff |
 | asInvoker, checks for elevation at run time and stops without it | LiveKd |
 | asInvoker, often run elevated for complete data | AdInsight, ADExplorer, Autoruns, DebugView (global and kernel capture need admin), ProcessExplorer, VMMap, WinObj (offers Run As Administrator from inside, as the original) |
-| asInvoker | MIMEView, ProductKeyScanner, AdRestore, Coreinfo, LoadOrder, NTFSInfo (the raw volume handle needs admin), ProcDump, Strings, Whois, and the 13 PsTools (some commands need admin on the target) |
-| No `trustInfo` in the manifest, so effectively asInvoker | CredentialsFileView, HeapMemView, iconsext, OfficeIns, OutlookAttachView, rdpv, SimpleProgramDebugger, SimpleWMIView, TaskSchedulerView, VNCPassView, WinUpdatesView |
+| asInvoker | MIMEView, AdRestore, Coreinfo, LoadOrder, NTFSInfo (the raw volume handle needs admin), ProcDump, Strings, Whois, and the 13 PsTools (some commands need admin on the target) |
+| No `trustInfo` in the manifest, so effectively asInvoker | CredentialsFileView, HeapMemView, iconsext, OfficeIns, OutlookAttachView, ProductKeyScanner, rdpv, SimpleProgramDebugger, SimpleWMIView, TaskSchedulerView, VNCPassView, WinUpdatesView |
 
 The manifests without `trustInfo` are the originals' own, extracted into the `.rc`. A 32-bit process with no `trustInfo` runs with UAC file and registry virtualization, so the Win32-only iconsext, rdpv and VNCPassView get it, as their originals do. The x64 tools in that row do not.
 
