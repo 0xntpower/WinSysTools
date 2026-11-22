@@ -63,7 +63,7 @@ without a `\\computer` and `-p` without `-u` both print usage.
 The server name passed to the Net APIs is `\\` plus the typed computer, or NULL
 for the local machine. The computer name shown in messages is the typed name, or
 the local machine name when none was typed, which is why a local run still prints
-`on NORT`.
+`on <COMPUTER>`.
 
 - No id, list: header is `Files opened remotely on %s:` or, with a path,
   `Files opened remotely on %s matching %s:`, then one record per entry. An empty
@@ -129,13 +129,12 @@ Implemented locally because they are not in the shared header:
 ## Build
 
 ```
-MSBuild src\PsFile\PsFile.vcxproj /p:Configuration=Debug   /p:Platform=x64 /m
 MSBuild src\PsFile\PsFile.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+MSBuild src\PsFile\PsFile.vcxproj /p:Configuration=Release /p:Platform=Win32 /m
 ```
 
-Both configurations build clean. The only compiler note is the shared
-`/Ob2` vs `/Ob3` D9025 from `Directory.Build.targets`, common to every tool in
-the tree. The Net share functions pull in `netapi32.lib`, added alongside the
+Debug and Release for x64 and Win32 all build clean at the repo policy
+(`/W4 /WX /permissive-`). The Net share functions pull in `netapi32.lib`, added alongside the
 `advapi32.lib` and `mpr.lib` the shared front end already needs.
 
 ## Validation
@@ -150,9 +149,9 @@ Non-elevated (current session is a filtered admin, medium integrity):
 
 | Case | Result |
 |------|--------|
-| list, no args | identical. `Error listing remotely open files on NORT:` plus `Access is denied.` on stderr |
+| list, no args | identical. `Error listing remotely open files on <COMPUTER>:` plus `Access is denied.` on stderr |
 | path filter | identical, same error path |
-| specific id | identical. `Error closing file 12345 on NORT:` |
+| specific id | identical. `Error closing file 12345 on <COMPUTER>:` |
 | id plus `-c` | identical |
 | invalid switch | usage, identical but for each exe echoing its own argv[0] path |
 | `-c` before id | usage, identical |
@@ -163,11 +162,11 @@ share for the duration of the run):
 
 | Case | Result |
 |------|--------|
-| list, nothing open | identical. `No files opened remotely on NORT.` |
+| list, nothing open | identical. `No files opened remotely on <COMPUTER>.` |
 | list, one file open | identical full record, header plus `[id] path`, `User`, `Locks`, `Access: Read ` |
-| full-path filter | identical. `Files opened remotely on NORT matching <path>:` plus the record |
+| full-path filter | identical. `Files opened remotely on <COMPUTER> matching <path>:` plus the record |
 | partial-path prefix | identical, matched the file |
-| filter that matches nothing | identical. `No files opened remotely on NORT.` |
+| filter that matches nothing | identical. `No files opened remotely on <COMPUTER>.` |
 
 The only stdout difference anywhere was the usage line echoing each binary's own
 full path for `%s`, which is correct. The actual force-close was not run against a
@@ -175,3 +174,46 @@ real file, per the task. The remote credential path is reproduced from the
 decompile and validated indirectly by the `\\`-prefixed computer parsing and the
 `Unable to connect` and error-report messages matching, but a true remote target
 was not available to test end to end.
+
+## Exit codes
+
+1 for `Eula declined.` and -1 for a usage error. Every other run returns 0,
+including a listing or a close that failed: the error is printed
+(`Error listing remotely open files on <computer>:` or `Error closing file <id> on
+<computer>:` on stdout, the system message on stderr) and `main` still returns 0.
+This is the behaviour reproduced from `main` and checked against the original in
+the tables above (exit 0 on both for the access-denied cases). PsFile takes one
+computer, not a list, so the shared multi-target fold does not apply.
+
+## Review fix pass (2026-11-22)
+
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`. An argument the ANSI code page cannot hold exactly is
+  refused with one line on stderr and exit 1, a deliberate deviation (the
+  original is a Unicode program).
+- **Secrets (S-M22 class).** The `-p` copy in `Options` is wiped on exit.
+- **Banner comment (D-M9).** Now says the last two banner slots carry the
+  recreation credit.
+- **Machine name (O-L5).** This note's examples say `<COMPUTER>` in place of the
+  name of the machine the validation ran on.
+- **Lock count sign.** The `Locks:` line passes `int` to `%d`, as /analyze asked.
+  The printed value is the same.
+
+Validation, non-elevated (medium integrity):
+
+- `tests\build-matrix.ps1 -Only PsFile`: 4 of 4 clean, `check-hardening` 4
+  binaries clean.
+- `tests\run-tests.ps1 -Only PsFileTests`: Debug and Release for Win32 and x64
+  and Asan x64 pass, Analyze x64 builds clean (the parser through `PsFile.cpp`
+  with its `wmain` renamed).
+- `tests\regress.ps1 -Tool PsFile` against `psfile64.exe`: usage, a bad switch,
+  `-p` without `-u`, the access-denied listing and a path filter, Release x64 and
+  Win32, all identical.
+- Before and after on the rebuild through quietrun (5 cases, x64 and Win32):
+  identical. A close by id was run once in the baseline capture against an id
+  that does not exist (999999) and failed on both binaries. It was not repeated,
+  because a close by id acts on another session's open file if the id exists.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds.

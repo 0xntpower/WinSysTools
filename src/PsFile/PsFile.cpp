@@ -29,7 +29,9 @@
 // converted to UTF-16 at the call and the returned path and user names back to
 // the active code page for printing, matching the ANSI front end of the suite.
 
+#include "../common/AnsiArgs.h"
 #include "../common/PsTools.h"
+#include "../common/Wipe.h"
 
 #include <windows.h>
 #include <lm.h>
@@ -41,9 +43,9 @@
 
 namespace
 {
-    // Version-resource fields of psfile64.exe v1.04, used for the banner and the
-    // EULA registry key. The original reads these from its own version resource
-    // at run time. Here they are fixed, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsFile",
         "1.04",
@@ -254,7 +256,7 @@ namespace
     {
         std::printf("[%u] %s\n", fi.fi3_id, Narrow(fi.fi3_pathname).c_str());
         std::printf("    User:   %s\n", Narrow(fi.fi3_username).c_str());
-        std::printf("    Locks:  %d\n", fi.fi3_num_locks);
+        std::printf("    Locks:  %d\n", static_cast<int>(fi.fi3_num_locks));
         std::printf("    Access: ");
         if ((fi.fi3_permissions & kPermRead) != 0)
         {
@@ -370,7 +372,9 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     const char* const exe = (argc > 0) ? argv[0] : "psfile";
 
@@ -385,6 +389,7 @@ int main(int argc, char** argv)
     }
 
     Options o;
+    const rews::WipeOnExit<std::string> wipePassword{o.password};
     if (!Parse(argc, argv, o))
     {
         PrintUsage(exe);
@@ -449,4 +454,9 @@ int main(int argc, char** argv)
         pstools::PrintSystemError(status);
     }
     return 0;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }
