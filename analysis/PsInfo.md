@@ -134,7 +134,7 @@ recorded here.
 The stable sample block reproduced exactly (owner value masked here):
 
 ```
-System information for \\NORT:
+System information for \\<COMPUTER>:
 Uptime:                    5 days 18 hours 51 minutes 18 seconds
 Kernel version:            Windows 10 Pro for Workstations, Multiprocessor Free
 Product type:              Professional
@@ -176,9 +176,10 @@ rebuilt x64 Debug and Release clean. Original and rebuild were rerun with
 
 ## Build
 
-VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
-`Directory.Build.targets` applies the Release hardening and speed flags. The only
-diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
+VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
+clean at the repo policy (`/W4 /WX /permissive-`). The Win32 build reads the
+32-bit registry view, so fields such as Kernel version can differ from the x64
+build and the original (which is x64 only) on the same machine.
 
 ```
 MSBuild src\PsInfo\PsInfo.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -221,5 +222,90 @@ MSBuild src\PsInfo\PsInfo.vcxproj /p:Configuration=Release /p:Platform=x64
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are consolidated
-separately. No commit was made.
+Built from `sysinternals.sln`.
+
+## Elevation
+
+The rebuild and the original both run asInvoker. Every validation run in this
+note, the 2026-11-22 ones included, ran at medium integrity, not elevated. The
+local report reads HKLM keys that standard users can read. A remote query needs
+an account with remote registry access on the target, given by the caller's own
+token or by `-u` and `-p`.
+
+## Exit codes
+
+0 when every computer was queried. -1 for a usage error, for `Eula declined.`
+(printed on stdout), and for one computer that could not be
+queried. A list (`@file`, `\\*`, a comma list) returns 1 when a computer failed,
+when the `@file` cannot be opened or names no computer, or when domain
+enumeration fails, which are the original's codes (F0b, IDA on `sub_140003000`
+and `main`). Where some computers succeed and some fail, the original returns 0
+because one succeeded, and the rebuild returns 1 on purpose (1B-L4, the shared
+fold in `PsTools.h`, a deliberate deviation). An `@file` line is read whole
+whatever its length, where the original's `fgetws` overruns its stack buffer on
+a long line (F0b-4).
+
+## Review fix pass (2026-11-22)
+
+Changes, each with its review row:
+
+- **Subkey walk (S-L20, B-L4).** The three `RegEnumKeyW(key, i, name, 0x208)`
+  calls claimed 520 characters for a 264-character buffer. They are now
+  `RegEnumKeyExW` through `EnumSubKey`, which passes the buffer's own size, and
+  the Uninstall subkeys open with `RegOpenKeyExW` and `KEY_READ` instead of
+  `RegOpenKeyW`.
+- **One read per value (C-L3).** `ReadString` reads into a 512-character stack
+  buffer first and only reads again, at the reported size, for a longer value.
+  The one difference from the old probe-then-fetch is corrupt data: an odd-length
+  `REG_SZ` now loses its dangling byte instead of turning it into one more
+  character (PsInfoTests pins both).
+- **Alternate credentials (S-L44).** A failed `LogonUserW` or
+  `ImpersonateLoggedOnUser` ends that computer with `Could not connect to
+  <computer>:` and the error, where it used to carry on as the caller. The token
+  is a `rews::UniqueHandle`, and `RevertToSelf` runs only after a successful
+  impersonation. The error of a failed collect is kept across the cleanup.
+- **Options passed, not global (1B-L5).** `ConnectRoot` and `Collect` take
+  `const Options&`. `InfoPrint.h` and `CommandLine.h` still use `g_opt`, they
+  were not otherwise touched.
+- **List exit codes (S-L45 follow-up).** A failed list form exits 1 again, as the
+  original, where the first F0b mapping gave -1.
+- **Secrets (S-M22).** The widened `-p` password in `g_opt` is wiped on exit.
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`.
+- **Banner comment (D-M9).** Now says the last two banner slots carry the
+  recreation credit.
+- **Sign of the speed fields.** The MHz and GHz prints pass `int` to `%d`, as
+  /analyze asked. The printed values are the same.
+
+Deliberate deviations added in this pass: the S-L44 failure path, the odd-length
+`REG_SZ` read, the partial list fold (Exit codes), and unrepresentable arguments
+refused with exit 1 (B-M5, the original is a Unicode program).
+
+Observed and left as it was, not routed to this pass: the original ends its
+`Querying information for <computer>...` progress line on stderr with one more
+CRLF than the rebuild.
+
+### Validation (2026-11-22)
+
+- `tests\build-matrix.ps1 -Only PsInfo`: 4 of 4 clean, `check-hardening` 4
+  binaries clean.
+- `tests\run-tests.ps1 -Only PsInfoTests`: Debug and Release for Win32 and x64
+  and Asan x64 pass, Analyze x64 builds clean. `ReadString` against the old
+  reader on invented values of 0 to 5000 characters around the stack size,
+  unterminated, odd-length, embedded NUL, empty and missing, in a throwaway HKCU
+  key, `EnumSubKey` with a 255-character subkey and with a buffer too small, and
+  the processor-name trim, size strings and tool-flag strip.
+- `tests\regress.ps1 -Tool PsInfo` against `PsInfo64.exe`: 4 filter cases with
+  no clock-dependent field, Release x64, 4 of 4 identical on stdout and exit
+  (stderr ignored for the CRLF above).
+- By hand against `PsInfo64.exe` through quietrun, with the uptime normalized:
+  the default report under filters, `-h -s`, `-c -t`, `-s -c`, `-h -c`, and the
+  missing and empty `@file` cases identical on stdout and exit. Only the usage
+  banner (deviation 4) and the progress CRLF differ.
+- Before and after on the rebuild (9 cases, x64 and Win32, uptime normalized):
+  identical except the two `@file` exit codes, -1 before and 1 now, the
+  original's value.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds.

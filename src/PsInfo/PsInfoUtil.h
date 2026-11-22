@@ -79,11 +79,35 @@ namespace psinfo
         }
     };
 
+    // Enumerate one subkey name into name. The size passed is the buffer's own,
+    // where the old RegEnumKeyW call claimed 0x208 characters for a 264-character
+    // buffer (S-L20, B-L4). A name that does not fit ends the walk, and registry
+    // key names are at most 255 characters.
+    template <size_t N>
+    [[nodiscard]] bool EnumSubKey(HKEY key, DWORD index, wchar_t (&name)[N])
+    {
+        DWORD chars = static_cast<DWORD>(N);
+        return ::RegEnumKeyExW(key, index, name, &chars, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    }
+
+    // Read a string value. Most values fit the stack buffer, so the read is one
+    // call. A longer one is read again at the size the first call reported (C-L3).
     [[nodiscard]] inline std::wstring ReadString(HKEY key, const wchar_t* name)
     {
+        constexpr DWORD kStackChars = 512;
+        wchar_t stack[kStackChars] = {};
         DWORD type = 0;
-        DWORD cb = 0;
-        if (::RegQueryValueExW(key, name, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS || cb == 0)
+        DWORD cb = static_cast<DWORD>(sizeof(stack) - sizeof(wchar_t)); // keep room for a terminator
+        const LSTATUS first = ::RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(stack), &cb);
+        if (first == ERROR_SUCCESS)
+        {
+            if (cb == 0)
+            {
+                return {};
+            }
+            return std::wstring(stack, ::wcsnlen(stack, cb / sizeof(wchar_t) + 1));
+        }
+        if (first != ERROR_MORE_DATA || cb == 0)
         {
             return {};
         }

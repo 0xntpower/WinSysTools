@@ -59,7 +59,7 @@ namespace psinfo
         return ok;
     }
 
-    inline bool Collect(HKEY root, const std::wstring& computer, SystemData& d)
+    inline bool Collect(const Options& opt, HKEY root, const std::wstring& computer, SystemData& d)
     {
         RegKey nt;
         if (!nt.Open(root, L"Software\\Microsoft\\Windows NT\\CurrentVersion", kRead))
@@ -101,13 +101,13 @@ namespace psinfo
             d.ieVersion = ReadString(ie.key, L"IE");
         }
 
-        if (g_opt.hotfixes)
+        if (opt.hotfixes)
         {
             CollectUpdates(root, L"Software\\Microsoft\\Updates", d.hotfixList);
             CollectHotfixKeys(root, d.hotfixList);
             CollectIeVersions(root, d.hotfixList);
         }
-        if (g_opt.software)
+        if (opt.software)
         {
             CollectSoftware(root, d.appList);
         }
@@ -140,7 +140,7 @@ namespace psinfo
 
         ::swscanf_s(d.currentVersion.c_str(), L"%d.%d", &d.verMajor, &d.verMinor);
 
-        if (g_opt.disks)
+        if (opt.disks)
         {
             CollectVolumes(d.volumeList);
         }
@@ -160,8 +160,13 @@ namespace psinfo
     // Open the registry root for the target: the local hive directly, or the
     // remote machine through RegConnectRegistry with optional impersonation.
     // Mirrors sub_1400035C0 for the remote path.
-    inline bool ConnectRoot(const std::wstring& computer, const std::wstring& local, HKEY& root, bool& remote,
-                            HANDLE& token)
+    //
+    // With -u, a failed LogonUserW or ImpersonateLoggedOnUser ends this computer
+    // with the error instead of carrying on as the caller (S-L44). A wrong
+    // password still passes here, because NEW_CREDENTIALS does not check it, and
+    // fails at RegConnectRegistryW as before.
+    inline bool ConnectRoot(const Options& opt, const std::wstring& computer, const std::wstring& local, HKEY& root,
+                            bool& remote, rews::UniqueHandle& token, bool& impersonating)
     {
         if (::_wcsicmp(computer.c_str(), local.c_str()) == 0)
         {
@@ -170,21 +175,26 @@ namespace psinfo
             return true;
         }
         remote = true;
-        if (g_opt.haveUser)
+        if (opt.haveUser)
         {
             std::wstring domain = L".";
-            std::wstring user = g_opt.user;
+            std::wstring user = opt.user;
             const size_t slash = user.find(L'\\');
             if (slash != std::wstring::npos)
             {
                 domain = user.substr(0, slash);
                 user = user.substr(slash + 1);
             }
-            if (::LogonUserW(user.c_str(), domain.c_str(), g_opt.password.c_str(), LOGON32_LOGON_NEW_CREDENTIALS,
-                             LOGON32_PROVIDER_WINNT50, &token))
+            if (!::LogonUserW(user.c_str(), domain.c_str(), opt.password.c_str(), LOGON32_LOGON_NEW_CREDENTIALS,
+                              LOGON32_PROVIDER_WINNT50, token.put()) ||
+                !::ImpersonateLoggedOnUser(token.get()))
             {
-                ::ImpersonateLoggedOnUser(token);
+                const DWORD err = ::GetLastError();
+                std::fwprintf(stderr, L"Could not connect to %s:\n", computer.c_str());
+                pstools::PrintSystemError(err);
+                return false;
             }
+            impersonating = true;
         }
         const std::wstring unc = L"\\\\" + computer;
         const LSTATUS st = ::RegConnectRegistryW(unc.c_str(), HKEY_LOCAL_MACHINE, &root);
@@ -208,29 +218,27 @@ namespace psinfo
 
         HKEY root = nullptr;
         bool remote = false;
-        HANDLE token = nullptr;
-        if (!ConnectRoot(computer, local, root, remote, token))
-        {
-            if (token != nullptr)
-            {
-                ::RevertToSelf();
-                ::CloseHandle(token);
-            }
-            return false;
-        }
+        rews::UniqueHandle token;
+        bool impersonating = false;
+        const bool connected = ConnectRoot(g_opt, computer, local, root, remote, token, impersonating);
 
         SystemData data;
-        const bool ok = Collect(root, computer, data);
+        const bool ok = connected && Collect(g_opt, root, computer, data);
+        const DWORD collectErr = ::GetLastError();
 
-        if (remote && root != nullptr)
+        if (connected && remote && root != nullptr)
         {
             ::RegCloseKey(root);
         }
-        if (token != nullptr)
+        if (impersonating)
         {
-            ::RevertToSelf();
-            ::CloseHandle(token);
+            static_cast<void>(::RevertToSelf());
         }
+        if (!connected)
+        {
+            return false;
+        }
+        ::SetLastError(collectErr);
 
         if (!ok)
         {

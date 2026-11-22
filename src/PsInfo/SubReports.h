@@ -30,7 +30,7 @@ namespace psinfo
             return;
         }
         wchar_t name[264] = {};
-        for (DWORD i = 0; ::RegEnumKeyW(key.key, i, name, 0x208) == ERROR_SUCCESS; ++i)
+        for (DWORD i = 0; EnumSubKey(key.key, i, name); ++i)
         {
             RegKey sub;
             if (!sub.Open(key.key, name, kRead))
@@ -61,7 +61,7 @@ namespace psinfo
             return;
         }
         wchar_t name[264] = {};
-        for (DWORD i = 0; ::RegEnumKeyW(key.key, i, name, 0x208) == ERROR_SUCCESS; ++i)
+        for (DWORD i = 0; EnumSubKey(key.key, i, name); ++i)
         {
             if (HotfixKnown(out, name))
             {
@@ -121,10 +121,10 @@ namespace psinfo
             return;
         }
         wchar_t name[264] = {};
-        for (DWORD i = 0; ::RegEnumKeyW(key.key, i, name, 0x208) == ERROR_SUCCESS; ++i)
+        for (DWORD i = 0; EnumSubKey(key.key, i, name); ++i)
         {
             RegKey sub;
-            if (::RegOpenKeyW(key.key, name, &sub.key) != ERROR_SUCCESS)
+            if (!sub.Open(key.key, name, kRead))
             {
                 continue;
             }
