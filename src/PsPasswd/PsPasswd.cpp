@@ -9,7 +9,8 @@
 //   command-line parse   sub_140003EB0
 //   usage                sub_140004200
 //   per-computer worker  sub_140003D90  (connect, progress, change, report)
-//   change the password  sub_140003AB0  (NetUserGetInfo/NetUserSetInfo level 1)
+//   change the password  sub_140003AB0  (NetUserGetInfo/NetUserSetInfo level 1,
+//                                       level 1003 here since 2026-11-22)
 //   remote connect       sub_140003680  (WNetAddConnection2 to \\computer\IPC$)
 //   clear console line    sub_140002F30
 //
@@ -17,10 +18,12 @@
 // credentials, error reporting, local identity, hidden password prompt) lives in
 // ../common/PsTools.h and is reused read-only.
 //
-// The core is a read-modify-write, not a single setinfo call. The original reads
-// the account with NetUserGetInfo at level 1 (USER_INFO_1), overwrites only the
-// usri1_password field, and writes the whole record back with NetUserSetInfo at
-// level 1. That preserves every other account setting. A domain account (one that
+// The original's core is a read-modify-write: it reads the account with
+// NetUserGetInfo at level 1 (USER_INFO_1), overwrites only usri1_password, and
+// writes the whole record back with NetUserSetInfo at level 1. That rewrites every
+// other field it read, so a flag changed in between is lost, and it needs rights to
+// write the whole record. The rebuild sets the password alone through level 1003
+// (S-L47, a deliberate deviation recorded in analysis/PsPasswd.md). A domain account (one that
 // carries a backslash) is resolved against a domain controller found with
 // NetGetAnyDCName rather than a named computer. An omitted new password applies an
 // empty password, matching the original's default of a pointer to an empty string.
@@ -30,7 +33,9 @@
 // optional new password, plus a rule that a domain account cannot be combined with
 // a computer or alternate credentials.
 
+#include "../common/AnsiArgs.h"
 #include "../common/PsTools.h"
+#include "../common/Wipe.h"
 
 #include <windows.h>
 #include <lm.h>
@@ -42,9 +47,9 @@
 
 namespace
 {
-    // Version-resource fields of pspasswd64.exe v1.25, used for the banner and the
-    // EULA registry key. The original reads these from its own version resource at
-    // run time. Here they are fixed, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsPasswd",
         "1.25",
@@ -57,8 +62,8 @@ namespace
     // case-insensitive, so this matches HKCU\Software\Sysinternals\PsPasswd.
     constexpr char kApp[] = "PsPasswd";
 
-    // The USER_INFO level the original reads and writes back.
-    constexpr DWORD kUserInfoLevel = 1;
+    // The USER_INFO level that sets the password alone (USER_INFO_1003).
+    constexpr DWORD kPasswordInfoLevel = 1003;
 
     void PrintUsage()
     {
@@ -87,17 +92,12 @@ namespace
 
     // Erase the current console line (mirrors sub_140002F30). Progress text is
     // written to stderr, so on a redirected stream this is a harmless carriage
-    // return that leaves stdout untouched.
+    // return that leaves stdout untouched. One write per call (C-L8).
     void ClearLine()
     {
         CONSOLE_SCREEN_BUFFER_INFO info = {};
-        ::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info);
-        std::fputc('\r', stderr);
-        for (int i = 0; i < info.dwSize.X - 1; ++i)
-        {
-            std::fputc(' ', stderr);
-        }
-        std::fputc('\r', stderr);
+        const int width = ::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info) ? info.dwSize.X : 0;
+        std::fprintf(stderr, "\r%*s\r", width > 1 ? width - 1 : 0, "");
     }
 
     // The NetUser APIs are Unicode only, so the ANSI front-end strings are widened
@@ -160,6 +160,7 @@ namespace
     {
         std::wstring wAccount = Widen(account);
         std::wstring wNewPassword = Widen(newPassword);
+        const rews::WipeOnExit<std::wstring> wipeNew{wNewPassword};
         std::wstring server;
         const wchar_t* user = wAccount.c_str();
 
@@ -184,30 +185,46 @@ namespace
             server += Widen(computer);
         }
 
-        LPBYTE buffer = nullptr;
-        NET_API_STATUS status = ::NetUserGetInfo(server.c_str(), user, kUserInfoLevel, &buffer);
-        if (status == NERR_Success)
-        {
-            auto* record = reinterpret_cast<USER_INFO_1*>(buffer);
-            record->usri1_password = const_cast<LPWSTR>(wNewPassword.c_str());
-            status = ::NetUserSetInfo(server.c_str(), user, kUserInfoLevel, buffer, nullptr);
-        }
-        if (buffer != nullptr)
-        {
-            ::NetApiBufferFree(buffer);
-        }
-        return status;
+        USER_INFO_1003 info = {};
+        info.usri1003_password = wNewPassword.data();
+        return ::NetUserSetInfo(server.c_str(), user, kPasswordInfoLevel, reinterpret_cast<LPBYTE>(&info), nullptr);
     }
 
     // Change the password on one computer and report the result. Mirrors
     // sub_140003D90. Returns true on success.
+    //
+    // With -u, a failed IPC$ connect ends this computer with the connect error.
+    // The original (sub_140003D90) keeps the result in a register, ignores it and
+    // changes the password as the caller (S-L15, a deliberate deviation). The
+    // session is closed on every path, where the original skipped the disconnect
+    // when the change failed (S-L2).
     [[nodiscard]] bool PerComputer(const char* computer, const Options& o)
     {
         bool connected = false;
         if (o.haveUser)
         {
-            connected = pstools::RemoteConnect(computer, o.user.c_str(), o.password.c_str());
+            if (!pstools::RemoteConnect(computer, o.user.c_str(), o.password.c_str()))
+            {
+                const DWORD err = ::GetLastError();
+                ClearLine();
+                std::fprintf(stderr, "\rError changing password:\n");
+                pstools::PrintSystemError(err);
+                return false;
+            }
+            connected = true;
         }
+        struct Disconnect
+        {
+            const char* computer;
+            bool active;
+            ~Disconnect()
+            {
+                if (active)
+                {
+                    pstools::RemoteDisconnect(computer);
+                }
+            }
+        } const disconnect{computer, connected};
 
         ClearLine();
         if (std::strchr(o.account.c_str(), '\\') != nullptr)
@@ -232,10 +249,6 @@ namespace
         ClearLine();
         std::printf("\rPassword successfully changed.\n\n");
         std::fflush(stdout);
-        if (connected)
-        {
-            pstools::RemoteDisconnect(computer);
-        }
         return true;
     }
 
@@ -327,7 +340,17 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+// A list target (@file, \\*, a comma list) as opposed to one computer. The
+// original returns 1 for a failed list and the worker's -1 for one computer
+// (F0b, IDA on sub_140002FB0 and main).
+[[nodiscard]] static bool IsTargetList(const std::string& list)
+{
+    return (!list.empty() && list[0] == '@') || list == "*" || list.find(',') != std::string::npos;
+}
+
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     const bool noBanner = pstools::StripFlag(argc, argv, "-nobanner", "/nobanner");
     pstools::PrintBanner(kBanner, noBanner);
@@ -346,6 +369,8 @@ int main(int argc, char** argv)
     }
 
     Options o;
+    const rews::WipeOnExit<std::string> wipePassword{o.password};
+    const rews::WipeOnExit<std::string> wipeNewPassword{o.newPassword};
     if (!ParseCommandLine(argc, argv, o))
     {
         PrintUsage();
@@ -361,5 +386,14 @@ int main(int argc, char** argv)
 
     const bool ok = pstools::ForEachComputer(o.computerList, true,
         [&](const char* computer) { return PerComputer(computer, o); });
-    return ok ? 0 : -1;
+    if (ok)
+    {
+        return 0;
+    }
+    return IsTargetList(o.computerList) ? 1 : -1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }
