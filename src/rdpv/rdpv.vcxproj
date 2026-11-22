@@ -70,7 +70,6 @@
     <ClInclude Include="RdpPassword.h" />
     <ClInclude Include="Columns.h" />
     <ClInclude Include="Export.h" />
-    <ClInclude Include="RegKey.h" />
     <ClInclude Include="Dpapi.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>

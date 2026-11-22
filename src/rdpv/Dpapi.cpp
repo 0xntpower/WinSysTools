@@ -5,13 +5,33 @@
 // The original gates the DPAPI call on a decoded length greater than 0x20 bytes.
 constexpr size_t kMinBlobBytes = 0x20;
 
+namespace
+{
+    // Wipes and frees a DPAPI output blob on every path (S-L38).
+    struct BlobGuard
+    {
+        DATA_BLOB blob{ 0, nullptr };
+        BlobGuard() = default;
+        BlobGuard(const BlobGuard&) = delete;
+        BlobGuard& operator=(const BlobGuard&) = delete;
+        ~BlobGuard()
+        {
+            if (blob.pbData != nullptr)
+            {
+                ::SecureZeroMemory(blob.pbData, blob.cbData);
+                ::LocalFree(blob.pbData);
+            }
+        }
+    };
+}
+
 std::vector<BYTE> HexToBytes(const std::wstring& hex)
 {
     std::vector<BYTE> bytes;
     bytes.reserve(hex.size() / 2);
     for (size_t i = 0; i + 1 < hex.size(); i += 2)
     {
-        wchar_t pair[3] = { hex[i], hex[i + 1], 0 };
+        const wchar_t pair[3] = { hex[i], hex[i + 1], 0 };
         bytes.push_back(static_cast<BYTE>(wcstoul(pair, nullptr, 16)));
     }
     return bytes;
@@ -23,21 +43,18 @@ std::wstring RecoverRdpPassword(const std::vector<BYTE>& blob)
         return {};
 
     DATA_BLOB in{ static_cast<DWORD>(blob.size()), const_cast<BYTE*>(blob.data()) };
-    DATA_BLOB out{ 0, nullptr };
+    BlobGuard out;
 
     // Exactly the original's call: no entropy, no prompt, CRYPTPROTECT_UI_FORBIDDEN.
     if (!::CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
-                              CRYPTPROTECT_UI_FORBIDDEN, &out) || out.pbData == nullptr)
+                              CRYPTPROTECT_UI_FORBIDDEN, &out.blob) || out.blob.pbData == nullptr)
         return {};
 
-    // The plaintext is UTF-16. Length is out.cbData bytes.
-    std::wstring result(reinterpret_cast<const wchar_t*>(out.pbData),
-                        out.cbData / sizeof(wchar_t));
-    // Trim at the first NUL in case the blob was NUL-terminated.
-    if (auto nul = result.find(L'\0'); nul != std::wstring::npos)
-        result.resize(nul);
-    ::LocalFree(out.pbData);
-    return result;
+    // The plaintext is UTF-16, out.cbData bytes long. Cut at the first NUL in case
+    // the blob was sealed with its terminator.
+    const auto* text = reinterpret_cast<const wchar_t*>(out.blob.pbData);
+    const size_t chars = out.blob.cbData / sizeof(wchar_t);
+    return std::wstring(text, wcsnlen(text, chars));
 }
 
 std::wstring RecoverRdpPasswordHex(const std::wstring& hex)
@@ -54,13 +71,12 @@ namespace dpapi
             static_cast<DWORD>((secret.size() + 1) * sizeof(wchar_t)),
             reinterpret_cast<BYTE*>(const_cast<wchar_t*>(secret.c_str()))
         };
-        DATA_BLOB out{ 0, nullptr };
+        BlobGuard out;
         if (!::CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr,
-                                CRYPTPROTECT_UI_FORBIDDEN, &out))
+                                CRYPTPROTECT_UI_FORBIDDEN, &out.blob))
             return false;
 
-        std::vector<BYTE> blob(out.pbData, out.pbData + out.cbData);
-        ::LocalFree(out.pbData);
+        const std::vector<BYTE> blob(out.blob.pbData, out.blob.pbData + out.blob.cbData);
 
         // Round-trip through the exact recovery path, then feed the blob straight in.
         if (RecoverRdpPassword(blob) != secret)
