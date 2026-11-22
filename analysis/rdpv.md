@@ -106,8 +106,10 @@ with `/noreg` selecting the INI file.
 
 ## Toolbar (sub_405FD4)
 Bitmap 104 is 112x16 (7 tiles), `CreateToolbarEx` registers 6 images and 7 button slots.
-Real buttons in order -- **Save (40001), Refresh (40004), Copy (40008), Properties
-(40009), Find (40014), Exit (40002)**, with bitmap indices 1, 5, 2, 3, 0, 4.
+The first slot is a separator (`fsStyle` 1). Real buttons in order -- **Save (40001),
+Refresh (40004), Copy (40008), Properties (40009), Find (40014), Exit (40002)**, with
+bitmap indices 1, 5, 2, 3, 0, 4. The recreation left the separator out until 2026-11-22
+(F3a section).
 
 ## Commands / menus / dialogs / accelerators
 - Menu 102 -- File (Open .rdp File 40022, Save Selected 40001, Properties 40009, Exit
@@ -266,6 +268,7 @@ its behaviour is pinned in `tests\rdpvTests` (T-L9), two characters per byte thr
 Open, found 2026-11-22: the column table gives default widths of 140 for the first four
 columns and 320 for Filename, where `Columns.h` has 120, 90, 110, 110 and 220. The field was
 read from the table, not measured in the original's window, so it is not changed here.
+(Closed by F3a, see below.)
 
 Validation:
 
@@ -286,3 +289,19 @@ Validation:
   the real `Default.rdp`. The populated comparison against the original belongs in the
   WinLab VM.
 - Build: Debug and Release Win32, no warnings, hardening clean, `/selftest` exit 0 in both.
+
+## Column widths and toolbar (F3a, 2026-11-22)
+
+- **Default column widths.** The column table at `0x40B010` (file offset `0xA210`) holds
+  one 36-byte record a column: index, `LVCF` mask 6, format 0, width, title string id, 0, 1,
+  tabular width, 0. The widths are 140, 140, 140, 140 and 320. `sub_405FD4` walks the list's
+  copy of this table into `LVM_INSERTCOLUMNA`, pushing the width field as `LVCOLUMN.cx`
+  (`sub_401E2A`). `Columns.h` now carries those widths. Proven from IDA only: the original
+  lists every .rdp file in Documents when it starts, and this box holds a real one, so its
+  window was not opened. A saved `Columns` value still overrides the defaults.
+- **Toolbar.** The leading separator the original passes `CreateToolbarEx` is added, so
+  the toolbar has the original's seven slots. The images and commands were already right.
+
+Validation: Debug and Release Win32 build clean, hardening clean, `rdpvTests` 6 of 6. The
+recreation's window was not opened either, for the same reason. No visible change beyond
+the two above, no deviation entry.

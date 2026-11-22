@@ -157,19 +157,20 @@ public:
         tb.SetButtonStructSize(sizeof(TBBUTTON));
         PinToolbarLight(tb);
         tb.SetImageList(LoadToolbarImageList(ModuleHelper::GetResourceInstance(), IDB_TOOLBAR));
-        // Original order (sub_405FD4): Save, Refresh, Copy, Properties, Find, Exit,
-        // with bitmap indices 1, 5, 2, 3, 0, 4.
-        TBBUTTON b[6] = {};
+        // Original order (sub_405FD4): a leading separator, then Save, Refresh,
+        // Copy, Properties, Find, Exit, with bitmap indices 1, 5, 2, 3, 0, 4.
+        TBBUTTON b[7] = {};
+        b[0].fsStyle = TBSTYLE_SEP;
         auto set = [&](int i, int bmp, int cmd) {
             b[i].iBitmap = bmp; b[i].idCommand = cmd; b[i].fsState = TBSTATE_ENABLED; b[i].fsStyle = TBSTYLE_BUTTON;
         };
-        set(0, 1, ID_FILE_SAVE);
-        set(1, 5, ID_VIEW_REFRESH);
-        set(2, 2, ID_EDIT_COPY);
-        set(3, 3, ID_FILE_PROPERTIES);
-        set(4, 0, ID_EDIT_FIND);
-        set(5, 4, ID_FILE_EXIT);
-        tb.AddButtons(6, b);
+        set(1, 1, ID_FILE_SAVE);
+        set(2, 5, ID_VIEW_REFRESH);
+        set(3, 2, ID_EDIT_COPY);
+        set(4, 3, ID_FILE_PROPERTIES);
+        set(5, 0, ID_EDIT_FIND);
+        set(6, 4, ID_FILE_EXIT);
+        tb.AddButtons(static_cast<int>(std::size(b)), b);
         m_hWndToolBar = tb;
     }
 
