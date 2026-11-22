@@ -13,6 +13,7 @@
 #include <vector>
 #include <fstream>
 #include <algorithm>
+#include "../common/DllSearch.h"
 #include "resource.h"
 #include "Columns.h"
 #include "Config.h"
@@ -177,6 +178,7 @@ namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
+    HardenDllSearch();
     const auto a = args();
     const bool noSaveLoad = indexOf(a, L"/nosaveload") >= 0;
 

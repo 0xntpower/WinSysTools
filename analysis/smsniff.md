@@ -346,3 +346,8 @@ through the broker so it could read the requireAdministrator window.
   FindWindowExW(frame, 0, "ToolbarWindow32", null).
 - Full-window screenshot, empty of any packet data, at
   `...\52a65869-da3e-48e8-af92-e3d78e1b4017\scratchpad\smsniff_toolbar_strip.png`.
+
+## Runtime DLL search restricted (2026-11-22)
+
+The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`wpcap.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.
+smsniff also calls `AddSystemDllDirectory(L"Npcap")`, so the full-path `System32\Npcap\wpcap.dll` load still finds its `Packet.dll` now that the current directory is not searched. Checked: wpcap loads and resolves `pcap_findalldevs`, with `Packet.dll` taken from the Npcap folder.

@@ -56,3 +56,7 @@ Revalidated compile-only plus `/?` (zero shutdown risk, same discipline as the o
 - The helper service binary and its countdown, notification dialog, and `InitiateSystemShutdownEx` call are reproduced by inspection only, the same boundary PsSuspend and PsExec take for their helper services.
 - Live action execution (shutdown, reboot, logoff, lock, hibernate, suspend, monitor off, remote) was deliberately not performed on either binary for machine safety.
 - The OS version gate is dropped, matching the PsSuspend precedent, because it is always true on supported systems.
+
+## Runtime DLL search restricted (2026-11-22)
+
+The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`Powrprof.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.

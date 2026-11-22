@@ -280,3 +280,7 @@ window, strictly read-only (no scan, no recover, no file touched, no reboot):
   no Volume Shadow Copies.
 - The window closed cleanly on WM_CLOSE and no `PreviousFilesRecovery.cfg` was written next to
   the executable under `/nosaveload`.
+
+## Runtime DLL search restricted (2026-11-22)
+
+The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`VssApi.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.

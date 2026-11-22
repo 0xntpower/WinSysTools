@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include "../common/DllSearch.h"
 #include "resource.h"
 #include "Columns.h"
 #include "Config.h"
@@ -179,6 +180,7 @@ namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
+    HardenDllSearch();
     const auto a = args();
 
     if (indexOf(a, L"/selftest") >= 0) return runSelfTest(a);

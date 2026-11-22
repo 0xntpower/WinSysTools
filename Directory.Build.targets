@@ -9,7 +9,10 @@
     Spectre (/Qspectre), ASLR (/DYNAMICBASE) with high-entropy VA on x64,
     DEP (/NXCOMPAT), CET shadow stack (/CETCOMPAT), EH continuation metadata
     (/guard:ehcont, x64), and System32-only dependent loading
-    (/DEPENDENTLOADFLAG:0x800) against DLL planting.
+    (/DEPENDENTLOADFLAG:0x800). That flag covers only the static import table.
+    Runtime LoadLibrary calls by bare name are covered separately by
+    HardenDllSearch() in src/common/DllSearch.h, called first in the entry point
+    of the tools that load DLLs at run time while elevated.
 
     Performance: /O2 /Ob3 /Oi /Ot /GF /Gy /Gw, whole-program optimization
     (/GL) with link-time code generation (/LTCG), /OPT:REF and /OPT:ICF, and

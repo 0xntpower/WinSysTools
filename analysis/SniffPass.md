@@ -283,3 +283,7 @@ risk a behaviour change, which the surgical rule rules out.
 - First-launch geometry 640 by 480, matching the original.
 - Light toolbar. The elevated rebuild's ToolbarWindow32 empty area reads 240,240,240 at
   four points and the cropped strip shows the colour icons on a light band.
+
+## Runtime DLL search restricted (2026-11-22)
+
+The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`wpcap.dll`, `npptools.dll`, `NmApi.dll`, `iphlpapi.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.

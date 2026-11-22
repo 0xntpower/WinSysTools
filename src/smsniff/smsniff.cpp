@@ -16,6 +16,7 @@
 #include <vector>
 #include <fstream>
 #include <algorithm>
+#include "../common/DllSearch.h"
 #include "resource.h"
 #include "Columns.h"
 #include "Config.h"
@@ -200,6 +201,8 @@ namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
+    HardenDllSearch();
+    AddSystemDllDirectory(L"Npcap"); // wpcap.dll finds Packet.dll beside it
     const auto a = args();
     const bool noLoadSettings = indexOf(a, L"/noloadsettings") >= 0;
 

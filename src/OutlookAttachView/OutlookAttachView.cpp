@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include "../common/DllSearch.h"
 #include "resource.h"
 #include "Config.h"
 #include "Columns.h"
@@ -167,6 +168,7 @@ namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
+    HardenDllSearch();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES | ICC_COOL_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES };
     PinToLightMode();
     if (!::InitCommonControlsEx(&icc))

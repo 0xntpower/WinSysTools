@@ -12,6 +12,7 @@
 #include <vector>
 #include <fstream>
 #include <algorithm>
+#include "../common/DllSearch.h"
 #include "resource.h"
 #include "Config.h"
 #include "Columns.h"
@@ -204,6 +205,7 @@ namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
+    HardenDllSearch();
     PinToLightMode(); // before any themed control initializes, per the shared helper
     const auto a = args();
 

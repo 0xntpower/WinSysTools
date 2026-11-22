@@ -257,3 +257,7 @@ rules out.
 This supersedes the earlier Deviations note that the config used a clean INI rather than
 the original's exact blob structure. The section, the Columns blob and the WinPos blob now
 match the original byte format.
+
+## Runtime DLL search restricted (2026-11-22)
+
+`wWinMain` now calls `HardenDllSearch()` from `common/DllSearch.h` first, so the bare-name `mapi32.dll` load searches System32 only, never the exe folder, the current directory or PATH. No visible change on a normal system.

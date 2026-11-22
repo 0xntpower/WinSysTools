@@ -15,6 +15,7 @@
 // call live in the bundled PSSDNSVC.EXE helper service, out of scope the same way
 // PsSuspend leaves PSSPNDSVC. See analysis/PsShutdown.md for the safety warning.
 
+#include "../common/DllSearch.h"
 #include "CommandLine.h"
 #include "ShutdownActions.h"
 #include "Usage.h"
@@ -40,6 +41,7 @@ namespace
 
 int main(int argc, char** argv)
 {
+    HardenDllSearch();
     using namespace psshutdown;
 
     const bool noBanner = pstools::StripFlag(argc, argv, "-nobanner", "/nobanner");
