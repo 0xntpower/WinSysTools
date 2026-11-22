@@ -146,6 +146,8 @@ notice to stderr and exits.
 
 ### Exit codes
 
+Superseded 2026-11-22, see "Review fix pass" below for the original's codes.
+
 A completed run returns the number of dumps written (1 for a single dump, 2 for
 `-n 2`). A usage error, an unparseable argument, and a target that cannot be found
 return 127.
@@ -181,7 +183,7 @@ afterward.
 | not found, name | -mm zzzno | byte identical |
 | debug build | -mm, -ma | match |
 
-Exit codes match on every case (1, 2 and 127). Both builds were checked. Every
+Exit codes match on every case (1, 2 and 127). Superseded 2026-11-22: run through quietrun the original exits -1 for usage and -2 for a target not found, not 127, see "Review fix pass". Both builds were checked. Every
 produced dump is a structurally valid minidump (signature `MDMP`, version
 `0xA793`, in-bounds stream directory, SystemInfo, ThreadList and ModuleList present)
 and opens. The Mini dumps are 307 KB against the original's, the Full dumps 14.7 MB,
@@ -221,8 +223,7 @@ Libraries advapi32, user32 and psapi are linked, dbghelp is loaded at runtime fr
 System32 the way the original resolves it. The repo `Directory.Build.targets` adds
 the Release hardening and speed flags, so the project does not repeat them. Both x64
 configurations build clean (one benign `D9025 /Ob2 overridden by /Ob3` notice from
-the shared targets). x64 only, per the task. Not added to any solution, per
-instruction.
+the shared targets). x64 only. Built from `sysinternals.sln`.
 
 ## Re-validation after the unit split
 
@@ -237,3 +238,85 @@ smaller, which is the documented dump-comment-stream deviation and not a change 
 the refactor. No system or third-party process was dumped.
 
 Status: done and validated, refactored into units.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. ProcDump dumps what the caller
+may open, and is normally run elevated for other users' processes. Every run in
+this pass was unelevated against a throwaway process the session started.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows S-M6, S-M21, S-L25, A-M3, B-L3, D-H1 and D-M5 of the review, and one found
+in the baseline (exit codes).
+
+### What changed
+
+- **Dump file creation (S-M6).** `CreateDumpFile` always uses `CREATE_NEW` with
+  `FILE_FLAG_OPEN_REPARSE_POINT` and no sharing, refuses a path through a junction
+  or directory symbolic link, and checks the new file has one link. With `-o` an
+  existing name is removed first with POSIX delete semantics, the name itself and
+  never what a link points at, so `-o` still replaces an existing dump as the
+  original's `CREATE_ALWAYS` did, but cannot write through a planted link.
+- **Dump DACL (S-M21).** The dump is created with a protected DACL: full access for
+  SYSTEM, Administrators and the account ProcDump runs as. The original's dumps
+  inherit the folder's ACL (checked: `D:AI` with the inherited entries).
+- **Exception trigger (S-L25).** The faulting thread's context is read with
+  `GetThreadContext` and passed in the exception pointers. Before, the exception
+  stream's `ThreadContext` was empty (0 bytes), where the original writes 1,232
+  bytes, checked on the same faulting target. The image file handles of the
+  create-process and load-DLL debug events are closed, one leaked per module
+  before. CPU percent divides by `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`,
+  read once, so it is right above 64 logical processors.
+- **Exit codes (found in the baseline).** IDA on `main` and `sub_14000BB00` shows 1
+  when the EULA is declined, -1 for a usage or parse error and -2 when the target
+  cannot be found or opened. The recreation returned 127 for all of them. It now
+  returns the original's codes, checked through quietrun on usage, no arguments
+  and a missing PID.
+- **Handles (B-L3).** The local `ScopedHandle` is gone, `rews::UniqueHandle` and
+  `rews::UniqueFile` per site.
+- **EULA (A-M3).** The keys come from `common\Eula.h` (suite-wide flags under HKLM
+  and HKCU `Software\Sysinternals`, then `Software\Sysinternals\ProcDump`, 64-bit
+  view, any nonzero value, written on every accepted run). The notice keeps
+  ProcDump's own text.
+- **Timing.** `GetTickCount64` for the dump time (an `/analyze` finding).
+
+### Deliberate deviations
+
+1. **`-md` rejected (S-L25).** The original loads the named callback DLL into
+   itself and lets it pick the dump's memory. The recreation never loaded it and
+   wrote a plain Mini dump under the Callback name, so it now rejects `-md` with
+   usage and exit -1. Checked: the original with `-md nosuch.dll` wrote a dump.
+2. **Dump DACL (S-M21).** Dumps carry the protected DACL above instead of the
+   folder's inherited one.
+3. **Dump creation refusals (S-M6).** A dump path through a junction or directory
+   symbolic link, or a new file with a second link, fails with "Error creating dump
+   file:" where the original wrote through it.
+
+### Validation
+
+A throwaway `ping.exe` the script started (no window), normalised for time, PID,
+path and size:
+
+| Case | Original | After | Exit |
+|------|----------|-------|------|
+| `-mm` to a folder, `-ma` to a file, `-mm -o` over an existing file, `-mm` on a collision (`-1` suffix) | | identical | 1 |
+| `-nobanner -?` | usage | identical | -1 (127 before) |
+| `-mm 999999` | not found | identical | -2 (127 before) |
+| `-md nosuch.dll` | wrote a dump | usage | -1 |
+
+`tests\ProcDumpTests` (Debug, Release, Asan, Analyze x64), 31 checks: the dump
+DACL text, a new dump file, `CREATE_NEW` without `-o` on an existing name, `-o`
+replacing it, a planted hard link with and without `-o` (the shared file keeps its
+bytes), a junction on the way refused for a full and a relative path, the switch
+parse including `-md`, the name mask, the EULA descriptor. `integration.ps1` runs
+`-e -mm` against `ProcDumpTests.exe --fault`, a target that raises an access
+violation with the error box off, under quietrun: one dump, a 1,232-byte thread
+context in the exception stream, the protected DACL. `regress.cases.psd1` holds
+usage, no arguments and a missing PID.

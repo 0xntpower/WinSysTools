@@ -1,13 +1,18 @@
-// ProcDump shared primitives: the RAII Win32 handle, the Config and Target
-// records, the dump-type enum, and the narrow, switch and timestamp helpers.
-// See analysis/ProcDump.md for the sub_ map.
+// ProcDump shared primitives: the Config and Target records, the dump-type enum,
+// the exit codes, and the narrow, switch and timestamp helpers. Handles are the
+// common UniqueHandle types. See analysis/ProcDump.md for the sub_ map.
 #pragma once
 
+#include "../common/UniqueHandle.h"
+
 #include <windows.h>
+#include <aclapi.h>
 #include <dbghelp.h>
+#include <sddl.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -19,67 +24,23 @@ namespace procdump
 {
     constexpr int kDefaultSeconds = 10;
 
+    // Exit codes as the original's main returns them: 1 when the EULA is
+    // declined, -1 for a usage or parse error, -2 when the target cannot be
+    // found or opened (sub_14000BB00). A completed run returns the dump count.
+    constexpr int kExitEulaDeclined = 1;
+    constexpr int kExitUsage = -1;
+    constexpr int kExitTarget = -2;
+
+    // -md (Callback) is not reproduced: the original loads the named DLL into
+    // itself and lets it pick the memory. The recreation rejects the switch with
+    // usage rather than writing a different dump than the one asked for.
     enum class DumpType
     {
         Mini = 0,
         Full = 1,
         Triage = 2,
         MiniPlus = 3,
-        Custom = 4,
-        Callback = 5
-    };
-
-    // RAII wrapper around a Win32 handle.
-    class ScopedHandle
-    {
-      public:
-        ScopedHandle() noexcept = default;
-        explicit ScopedHandle(HANDLE handle) noexcept
-            : handle_(handle)
-        {
-        }
-        ~ScopedHandle()
-        {
-            if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(handle_);
-            }
-        }
-        ScopedHandle(const ScopedHandle&) = delete;
-        ScopedHandle& operator=(const ScopedHandle&) = delete;
-        ScopedHandle(ScopedHandle&& other) noexcept
-            : handle_(other.handle_)
-        {
-            other.handle_ = nullptr;
-        }
-        ScopedHandle& operator=(ScopedHandle&& other) noexcept
-        {
-            if (this != &other)
-            {
-                Reset(other.handle_);
-                other.handle_ = nullptr;
-            }
-            return *this;
-        }
-        void Reset(HANDLE handle) noexcept
-        {
-            if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(handle_);
-            }
-            handle_ = handle;
-        }
-        [[nodiscard]] HANDLE Get() const noexcept
-        {
-            return handle_;
-        }
-        [[nodiscard]] bool Valid() const noexcept
-        {
-            return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
-        }
-
-      private:
-        HANDLE handle_ = nullptr;
+        Custom = 4
     };
 
     struct Config
@@ -87,7 +48,6 @@ namespace procdump
         DumpType type = DumpType::Mini;
         bool typeChosen = false;
         DWORD customMask = 0;
-        std::wstring callbackDll;
 
         int count = 1;                 // -n
         int seconds = kDefaultSeconds; // -s

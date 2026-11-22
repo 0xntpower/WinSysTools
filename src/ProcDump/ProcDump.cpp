@@ -20,7 +20,6 @@ namespace
                                "engineering and rewritten in modern C++20.\n"
                                "Author: 0xntpower\n";
 
-    constexpr int kExitError = 127;
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -38,7 +37,7 @@ int wmain(int argc, wchar_t** argv)
 
     if (!EnsureEula(acceptEula))
     {
-        return kExitError;
+        return kExitEulaDeclined;
     }
 
     for (int i = 1; i < argc; ++i)
@@ -46,7 +45,7 @@ int wmain(int argc, wchar_t** argv)
         if (ArgEquals(argv[i], L"-?") || ArgEquals(argv[i], L"-help"))
         {
             PrintUsage();
-            return kExitError;
+            return kExitUsage;
         }
     }
 
@@ -54,35 +53,35 @@ int wmain(int argc, wchar_t** argv)
     if (argc < 2 || !ParseArgs(argc, argv, cfg))
     {
         PrintUsage();
-        return kExitError;
+        return kExitUsage;
     }
 
     if ((cfg.breakpoints) && !cfg.onException)
     {
         std::fputs("Breakpoints (-b) require exception monitoring (-e).\n", stdout);
-        return kExitError;
+        return kExitUsage;
     }
     if (cfg.singleCore && !cfg.cpuAbove && !cfg.cpuBelow)
     {
         std::fputs("Single core scale (-u) requires CPU usage (-c).\n", stdout);
-        return kExitError;
+        return kExitUsage;
     }
 
     Target target;
     if (!ResolveTarget(cfg, target))
     {
-        return kExitError;
+        return kExitTarget;
     }
 
-    ScopedHandle proc(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, target.pid));
-    if (!proc.Valid())
+    rews::UniqueHandle proc(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE, FALSE, target.pid));
+    if (!proc)
     {
-        proc.Reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, target.pid));
+        proc.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, target.pid));
     }
-    if (!proc.Valid())
+    if (!proc)
     {
         std::fprintf(stdout, "Error opening %s (%u):\n", Narrow(target.name).c_str(), target.pid);
-        return kExitError;
+        return kExitTarget;
     }
 
     const bool monitoring = cfg.count > 1 || HasConditionTrigger(cfg);
@@ -94,23 +93,23 @@ int wmain(int argc, wchar_t** argv)
     int written = 0;
     if (cfg.onException)
     {
-        written = RunExceptionTrigger(cfg, target, proc.Get());
+        written = RunExceptionTrigger(cfg, target, proc.get());
     }
     else if (cfg.cpuAbove || cfg.cpuBelow)
     {
-        written = RunCpuTrigger(cfg, target, proc.Get());
+        written = RunCpuTrigger(cfg, target, proc.get());
     }
     else if (cfg.memAbove || cfg.memBelow || cfg.hung)
     {
-        written = RunLevelTrigger(cfg, target, proc.Get());
+        written = RunLevelTrigger(cfg, target, proc.get());
     }
     else if (monitoring)
     {
-        written = RunTimed(cfg, target, proc.Get());
+        written = RunTimed(cfg, target, proc.get());
     }
     else
     {
-        written = RunImmediate(cfg, target, proc.Get());
+        written = RunImmediate(cfg, target, proc.get());
     }
 
     std::fputc('\n', stdout);
