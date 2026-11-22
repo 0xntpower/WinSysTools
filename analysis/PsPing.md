@@ -223,3 +223,42 @@ the split both x64 configurations build clean, the `-?`, `-? i`, `-? t`, `-? l`,
 and `-? b` help pages stay byte-identical to the original under `-nobanner`, and a
 loopback `-n 2 127.0.0.1` run matches the original line for line apart from the
 per-run round-trip values.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. The ICMP and TCP ping paths need
+no rights beyond a socket and `IcmpSendEcho2`. Every run here was unelevated.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows C-L4, B-M5, B-L3, D-H1, D-H4, D-M9 and T-M5 of the review.
+
+- **Samples only for `-h` (C-L4).** The ICMP and TCP loops keep each round-trip
+  time for the histogram only when `-h` was given, so `-t` without `-h` no longer
+  grows a vector for as long as it runs. The statistics are unchanged.
+- **Socket owner (B-L3).** The TCP connect socket is a `rews::UniqueResource` with
+  a `closesocket` trait. `WsaScope` stays a class, it owns no handle.
+- **Entry (B-M5).** `main` is `AnsiMain`, entered through `wmain` and
+  `rews::RunAnsiMain`. Deliberate deviation: an argument the ANSI code page
+  cannot hold exactly is refused with one line on stderr and exit 1.
+- **Banner comment (D-M9).** The 3B wording in `PsPing.cpp`.
+
+Validation, original against the rebuild with the times, ports and histogram
+values masked: `-?`, `-x`, `-n 3 127.0.0.1`, `-n 3 -h 5 127.0.0.1`, a TCP ping to
+a loopback listener, and `-h 127.0.0.1` read as a bucket list (usage, -1) match,
+exit codes included. `tests\PsPingTests\regress.cases.psd1` holds the three usage
+cases. Two differences found and left as they were, both older than this pass:
+
+- `-q` prints `0%` and `100%` where the original redraws a line per ping, the
+  modelled meter recorded under "Deliberate departures and scope".
+- `-h` followed by a destination that starts with a digit, such as
+  `127.0.0.1:47123`, takes it as a bucket list and prints usage, where the original
+  pings it. `-h 5x` exits -1 silently in the original and runs in the recreation.
+  The original's rule needs IDA (`sub_140009B60`), and there is no database for
+  `psping64.exe` yet.

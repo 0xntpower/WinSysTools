@@ -91,8 +91,9 @@ namespace psping
                 continue;
             }
 
-            const SOCKET sock = ::socket(dest.family, SOCK_STREAM, IPPROTO_TCP);
-            if (sock == INVALID_SOCKET)
+            const UniqueSocket owned(::socket(dest.family, SOCK_STREAM, IPPROTO_TCP));
+            const SOCKET sock = owned.get();
+            if (!owned)
             {
                 if (!options.quiet)
                 {
@@ -149,13 +150,13 @@ namespace psping
                 std::printf("from %s:\n", localText.c_str());
                 pstools::PrintSystemError(static_cast<DWORD>(err));
             }
-            ::closesocket(sock);
 
             ++iter;
             if (iter > options.warmup)
             {
                 stats.Add(err == 0, ms);
-                if (err == 0)
+                // Samples are kept only for -h, so -t no longer grows without bound (C-L4).
+                if (err == 0 && options.histogram)
                 {
                     hist.Store(ms);
                 }

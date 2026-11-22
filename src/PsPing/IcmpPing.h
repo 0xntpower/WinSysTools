@@ -114,7 +114,8 @@ namespace psping
             if (iter > options.warmup)
             {
                 stats.Add(replies != 0, ms);
-                if (replies != 0)
+                // Samples are kept only for -h, so -t no longer grows without bound (C-L4).
+                if (replies != 0 && options.histogram)
                 {
                     hist.Store(ms);
                 }
