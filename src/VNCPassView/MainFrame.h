@@ -152,16 +152,19 @@ public:
         tb.SetButtonStructSize(sizeof(TBBUTTON));
         PinToolbarLight(tb);
         tb.SetImageList(LoadToolbarImageList(ModuleHelper::GetResourceInstance(), IDB_TOOLBAR));
-        TBBUTTON b[5] = {};
+        // The original's six buttons (sub_406185): a leading separator, then the
+        // strip images 1, 5, 2, 3 and 4 (image 0 is the unused find glyph).
+        TBBUTTON b[6] = {};
+        b[0].fsStyle = TBSTYLE_SEP;
         auto set = [&](int i, int bmp, int cmd) {
             b[i].iBitmap = bmp; b[i].idCommand = cmd; b[i].fsState = TBSTATE_ENABLED; b[i].fsStyle = TBSTYLE_BUTTON;
         };
-        set(0, 0, ID_FILE_SAVE);
-        set(1, 1, ID_VIEW_REFRESH);
-        set(2, 2, ID_EDIT_COPY);
-        set(3, 3, ID_FILE_PROPERTIES);
-        set(4, 4, ID_FILE_EXIT);
-        tb.AddButtons(5, b);
+        set(1, 1, ID_FILE_SAVE);
+        set(2, 5, ID_VIEW_REFRESH);
+        set(3, 2, ID_EDIT_COPY);
+        set(4, 3, ID_FILE_PROPERTIES);
+        set(5, 4, ID_FILE_EXIT);
+        tb.AddButtons(static_cast<int>(std::size(b)), b);
         m_hWndToolBar = tb;
     }
 

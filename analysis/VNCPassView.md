@@ -10,7 +10,7 @@ Elevation: the manifest has no `requestedExecutionLevel`, so both the original a
 
 ## Entry / startup
 - `start` @0x408ae8, VS2005 CRT, then WinMain.
-- The main window is a framework object. WM_CREATE is `sub_406185`. It builds menu 102, a status bar (`CreateStatusWindowA`, id 0x101), a 5-button toolbar (`CreateToolbarEx`, id 0x102, bitmap 0x68), and a `SysListView32` report list (id 0x103). Columns come from a descriptor table walked into the list through `sub_401BFB`.
+- The main window is a framework object. WM_CREATE is `sub_406185`. It builds menu 102, a status bar (`CreateStatusWindowA`, id 0x101), a toolbar of a separator and five buttons (`CreateToolbarEx`, id 0x102, bitmap 0x68, see the F3a section), and a `SysListView32` report list (id 0x103). Columns come from a descriptor table walked into the list through `sub_401BFB`.
 - The password scan is a virtual method `sub_401911` (vtable slot 7 of the main class at 0x4094a0), which calls `sub_40867A(this+468)`.
 
 ## Core data model: the VNC sources
@@ -112,7 +112,7 @@ Layouts, taken from the original run on two seeded synthetic values (2026-11-22)
 - Deliberate deviation (2026-11-22, S-M20): the HTML report opened by View > HTML Report is created link-safe in `%TEMP%` (`vncXXXX.tmp.html`) and deleted when the tool exits. The original leaves it behind.
 - Deliberate deviation (2026-11-22, S-L34): Copy marks the clipboard data so Windows keeps it out of clipboard history and cloud clipboard. The copied text is unchanged.
 - Deliberate deviation (2026-11-22, A-H1): Column Settings is the shared dialog (`src\common\ColumnsDlg.h`). Pressing OK with every column unchecked now keeps the previous columns, where the old local copy showed only Password Type. The original's behaviour for that case was not checked.
-- Open, found 2026-11-22: the original's toolbar has six buttons (five and one separator, last button ending at x 123) where the recreation has five (ending at x 115). The empty area reads 240,240,240 on both. Not changed in this pass.
+- Open, found 2026-11-22: the original's toolbar has six buttons (five and one separator, last button ending at x 123) where the recreation has five (ending at x 115). The empty area reads 240,240,240 on both. Not changed in this pass. (Closed by F3a, see below.)
 
 ## Status
 Data and presentation fully recovered and reconstructed as clean C++20 + WTL under `src/VNCPassView/`, reusing the extracted resources (`res/VNCPassView.rc`). The project defines Debug and Release for Win32 only, like the x86 original.
@@ -153,3 +153,13 @@ Validation, all on this box with no VNC data installed (every location under `Re
 - `tests\VNCPassViewTests`: the DES core against FIPS and 2,000 CNG blocks, the decoder against the published vector, the UltraVNC hex path, 500 CNG-encrypted random passwords, every blob length from 0 to 64 on a guarded buffer, the six formats against the bytes the original wrote, and the hostile sentinel set through both HTML formats and the XML (strict parse, no raw markup, the fullwidth sentinel under cp1252). 121 checks, all configurations including Asan.
 - Window with the config cleared, measured on the hidden desktop: original and rebuild both at 0,0 with 400 by 200, toolbar empty area 240,240,240 on a dark-mode system.
 - Build: Debug and Release Win32, no warnings, hardening check clean, `/selftest` exits 0 in both.
+
+## Toolbar (F3a, 2026-11-22)
+
+`sub_406185` passes `CreateToolbarEx` six TBBUTTON records over bitmap 0x68: a separator first, then Save (40001, image 1), Refresh (40004, image 5), Copy (40008, image 2), Properties (40009, image 3) and Exit (40002, image 4). The strip's image 0 is a find glyph the tool never uses. The recreation had five buttons with images 0 to 4, so Save showed the find glyph and Refresh the floppy disk. It now builds the same six records (`CreateToolbar` in `MainFrame.h`).
+
+Evidence, on the hidden desktop with no VNC data on the box: uiprobe gives 6 buttons with the last ending at x 123 for both (the rebuild had 5 ending at x 115 before), empty area 240,240,240. A capture of the top strip shows the same glyphs in the same places. Proven against the original, no deviation entry.
+
+Still different, not changed: the original greys Save, Copy and Properties (menu and toolbar) while nothing is selected, and HTML Report while the list is empty (`sub_405E00`). The recreation keeps them enabled, as the other NirSoft recreations do. A menu dump of both windows differs only in those enable states.
+
+Validation: Debug and Release Win32 build clean, hardening clean, `VNCPassViewTests` 6 of 6, `regress.ps1 -Tool VNCPassView` 10 of 10.
