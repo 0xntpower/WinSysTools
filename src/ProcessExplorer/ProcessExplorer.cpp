@@ -4,9 +4,9 @@
 // The command line carries -accepteula (both -accepteula and /accepteula
 // spellings), which records acceptance without prompting. Acceptance is stored
 // under HKCU\Software\Sysinternals\Process Explorer, value EulaAccepted
-// (REG_DWORD 1), exactly as the original does. The main window uses the
-// system default position and size on first run (the original passes
-// CW_USEDEFAULT) and restores its saved WindowPlacement on later runs.
+// (REG_DWORD 1), exactly as the original does. The main window is created at
+// CW_USEDEFAULT as the original's is, then placed by the saved WindowPlacement
+// or, on first run, by the original's 800 by 600 default (Settings.h).
 #include <atlbase.h>
 #include <atlapp.h>
 #include <windows.h>
@@ -74,8 +74,8 @@ namespace
         _Module.AddMessageLoop(&loop);
 
         CMainFrame frame;
-        // The original creates its main window with CW_USEDEFAULT, so pass the
-        // WTL default rect and let the system place and size it on first run.
+        // The original creates its main window with CW_USEDEFAULT and then
+        // applies a placement, saved or default, so the same happens here.
         if (frame.CreateEx() == nullptr)
         {
             return 0;

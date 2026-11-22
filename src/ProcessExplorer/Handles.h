@@ -20,9 +20,12 @@
 #include "../common/ScanResult.h"
 #include "../common/UniqueHandle.h"
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef PE_HANDLE_SNAPSHOT
@@ -39,12 +42,53 @@ namespace pe
     // How long one File name query may run before its worker is abandoned.
     inline constexpr DWORD kNameQueryTimeoutMs = 200;
 
-    // After this many abandoned workers File names are no longer queried, so a
-    // process full of stuck pipes cannot park an unbounded number of threads.
-    inline constexpr int kMaxAbandonedWorkers = 8;
+    // A walk stops querying File names once this many of its queries timed out,
+    // so one search or one lower-pane fill waits at most this many timeouts.
+    // Every walk starts with a fresh budget (G1-2).
+    inline constexpr int kMaxAbandonedPerWalk = 8;
 
-    // Workers abandoned so far in this process, across every caller.
+    // Hard cap on workers parked over the process lifetime, across every caller.
+    // A parked worker is never reclaimed, so once the cap is reached File names
+    // are no longer queried at all. Known stuck handles are skipped (below), so
+    // only a handle never seen stuck before can use up a slot.
+    inline constexpr int kMaxAbandonedWorkers = 64;
+
+    // Workers parked so far in this process. A query reserves its slot before it
+    // starts and gives it back when it completes in time, so concurrent walks can
+    // never park more than kMaxAbandonedWorkers.
     inline std::atomic<int> g_abandonedNameWorkers{0};
+
+    // Handles whose name query timed out once, by owner PID and handle value. A
+    // later walk skips them instead of parking another worker on the same stuck
+    // object. Holds at most kMaxAbandonedWorkers keys.
+    class StuckHandles
+    {
+      public:
+        [[nodiscard]] static uint64_t Key(DWORD pid, ULONG_PTR handle)
+        {
+            return (static_cast<uint64_t>(pid) << 32) | static_cast<uint32_t>(handle);
+        }
+        [[nodiscard]] bool Contains(uint64_t key)
+        {
+            const std::lock_guard lock(m_lock);
+            return m_keys.contains(key);
+        }
+        void Add(uint64_t key)
+        {
+            const std::lock_guard lock(m_lock);
+            m_keys.insert(key);
+        }
+        [[nodiscard]] size_t Size()
+        {
+            const std::lock_guard lock(m_lock);
+            return m_keys.size();
+        }
+
+      private:
+        std::mutex m_lock;
+        std::unordered_set<uint64_t> m_keys;
+    };
+    inline StuckHandles g_stuckHandles;
 
     struct HandleRow
     {
@@ -160,40 +204,58 @@ namespace pe
     class NameQuery
     {
       public:
-        // Resolve a File handle's name on the worker, waiting at most kNameQueryTimeoutMs.
-        [[nodiscard]] std::wstring FileName(HANDLE h, ULONG grantedAccess)
+        // Resolve a File handle's name on the worker, waiting at most
+        // kNameQueryTimeoutMs. key is the handle's StuckHandles key.
+        [[nodiscard]] std::wstring FileName(HANDLE h, ULONG grantedAccess, uint64_t key)
         {
-            if (g_abandonedNameWorkers.load() >= kMaxAbandonedWorkers)
+            if (m_abandoned >= kMaxAbandonedPerWalk || g_stuckHandles.Contains(key))
             {
+                return std::wstring();
+            }
+            if (g_abandonedNameWorkers.fetch_add(1) >= kMaxAbandonedWorkers)
+            {
+                --g_abandonedNameWorkers;
                 return std::wstring();
             }
             if (!m_worker && !Start())
             {
+                --g_abandonedNameWorkers;
                 return std::wstring();
             }
             m_worker->target = h;
             m_worker->access = grantedAccess;
-            if (::SetEvent(m_worker->start.get()) &&
-                ::WaitForSingleObject(m_worker->done.get(), kNameQueryTimeoutMs) == WAIT_OBJECT_0)
+            if (!::SetEvent(m_worker->start.get()))
             {
+                --g_abandonedNameWorkers;
+                return std::wstring();
+            }
+            if (::WaitForSingleObject(m_worker->done.get(), kNameQueryTimeoutMs) == WAIT_OBJECT_0)
+            {
+                --g_abandonedNameWorkers;
                 return std::move(m_worker->name);
             }
             // ponytail: the stuck thread still uses its state, so the worker is leaked,
-            // not freed. kMaxAbandonedWorkers caps the leak per process lifetime.
+            // not freed, and keeps its reserved slot. kMaxAbandonedWorkers caps the
+            // leak per process lifetime. Reclaiming a worker once its query returns
+            // would need a hand-off between the two threads, add it if the cap bites.
             static_cast<void>(m_worker.release());
-            ++g_abandonedNameWorkers;
+            ++m_abandoned;
+            g_stuckHandles.Add(key);
             return std::wstring();
         }
 
         // Name lookup that cannot freeze the caller. File objects are the type whose
         // name query can block, so only they pay the worker round trip.
-        [[nodiscard]] std::wstring Name(HANDLE h, ULONG grantedAccess, const std::wstring& type)
+        [[nodiscard]] std::wstring Name(HANDLE h, DWORD pid, const ntx::SystemHandleTableEntryInfoEx& e,
+                                        const std::wstring& type)
         {
-            return type == L"File" ? FileName(h, grantedAccess) : QueryHandleName(h, grantedAccess);
+            return type == L"File" ? FileName(h, e.GrantedAccess, StuckHandles::Key(pid, e.HandleValue))
+                                   : QueryHandleName(h, e.GrantedAccess);
         }
 
       private:
         std::unique_ptr<NameQueryWorker> m_worker;
+        int m_abandoned = 0;
 
         [[nodiscard]] bool Start()
         {
@@ -280,7 +342,7 @@ namespace pe
         rews::ScanResult<HandleRow> result;
         NameQuery names;
         const WalkStatus st = ForEachHandle([pid](DWORD owner) { return owner == pid; },
-                                            [&](DWORD, const ntx::SystemHandleTableEntryInfoEx& e, HANDLE dup)
+                                            [&](DWORD owner, const ntx::SystemHandleTableEntryInfoEx& e, HANDLE dup)
                                             {
                                                 HandleRow row;
                                                 row.handle = e.HandleValue;
@@ -288,7 +350,7 @@ namespace pe
                                                 if (dup)
                                                 {
                                                     row.type = QueryHandleType(dup);
-                                                    row.name = names.Name(dup, e.GrantedAccess, row.type);
+                                                    row.name = names.Name(dup, owner, e, row.type);
                                                 }
                                                 result.items.push_back(std::move(row));
                                             });

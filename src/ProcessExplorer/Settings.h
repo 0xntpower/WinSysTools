@@ -73,6 +73,23 @@ namespace pe
         return s;
     }
 
+    // The placement the original starts from before it reads the registry
+    // (sub_14007D220 at 0x14007D283): length 44, showCmd 1, everything else zero,
+    // and the normal rect 100, 50, 900, 650 scaled from 96 DPI by the screen's
+    // LOGPIXELSX and LOGPIXELSY (read at 0x140001626). With no saved value it is
+    // applied as is, which is 800 by 600 at 100, 50 at 96 DPI (G1-1).
+    inline constexpr int kBaseDpi = 96;
+
+    [[nodiscard]] inline WINDOWPLACEMENT DefaultPlacement(int dpiX, int dpiY)
+    {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        wp.showCmd = SW_SHOWNORMAL;
+        wp.rcNormalPosition = {::MulDiv(100, dpiX, kBaseDpi), ::MulDiv(50, dpiY, kBaseDpi),
+                               ::MulDiv(900, dpiX, kBaseDpi), ::MulDiv(650, dpiY, kBaseDpi)};
+        return wp;
+    }
+
     // Returns whether the key opened and every value was written.
     [[nodiscard]] inline bool SaveSettings(const Settings& s)
     {

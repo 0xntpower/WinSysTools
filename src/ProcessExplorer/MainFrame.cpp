@@ -856,9 +856,11 @@ LRESULT CMainFrame::OnKill(WORD, WORD, HWND, BOOL&)
     const DWORD pid = r->pid;
     const std::wstring name = r->name;
     const uint64_t created = r->createTime;
-    wchar_t msg[256] = {};
-    swprintf_s(msg, L"Are you sure you want to kill %s (PID %u)?", name.c_str(), pid);
-    if (::MessageBoxW(m_hWnd, msg, L"Process Explorer", MB_YESNO | MB_ICONWARNING) != IDYES)
+    // The original's prompt (sub_1400C4C80): its text, OK and Cancel with the
+    // warning icon (0x31), OK kills (G1-4). The original also kills when the
+    // box itself fails to show. Here only an OK does.
+    const std::wstring msg = L"Are you sure you want to kill " + name + L"?";
+    if (::MessageBoxW(m_hWnd, msg.c_str(), L"Process Explorer", MB_OKCANCEL | MB_ICONWARNING) != IDOK)
     {
         return 0;
     }
@@ -1149,8 +1151,21 @@ void CMainFrame::LoadConfig()
     if (st.placement)
     {
         m_placement = *st.placement;
-        m_havePlacement = true;
     }
+    else
+    {
+        // No saved placement: the original's own default (G1-1).
+        int dpiX = pe::kBaseDpi;
+        int dpiY = pe::kBaseDpi;
+        if (HDC dc = ::GetDC(nullptr))
+        {
+            dpiX = ::GetDeviceCaps(dc, LOGPIXELSX);
+            dpiY = ::GetDeviceCaps(dc, LOGPIXELSY);
+            ::ReleaseDC(nullptr, dc);
+        }
+        m_placement = pe::DefaultPlacement(dpiX, dpiY);
+    }
+    m_havePlacement = true;
     if (st.font)
     {
         m_logFont = *st.font;

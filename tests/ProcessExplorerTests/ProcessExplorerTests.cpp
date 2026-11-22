@@ -19,9 +19,14 @@
 //   frame            owner-data rows, the lower pane rebuilt on a selection and
 //                    on F5 only, never by a tick, Save and a failed Save (P-H1,
 //                    P-M1, Q-M13, T-H6)
-//   stuck pipes      20 blocked reads: bounded time, rows found, at most
-//                    kMaxAbandonedWorkers threads parked, and a process that
-//                    parked workers on another process still exits (T-M12)
+//   stuck pipes      72 blocked reads walked 11 times: a bounded first walk,
+//                    rows found, a fresh budget of kMaxAbandonedPerWalk on every
+//                    walk spent only on handles not seen stuck before, at most
+//                    kMaxAbandonedWorkers threads parked in all, and a process
+//                    that parked workers on another process still exits
+//                    (T-M12, G1-2)
+//   defaults         the first-run placement, and the frame opened with no saved
+//                    placement takes it (G1-1)
 //
 // Modes: --seed <tag>, --stuck, --pipes <tag>, --stuck-other <tag>, --probe
 // (prints the T-H6 counts for the perf lane), --capture <file.bmp> (a picture
@@ -238,6 +243,19 @@ namespace
 
     // ---- settings -------------------------------------------------------
 
+    // The first-run placement, from sub_14007D220 in procexp64.exe (G1-1).
+    void TestDefaults()
+    {
+        const WINDOWPLACEMENT a = pe::DefaultPlacement(96, 96);
+        CHECK(a.length == sizeof(a) && a.flags == 0 && a.showCmd == SW_SHOWNORMAL);
+        CHECK(a.ptMinPosition.x == 0 && a.ptMinPosition.y == 0 && a.ptMaxPosition.x == 0 && a.ptMaxPosition.y == 0);
+        CHECK(a.rcNormalPosition.left == 100 && a.rcNormalPosition.top == 50);
+        CHECK(a.rcNormalPosition.right == 900 && a.rcNormalPosition.bottom == 650);
+        const WINDOWPLACEMENT b = pe::DefaultPlacement(144, 120);
+        CHECK(b.rcNormalPosition.left == 150 && b.rcNormalPosition.top == 63);
+        CHECK(b.rcNormalPosition.right == 1350 && b.rcNormalPosition.bottom == 813);
+    }
+
     void TestSettings()
     {
         HkcuRedirect hkcu;
@@ -390,11 +408,28 @@ namespace
             hitFile = hitFile || h.type == L"File";
         }
         CHECK(hitEvent);
-        if (!hitFile)
+        // More than kMaxAbandonedPerWalk stuck File handles elsewhere on the machine
+        // use up one search's budget before the seed is reached. A new search gets
+        // a fresh budget and skips the handles already known stuck, so the seed's
+        // file turns up within the lifetime cap (G1-2).
+        int searches = 1;
+        while (!hitFile && searches < pe::kMaxAbandonedWorkers / pe::kMaxAbandonedPerWalk + 1)
         {
-            NOTE("Find skipped the seed's File name: more than %d stuck File handles on this machine used up the "
-                 "watchdog (pe::kMaxAbandonedWorkers)",
-                 pe::kMaxAbandonedWorkers);
+            ++searches;
+            for (const pe::FindHit& h : pe::FindHandlesAndDlls(targets, pe::LowerText(name), std::stop_token{}))
+            {
+                hitFile = hitFile || h.type == L"File";
+            }
+        }
+        if (searches > 1)
+        {
+            NOTE("the seed's File name took %d searches, %d stuck File handles on this machine parked a worker%s",
+                 searches, pe::g_abandonedNameWorkers.load(),
+                 pe::g_abandonedNameWorkers.load() >= pe::kMaxAbandonedWorkers ? " (the cap, not checked)" : "");
+        }
+        if (pe::g_abandonedNameWorkers.load() < pe::kMaxAbandonedWorkers)
+        {
+            CHECK(hitFile);
         }
         before = g_peHandleSnapshots.load();
         const std::vector<pe::FindHit> dll = pe::FindHandlesAndDlls(targets, L"msimg32", std::stop_token{});
@@ -509,6 +544,17 @@ namespace
             return out;
         }
         frame.ShowWindow(SW_SHOWNORMAL);
+        // No saved placement in the throwaway HKCU: the original's default (G1-1).
+        if (HDC dc = ::GetDC(nullptr))
+        {
+            const WINDOWPLACEMENT want =
+                pe::DefaultPlacement(::GetDeviceCaps(dc, LOGPIXELSX), ::GetDeviceCaps(dc, LOGPIXELSY));
+            ::ReleaseDC(nullptr, dc);
+            WINDOWPLACEMENT got{};
+            got.length = sizeof(got);
+            CHECK(frame.GetWindowPlacement(&got) != FALSE);
+            CHECK(::EqualRect(&got.rcNormalPosition, &want.rcNormalPosition) != FALSE);
+        }
         frame.Refresh();
         ::Sleep(200);
         frame.Refresh();
@@ -638,9 +684,13 @@ namespace
 
     // ---- stuck pipes (T-M12), run in a child so the abandon count starts at 0
 
+    // More stuck handles than the lifetime cap, walked again and again, so the
+    // run shows the per-walk budget, its reset on every walk, the known stuck
+    // handles skipped and the hard cap (G1-2).
     int StuckMode()
     {
-        constexpr int kPipes = 20;
+        constexpr int kPipes = pe::kMaxAbandonedWorkers + 8;
+        constexpr int kWalks = pe::kMaxAbandonedWorkers / pe::kMaxAbandonedPerWalk + 3;
         const std::wstring name = L"\\\\.\\pipe\\rews-pe-stuck-" + std::to_wstring(::GetCurrentProcessId());
         std::vector<rews::UniqueFile> servers;
         std::vector<rews::UniqueFile> clients;
@@ -670,31 +720,51 @@ namespace
         }
         ::Sleep(300);
         const int threadsBefore = OwnThreadCount();
-        const auto t0 = std::chrono::steady_clock::now();
-        const rews::ScanResult<pe::HandleRow> rows = pe::EnumHandles(::GetCurrentProcessId());
-        const auto ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        const int threadsAfter = OwnThreadCount();
+        std::vector<long long> ms;
+        std::vector<int> added;
         int files = 0;
-        for (const pe::HandleRow& h : rows.items)
+        for (int walk = 0; walk < kWalks; ++walk)
         {
-            files += h.type == L"File" ? 1 : 0;
+            const int parked = pe::g_abandonedNameWorkers.load();
+            const auto t0 = std::chrono::steady_clock::now();
+            const rews::ScanResult<pe::HandleRow> rows = pe::EnumHandles(::GetCurrentProcessId());
+            ms.push_back(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+            added.push_back(pe::g_abandonedNameWorkers.load() - parked);
+            if (walk == 0)
+            {
+                for (const pe::HandleRow& h : rows.items)
+                {
+                    files += h.type == L"File" ? 1 : 0;
+                }
+            }
         }
-        const auto t1 = std::chrono::steady_clock::now();
-        static_cast<void>(pe::EnumHandles(::GetCurrentProcessId()));
-        const auto ms2 =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
-        std::printf("stuck: %lld ms, again %lld ms, %d File rows, threads %d -> %d, abandoned %d\n",
-                    static_cast<long long>(ms), static_cast<long long>(ms2), files, threadsBefore, threadsAfter,
-                    pe::g_abandonedNameWorkers.load());
+        const int threadsAfter = OwnThreadCount();
+        std::printf("stuck: walks of %lld ms first and %lld ms last, %d File rows, threads %d -> %d, abandoned %d, "
+                    "known %zu, added per walk",
+                    ms.front(), ms.back(), files, threadsBefore, threadsAfter, pe::g_abandonedNameWorkers.load(),
+                    pe::g_stuckHandles.Size());
+        for (const int a : added)
+        {
+            std::printf(" %d", a);
+        }
+        std::printf("\n");
         std::fflush(stdout);
-        const long long bound = (pe::kMaxAbandonedWorkers + 2) * static_cast<long long>(pe::kNameQueryTimeoutMs) + 3000;
+        const long long bound = (pe::kMaxAbandonedPerWalk + 2) * static_cast<long long>(pe::kNameQueryTimeoutMs) + 3000;
         int fail = 0;
-        fail |= ms < bound ? 0 : 1;
+        fail |= ms.front() < bound ? 0 : 1;
         fail |= files >= 2 * kPipes ? 0 : 2; // both pipe ends listed, named or not
+        // Every walk spends a fresh budget on handles never seen stuck before,
+        // until the lifetime cap is reached. Then nothing more is parked.
+        for (int walk = 0; walk < kWalks; ++walk)
+        {
+            const int full = pe::kMaxAbandonedWorkers / pe::kMaxAbandonedPerWalk;
+            fail |= added[walk] == (walk < full ? pe::kMaxAbandonedPerWalk : 0) ? 0 : 4;
+        }
         fail |= threadsAfter - threadsBefore <= pe::kMaxAbandonedWorkers ? 0 : 8;
         fail |= pe::g_abandonedNameWorkers.load() == pe::kMaxAbandonedWorkers ? 0 : 16;
-        fail |= ms2 < 1500 ? 0 : 32;
+        fail |= ms.back() < 1500 ? 0 : 32;
+        fail |= pe::g_stuckHandles.Size() == static_cast<size_t>(pe::kMaxAbandonedWorkers) ? 0 : 64;
         // The parked workers wait on the same file objects as the parked reads, so
         // the normal exit path can wait on them. End the process outright.
         ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(fail));
@@ -759,7 +829,7 @@ namespace
         const rews::ScanResult<pe::HandleRow> rows = pe::EnumHandles(pi.dwProcessId);
         std::printf("stuck-other: %zu rows, abandoned %d\n", rows.items.size(), pe::g_abandonedNameWorkers.load());
         std::fflush(stdout);
-        const int fail = pe::g_abandonedNameWorkers.load() == pe::kMaxAbandonedWorkers ? 0 : 22;
+        const int fail = pe::g_abandonedNameWorkers.load() == pe::kMaxAbandonedPerWalk ? 0 : 22;
         // The pipe child stays alive with its reads parked while this process
         // exits. It ends itself after two minutes, or with the caller's job.
         return fail;
@@ -810,6 +880,7 @@ int wmain(int argc, wchar_t** argv)
     }
 
     TestFormatting();
+    TestDefaults();
     TestSettings();
     TestDataAndFind(tag);
     TestActions(tag + 20);

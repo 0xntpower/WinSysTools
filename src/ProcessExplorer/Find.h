@@ -65,7 +65,7 @@ namespace pe
                                             }
                                             HandleRow h;
                                             h.type = QueryHandleType(dup);
-                                            h.name = names.Name(dup, e.GrantedAccess, h.type);
+                                            h.name = names.Name(dup, pid, e, h.type);
                                             if (!h.name.empty() && LowerText(h.name).find(want) != std::wstring::npos)
                                             {
                                                 handleHits[slot.at(pid)].push_back(std::move(h));
