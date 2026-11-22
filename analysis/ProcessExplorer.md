@@ -98,3 +98,13 @@ Reproduced as menu items, columns or tabs for fidelity where it was cheap, with 
 - `src/ProcessExplorer/Eula.h` the Sysinternals license gate
 - `src/ProcessExplorer/res/ProcessExplorer.rc` menu, accelerators, icon and dialogs
 - `src/ProcessExplorer/ProcessExplorer.manifest` matched to the original
+
+## Find Handle or DLL and handle names (2026-11-22)
+
+Find called `EnumHandles` once per process, and each call took a full `SystemExtendedHandleInformation` snapshot. It also read version info for every module of every process, which Find never shows. `ForEachHandle` now walks one snapshot and opens each owner once, Find uses it for all processes in one pass, and `EnumModules(pid, false)` skips version info. Hits keep the old per-process order, DLLs first.
+
+File handle names are queried on a reusable worker with a 200 ms timeout, matching the original's watchdog thread. A stuck worker is abandoned and replaced, at most eight times per process lifetime, after which File names are skipped. The lower pane goes through the same path.
+
+Measured with console harnesses built against the old and new headers, searching `windows` across 876 processes on the review machine. The new code finished in 2.8 s. The old code hung for good in its 21st process, one thread blocked in `NtQueryObject` on a File handle (wait reason Executive), which is the freeze the worker now prevents. For the 20 processes the old code finished, both return the same 3,744 hits, apart from one DLL loaded between the two runs.
+
+Known, not changed: Find lists its own process's modules under PID 0, because a Toolhelp module snapshot of PID 0 means the current process.

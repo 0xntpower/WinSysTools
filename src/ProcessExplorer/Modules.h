@@ -23,7 +23,9 @@ namespace pe
         uint64_t size = 0;
     };
 
-    [[nodiscard]] inline std::vector<ModuleRow> EnumModules(DWORD pid)
+    // readVersionInfo is off for Find, which shows only the path and would otherwise
+    // read version resources from every module of every process.
+    [[nodiscard]] inline std::vector<ModuleRow> EnumModules(DWORD pid, bool readVersionInfo = true)
     {
         std::vector<ModuleRow> mods;
         HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -42,11 +44,14 @@ namespace pe
                 m.path = me.szExePath;
                 m.base = reinterpret_cast<uint64_t>(me.modBaseAddr);
                 m.size = me.modBaseSize;
-                Meta meta;
-                ReadVersionInfo(m.path, meta);
-                m.description = meta.description;
-                m.company = meta.company;
-                m.version = meta.version;
+                if (readVersionInfo)
+                {
+                    Meta meta;
+                    ReadVersionInfo(m.path, meta);
+                    m.description = meta.description;
+                    m.company = meta.company;
+                    m.version = meta.version;
+                }
                 mods.push_back(std::move(m));
             } while (::Module32NextW(snap, &me));
         }

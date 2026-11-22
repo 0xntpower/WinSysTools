@@ -454,10 +454,39 @@ class CFindHandleDlg : public CDialogImpl<CFindHandleDlg>
         std::transform(want.begin(), want.end(), want.begin(), towlower);
         m_list.DeleteAllItems();
         ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-        int row = 0;
-        for (const pe::ProcRow& p : m_procs)
+        // One handle snapshot for the whole search. Hits are kept per process so the
+        // list keeps its per-process order, DLLs first and then handles.
+        std::unordered_map<DWORD, size_t> slot;
+        for (size_t i = 0; i < m_procs.size(); ++i)
         {
-            for (const pe::ModuleRow& mod : pe::EnumModules(p.pid))
+            slot.emplace(m_procs[i].pid, i);
+        }
+        std::vector<std::vector<pe::HandleRow>> handleHits(m_procs.size());
+        pe::ForEachHandle([&slot](DWORD pid) { return slot.count(pid) != 0; },
+                          [&](DWORD pid, const ntx::SystemHandleTableEntryInfoEx& e, HANDLE dup) {
+                              if (!dup)
+                              {
+                                  return;
+                              }
+                              pe::HandleRow h;
+                              h.type = pe::QueryHandleType(dup);
+                              h.name = pe::QueryHandleNameSafe(dup, e.GrantedAccess, h.type);
+                              if (h.name.empty())
+                              {
+                                  return;
+                              }
+                              std::wstring hay = h.name;
+                              std::transform(hay.begin(), hay.end(), hay.begin(), towlower);
+                              if (hay.find(want) != std::wstring::npos)
+                              {
+                                  handleHits[slot.at(pid)].push_back(std::move(h));
+                              }
+                          });
+        int row = 0;
+        for (size_t i = 0; i < m_procs.size(); ++i)
+        {
+            const pe::ProcRow& p = m_procs[i];
+            for (const pe::ModuleRow& mod : pe::EnumModules(p.pid, false))
             {
                 std::wstring hay = mod.path;
                 std::transform(hay.begin(), hay.end(), hay.begin(), towlower);
@@ -466,18 +495,9 @@ class CFindHandleDlg : public CDialogImpl<CFindHandleDlg>
                     AddHit(row, p, L"DLL", mod.path);
                 }
             }
-            for (const pe::HandleRow& h : pe::EnumHandles(p.pid))
+            for (const pe::HandleRow& h : handleHits[i])
             {
-                if (h.name.empty())
-                {
-                    continue;
-                }
-                std::wstring hay = h.name;
-                std::transform(hay.begin(), hay.end(), hay.begin(), towlower);
-                if (hay.find(want) != std::wstring::npos)
-                {
-                    AddHit(row, p, h.type.c_str(), h.name);
-                }
+                AddHit(row, p, h.type.c_str(), h.name);
             }
         }
         ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
