@@ -22,12 +22,26 @@ struct ExportOptions
 };
 
 // Build the report body as UTF-16 text.
-std::wstring BuildReport(const std::vector<UpdateRecord>& items,
-                         const std::vector<int>& columns,
-                         ExportFormat format,
-                         const ExportOptions& opt);
+[[nodiscard]] std::wstring BuildReport(const std::vector<UpdateRecord>& items,
+                                       const std::vector<int>& columns,
+                                       ExportFormat format,
+                                       const ExportOptions& opt);
 
-// Write the report to a UTF-8 (BOM-less) file. Returns false on I/O failure.
+// The file bytes: UTF-8 with a BOM for CSV, UTF-16LE with a BOM for the rest.
+[[nodiscard]] std::string ReportBytes(const std::vector<UpdateRecord>& items,
+                                      const std::vector<int>& columns,
+                                      ExportFormat format,
+                                      const ExportOptions& opt);
+
+// True for an http or https URL, the only values the Open URL commands hand to
+// the shell (S-L19).
+[[nodiscard]] inline bool IsWebUrl(const std::wstring& s)
+{
+    return _wcsnicmp(s.c_str(), L"http://", 7) == 0 || _wcsnicmp(s.c_str(), L"https://", 8) == 0;
+}
+
+// Write ReportBytes to a file. Returns false when the file cannot be created or
+// a write or the final flush fails.
 bool WriteReport(const std::wstring& path,
                  const std::vector<UpdateRecord>& items,
                  const std::vector<int>& columns,

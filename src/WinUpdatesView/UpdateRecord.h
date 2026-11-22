@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <string>
 #include <cstdio>
+#include "../common/Format.h"
 
 struct DisplayOptions
 {
@@ -105,16 +106,12 @@ private:
 
     std::wstring hResultText() const
     {
-        wchar_t buf[16];
-        _snwprintf(buf, 15, L"0x%8.8x", static_cast<unsigned int>(hResult));
-        return buf;
+        return rews::FormatW(L"0x%8.8x", static_cast<unsigned int>(hResult));
     }
 
     static std::wstring numberText(int v)
     {
-        wchar_t buf[16];
-        _ultow(static_cast<unsigned long>(v), buf, 10);
-        return buf;
+        return std::to_wstring(static_cast<unsigned long>(v));
     }
 
     // Install Date -- local time "ShortDate LongTime", or GMT when requested.
