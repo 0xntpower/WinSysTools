@@ -111,15 +111,15 @@ original template names a custom window class Autolog.
 
 | File | Role |
 |------|------|
-| `Autologon.cpp` | WinMain, argv, the EULA gate, mode dispatch |
-| `AutoLogon.h` | enable, disable, read-state and LSA secret logic, plus the EULA flag helpers |
+| `Autologon.cpp` | WinMain, argv (wiped after use), the EULA gate through `common\Eula.h`, mode dispatch |
+| `AutoLogon.h` | enable, disable, read-state and LSA secret logic, and the command-line exit codes |
 | `MainDlg.h` | CMainDialog (AUTOLOG) and CAboutDialog |
 | `res/Autologon.rc` | both dialog templates, version block, manifest reference |
 | `res/Autologon.manifest` | requireAdministrator, Common-Controls v6 |
 | `resource.h` | numeric IDs |
 
 `PinToLightMode()` runs before `InitCommonControlsEx`. The dialog has no toolbar, so
-the dark-toolbar fix does not apply. The RAII `ScopedHKey`, `[[nodiscard]]` results,
+the dark-toolbar fix does not apply. The RAII `rews::UniqueHKey`, `[[nodiscard]]` results,
 `nullptr`, `static_cast`, named constants and a check on every API call follow HRC
 v1.1 as a guiding line.
 
@@ -141,7 +141,7 @@ v1.1 as a guiding line.
 
 ## Validation
 
-Both binaries were launched elevated through `.tools/launch-elevated.ps1` with
+Both binaries were launched elevated through the elevated launcher kept with theoriginals (`rews\.tools\launch-elevated.ps1`, not part of this repo) with
 `-accepteula`, captured, and closed without ever clicking Enable or Disable.
 
 ### Layout and fields, side by side
@@ -149,7 +149,7 @@ Both binaries were launched elevated through `.tools/launch-elevated.ps1` with
 The enumerated child controls match in id, class, size, spacing and caption. The
 original screenshot and the rebuild screenshot show the same Username, Domain and
 Password rows with the same Enable, Disable and About buttons. Both pre-filled
-Username `itag7` and Domain `.` from the current Winlogon state, with an empty
+Username `<user>` and Domain `.` from the current Winlogon state, with an empty
 Password because no DefaultPassword value is present.
 
 Child control sizes are identical: edits 128 by 20, buttons 75 by 23, labels 53, 41
@@ -183,15 +183,16 @@ Validated against the decompile, not by running them on this machine.
   with the WOW64 flag OR KEY_WRITE, write DefaultUserName and DefaultDomainName, store
   the LSA secret with the plaintext fallback and stale-value delete, remove the EAS
   key, set AutoAdminLogon to `1`, and report encrypted versus unencrypted.
-- `autologon::Disable` matches the WM_COMMAND id 2 path: delete the three values, set
-  AutoAdminLogon to `0`, and leave the LSA secret in place as the original does.
+- `autologon::Disable` matches the WM_COMMAND id 2 path: delete the three values and set
+  AutoAdminLogon to `0`. The original leaves the LSA secret in place. Since 2026-11-22 the
+  recreation deletes it (see the review fix pass below).
 - `autologon::ReadCurrentState` matches the WM_INITDIALOG read.
 
 ### Security
 
 No autologon was enabled on this machine and no DefaultPassword secret was stored.
 Before and after validation the Winlogon state was unchanged: AutoAdminLogon `0`,
-DefaultUserName `itag7`, DefaultDomainName `.`, DefaultPassword absent. The only
+DefaultUserName `<user>`, DefaultDomainName `.`, DefaultPassword absent. The only
 change was the expected `HKCU\Software\Sysinternals\Autologon\EulaAccepted` flag set
 by `-accepteula`. No credential was ever synthesized, and the Enable and Disable
 buttons were never clicked during capture.
@@ -199,6 +200,62 @@ buttons were never clicked during capture.
 ## Build
 
 VS 2022 Community MSBuild, v143, stdcpp20, Unicode, static CRT, SubSystem Windows,
-requireAdministrator manifest. Debug and Release x64 both build clean. The only note
-is the shared `/Ob2` to `/Ob3` override from `Directory.Build.targets`, common to
-every tool. Output `src/Autologon/x64/Release/Autologon.exe`.
+requireAdministrator manifest. Debug and Release x64 both build with no warnings under
+the repo policy (`/W4 /WX /permissive-`). Built from `sysinternals.sln`.
+
+## Review fix pass (2026-11-22)
+
+Rows from `.full-review\fix-index.md`, group G2, checked against `Autologon64.exe` in IDA
+(`WinMain`, `sub_140002910`, `sub_140002300`, `sub_140001500`).
+
+- **Plaintext fallback (S-M17).** The original falls back to a plaintext `DefaultPassword`
+  when `LsaOpenPolicy` or `LsaStorePrivateData` fails, in both modes, and in command-line
+  mode it then exits 0 with no message. The recreation keeps the fallback and its
+  "NOT encrypted" warning in the dialog. From the command line, where nothing can warn, it
+  refuses: no plaintext password and no `AutoAdminLogon` are written, and the exit code is
+  4, the original's code for a password that could not be written. No switch was added
+  (lead decision: no new command-line options).
+- **LSA secret on Disable (S-M19).** Disable now deletes the `DefaultPassword` LSA secret
+  with `LsaStorePrivateData(policy, &name, nullptr)`, after the original's value deletes
+  and `AutoAdminLogon=0`. A secret that is already gone counts as success.
+- **Cleanup results (S-L24).** When the stale plaintext value cannot be deleted after the
+  secret was stored, Enable reports the "NOT encrypted" result instead of "encrypted".
+  When Disable cannot delete the plaintext value or the secret, it says
+  `AutoLogon is disabled, but the stored password could not be deleted.` (warning icon)
+  instead of `AutoLogon is disabled.`
+- **Exit codes (new, G2-N2).** The original's command-line exit codes are
+  `sub_140002910`'s returns: 0 on success, encrypted or not, 1 for bad credentials or the
+  Winlogon key, 2 to 5 for the user, domain, password and `AutoAdminLogon` writes. The
+  recreation returned its own enum values (2 for bad credentials, 1 for a plaintext
+  success). It now returns the original's codes. Measured unelevated through
+  RunAsInvoker on a nonexistent account: original 1, recreation 1 (was 2).
+- **Passwords in memory (S-M22).** The command line is copied once with the accept
+  tokens skipped, the `CommandLineToArgvW` block is zeroed before it is freed, and the
+  copies are wiped on exit. A plaintext `DefaultPassword` read for the dialog is wiped
+  after use.
+- **EULA (A-M3).** Through `common\Eula.h`, now with the original's checks from
+  `sub_140001500`: HKLM and HKCU `Software\Sysinternals`, then the per-tool key, any
+  nonzero value of up to four bytes, and the per-tool flag written on every accepted run.
+  Before, only the per-tool key counted and only a `REG_DWORD`.
+- **Handles (B-L3).** `ScopedHKey` and the raw token handles moved to
+  `common\UniqueHandle.h`.
+
+Validation: `tests\AutologonTests` (32 checks in Debug, Release and Asan, plus the Analyze
+build) covers the exit codes, `Enable` on a nonexistent account in both modes, and the
+registry helpers on a throwaway HKCU key. The usage and bad-account paths of the original
+and the recreation were run on the host unelevated through RunAsInvoker and quietrun,
+with the per-tool EULA flag seeded and removed afterwards: same usage box, exit -1 for
+both, exit 1 for both on the bad account. The write paths (Enable with a real account,
+the LSA store and delete, Disable) were not run: they need the WinLab VM, whose current
+differencing disk was missing on 2026-11-22, so no checkpoint could be taken. They are
+validated by inspection against `sub_140002910` and the decompiled Disable path only.
+
+### Deliberate deviation (2026-11-22)
+
+- Command-line enable refuses the plaintext fallback (exit 4) where the original writes a
+  plaintext password and exits 0.
+- Disable deletes the LSA secret, which the original leaves behind.
+- Disable warns when a stored password could not be deleted, and Enable reports "NOT
+  encrypted" when a stale plaintext copy could not be deleted.
+- The EULA message box uses the information icon of `common\Eula.h` instead of a
+  question icon.

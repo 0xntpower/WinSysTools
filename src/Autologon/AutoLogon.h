@@ -9,8 +9,10 @@
 //
 // Registry values live under HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\
 // Winlogon. The password is kept as the LSA private secret "DefaultPassword"
-// through LsaStorePrivateData, and only falls back to a plaintext registry value
-// when the LSA policy cannot be opened or written, exactly as the original does.
+// through LsaStorePrivateData. When the LSA policy cannot be opened or written,
+// the original falls back to a plaintext registry value in both modes. The
+// recreation keeps that fallback, with its warning, in the dialog only. From the
+// command line, where nobody sees a warning, it refuses (S-M17).
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,6 +26,9 @@
 
 #include <string>
 #include <vector>
+
+#include "../common/UniqueHandle.h"
+#include "../common/Wipe.h"
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -39,24 +44,54 @@ namespace autologon
 
     inline constexpr USHORT kMaxLsaBytes = 0xFFFD;
     inline constexpr DWORD  kFieldChars  = 256;
+    inline constexpr NTSTATUS kStatusObjectNameNotFound = static_cast<NTSTATUS>(0xC0000034L);
 
     enum class EnableResult
     {
         SuccessEncrypted = 0,   // LSA secret stored, no plaintext in the registry
-        SuccessPlaintext,       // LSA store unavailable, password written as REG_SZ
+        SuccessPlaintext,       // a plaintext DefaultPassword is in the registry
         InvalidCredentials,
         OpenKeyFailed,
         WriteUserFailed,
         WriteDomainFailed,
         WritePasswordFailed,
-        SetAutoAdminFailed
+        SetAutoAdminFailed,
+        PlaintextRefused        // command line: the LSA store failed and no fallback was made
     };
+
+    // The process exit code of the command-line mode, as sub_140002910 returns
+    // it: 0 on success (encrypted or not), 1 for bad credentials or the Winlogon
+    // key, 2 to 5 for the user, domain, password and AutoAdminLogon writes. A
+    // refused fallback reports the password code, 4.
+    [[nodiscard]] constexpr int ExitCode(EnableResult r) noexcept
+    {
+        switch (r)
+        {
+        case EnableResult::SuccessEncrypted:
+        case EnableResult::SuccessPlaintext:
+            return 0;
+        case EnableResult::InvalidCredentials:
+        case EnableResult::OpenKeyFailed:
+            return 1;
+        case EnableResult::WriteUserFailed:
+            return 2;
+        case EnableResult::WriteDomainFailed:
+            return 3;
+        case EnableResult::WritePasswordFailed:
+        case EnableResult::PlaintextRefused:
+            return 4;
+        case EnableResult::SetAutoAdminFailed:
+            return 5;
+        }
+        return 1;
+    }
 
     enum class DisableResult
     {
         Success = 0,
         OpenKeyFailed,
-        SetAutoAdminFailed
+        SetAutoAdminFailed,
+        DeletePasswordFailed    // the plaintext value or the LSA secret is still there
     };
 
     struct CurrentState
@@ -65,32 +100,16 @@ namespace autologon
         std::wstring domain;
         std::wstring password;
         bool keyOpened = false;
-    };
 
-    // RAII guard over an HKEY.
-    class ScopedHKey
-    {
-    public:
-        ScopedHKey() = default;
-        ~ScopedHKey() { reset(); }
-        ScopedHKey(const ScopedHKey&) = delete;
-        ScopedHKey& operator=(const ScopedHKey&) = delete;
-
-        void reset() noexcept
+        CurrentState() = default;
+        ~CurrentState()
         {
-            if (key_ != nullptr)
-            {
-                ::RegCloseKey(key_);
-                key_ = nullptr;
-            }
+            rews::SecureWipe(password);
         }
-
-        [[nodiscard]] HKEY* put() noexcept { return &key_; }
-        [[nodiscard]] HKEY get() const noexcept { return key_; }
-        [[nodiscard]] explicit operator bool() const noexcept { return key_ != nullptr; }
-
-    private:
-        HKEY key_ = nullptr;
+        CurrentState(const CurrentState&) = delete;
+        CurrentState& operator=(const CurrentState&) = delete;
+        CurrentState(CurrentState&&) = default;
+        CurrentState& operator=(CurrentState&&) = delete;
     };
 
     [[nodiscard]] inline bool NtOk(NTSTATUS status) noexcept
@@ -104,7 +123,10 @@ namespace autologon
     [[nodiscard]] inline REGSAM Wow64Flag()
     {
         BOOL wow64 = FALSE;
-        ::IsWow64Process(::GetCurrentProcess(), &wow64);
+        if (!::IsWow64Process(::GetCurrentProcess(), &wow64))
+        {
+            wow64 = FALSE;
+        }
         return wow64 ? KEY_WOW64_64KEY : 0;
     }
 
@@ -114,6 +136,13 @@ namespace autologon
         return ::RegSetValueExW(key, name, 0, REG_SZ,
                    reinterpret_cast<const BYTE*>(value),
                    static_cast<DWORD>(chars * sizeof(wchar_t))) == ERROR_SUCCESS;
+    }
+
+    // True when the value is gone, whether this call deleted it or it was absent.
+    [[nodiscard]] inline bool DeleteValueGone(HKEY key, const wchar_t* name)
+    {
+        const LSTATUS st = ::RegDeleteValueW(key, name);
+        return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
     }
 
     // Returns false when the value is absent, leaving `out` untouched so the caller's
@@ -127,14 +156,17 @@ namespace autologon
             return false;
         }
         std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
+        rews::WipeOnExit<std::wstring> wipe(buf); // the value may be a plaintext password
         DWORD cb = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
         if (::RegQueryValueExW(key, name, nullptr, &type,
                                reinterpret_cast<LPBYTE>(buf.data()), &cb) != ERROR_SUCCESS)
         {
             return false;
         }
-        buf.resize(::wcslen(buf.c_str()));
-        out = buf;
+        const size_t chars = ::wcslen(buf.c_str());
+        rews::SecureWipe(out);
+        out.reserve(chars);
+        out.assign(buf.c_str(), chars);
         return true;
     }
 
@@ -150,8 +182,9 @@ namespace autologon
         s.MaximumLength = static_cast<USHORT>(bytes + sizeof(wchar_t));
     }
 
-    // Store the password as the LSA private secret "DefaultPassword". Returns true
-    // when the secret was stored. SECURITY: writes a real secret into the LSA
+    // Store the password as the LSA private secret "DefaultPassword", or delete
+    // the secret when password is null. Returns true when the secret was stored,
+    // or is gone after a delete. SECURITY: writes a real secret into the LSA
     // policy only when called with a real password.
     [[nodiscard]] inline bool StoreLsaSecret(const wchar_t* password)
     {
@@ -166,20 +199,33 @@ namespace autologon
         LSA_UNICODE_STRING name{};
         LSA_UNICODE_STRING data{};
         InitLsaString(name, kDefaultPassword);
-        InitLsaString(data, password);
-        const bool stored = NtOk(::LsaStorePrivateData(policy, &name, &data));
-        ::LsaClose(policy);
-        return stored;
+        NTSTATUS st = 0;
+        if (password != nullptr)
+        {
+            InitLsaString(data, password);
+            st = ::LsaStorePrivateData(policy, &name, &data);
+        }
+        else
+        {
+            st = ::LsaStorePrivateData(policy, &name, nullptr);
+            if (st == kStatusObjectNameNotFound)
+            {
+                st = 0;
+            }
+        }
+        static_cast<void>(::LsaClose(policy)); // nothing to recover if the close fails
+        return NtOk(st);
     }
 
     // Remove the Exchange ActiveSync "EAS" policy key, which can block autologon.
-    // The original opens Control with full access and deletes the EAS subkey.
+    // The original opens Control with full access and deletes the EAS subkey,
+    // ignoring the result, since the key is usually absent.
     inline void RemoveEasPolicy()
     {
-        ScopedHKey control;
+        rews::UniqueHKey control;
         if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kControlKey, 0, KEY_ALL_ACCESS, control.put()) == ERROR_SUCCESS)
         {
-            ::RegDeleteKeyW(control.get(), kEasSubKey);
+            static_cast<void>(::RegDeleteKeyW(control.get(), kEasSubKey));
         }
     }
 
@@ -188,17 +234,17 @@ namespace autologon
     // DefaultPassword override it. Read-only.
     inline void CurrentAccount(std::wstring& user, std::wstring& domain)
     {
-        HANDLE token = nullptr;
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+        rews::UniqueHandle token;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, token.put()))
         {
             return;
         }
         DWORD len = 0;
-        ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+        static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &len)); // sizing call
         if (len != 0)
         {
             std::vector<BYTE> buf(len);
-            if (::GetTokenInformation(token, TokenUser, buf.data(), len, &len))
+            if (::GetTokenInformation(token.get(), TokenUser, buf.data(), len, &len))
             {
                 const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
                 wchar_t name[kFieldChars] = {};
@@ -213,14 +259,13 @@ namespace autologon
                 }
             }
         }
-        ::CloseHandle(token);
     }
 
     [[nodiscard]] inline CurrentState ReadCurrentState()
     {
         CurrentState s;
         CurrentAccount(s.user, s.domain);
-        ScopedHKey winlogon;
+        rews::UniqueHKey winlogon;
         if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWinlogonKey, 0, Wow64Flag() | KEY_READ, winlogon.put()) == ERROR_SUCCESS)
         {
             s.keyOpened = true;
@@ -233,17 +278,20 @@ namespace autologon
 
     // Enable autologon. SECURITY: this writes the Winlogon values, stores the LSA
     // secret and sets AutoAdminLogon=1 on the local machine. Call only with real
-    // credentials when autologon is actually wanted.
-    [[nodiscard]] inline EnableResult Enable(const wchar_t* user, const wchar_t* domain, const wchar_t* password)
+    // credentials when autologon is actually wanted. allowPlaintext lets a failed
+    // LSA store fall back to a plaintext DefaultPassword, as the original does.
+    // The dialog passes true and warns, the command line passes false (S-M17).
+    [[nodiscard]] inline EnableResult Enable(const wchar_t* user, const wchar_t* domain, const wchar_t* password,
+                                             bool allowPlaintext)
     {
-        HANDLE token = nullptr;
-        if (!::LogonUserW(user, domain, password, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &token))
+        rews::UniqueHandle token;
+        if (!::LogonUserW(user, domain, password, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, token.put()))
         {
             return EnableResult::InvalidCredentials;
         }
-        ::CloseHandle(token);
+        token.reset();
 
-        ScopedHKey winlogon;
+        rews::UniqueHKey winlogon;
         if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWinlogonKey, 0, Wow64Flag() | KEY_WRITE, winlogon.put()) != ERROR_SUCCESS)
         {
             return EnableResult::OpenKeyFailed;
@@ -258,15 +306,25 @@ namespace autologon
             return EnableResult::WriteDomainFailed;
         }
 
-        const bool secretStored = StoreLsaSecret(password);
-        if (secretStored)
+        bool plaintext = false;
+        if (StoreLsaSecret(password))
         {
             // The secret lives in the LSA policy, so drop any stale plaintext value.
-            ::RegDeleteValueW(winlogon.get(), kDefaultPassword);
+            // When that copy cannot be removed the password is not only encrypted,
+            // so the result says so (S-L24).
+            plaintext = !DeleteValueGone(winlogon.get(), kDefaultPassword);
+        }
+        else if (!allowPlaintext)
+        {
+            return EnableResult::PlaintextRefused;
         }
         else if (!SetSz(winlogon.get(), kDefaultPassword, password))
         {
             return EnableResult::WritePasswordFailed;
+        }
+        else
+        {
+            plaintext = true;
         }
 
         RemoveEasPolicy();
@@ -276,65 +334,29 @@ namespace autologon
             return EnableResult::SetAutoAdminFailed;
         }
 
-        return secretStored ? EnableResult::SuccessEncrypted : EnableResult::SuccessPlaintext;
+        return plaintext ? EnableResult::SuccessPlaintext : EnableResult::SuccessEncrypted;
     }
 
     // Disable autologon. Deletes the three Winlogon values and sets
-    // AutoAdminLogon=0. Like the original, it does not clear the LSA secret.
+    // AutoAdminLogon=0, as the original. Then deletes the LSA secret, which the
+    // original leaves behind (S-M19). A password that is still stored in either
+    // place is reported (S-L24). The user and domain names are not secret, so a
+    // failure to delete them is not reported, as in the original.
     [[nodiscard]] inline DisableResult Disable()
     {
-        ScopedHKey winlogon;
+        rews::UniqueHKey winlogon;
         if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWinlogonKey, 0, Wow64Flag() | KEY_WRITE, winlogon.put()) != ERROR_SUCCESS)
         {
             return DisableResult::OpenKeyFailed;
         }
-        ::RegDeleteValueW(winlogon.get(), kDefaultUserName);
-        ::RegDeleteValueW(winlogon.get(), kDefaultPassword);
-        ::RegDeleteValueW(winlogon.get(), kDefaultDomainName);
+        static_cast<void>(DeleteValueGone(winlogon.get(), kDefaultUserName));
+        const bool plainGone = DeleteValueGone(winlogon.get(), kDefaultPassword);
+        static_cast<void>(DeleteValueGone(winlogon.get(), kDefaultDomainName));
         if (!SetSz(winlogon.get(), kAutoAdminLogon, L"0"))
         {
             return DisableResult::SetAutoAdminFailed;
         }
-        return DisableResult::Success;
-    }
-}
-
-// EULA gate: the per-tool flag HKCU\Software\Sysinternals\Autologon\EulaAccepted,
-// plus the -accepteula / /accepteula command-line switch. The original also honours
-// the machine-wide and user-wide Software\Sysinternals keys, which this recreation
-// leaves to the per-tool flag.
-namespace eula
-{
-    inline constexpr wchar_t kSysinternalsKey[] = L"Software\\Sysinternals\\Autologon";
-    inline constexpr wchar_t kEulaAccepted[]    = L"EulaAccepted";
-
-    [[nodiscard]] inline bool IsAccepted()
-    {
-        autologon::ScopedHKey key;
-        if (::RegOpenKeyExW(HKEY_CURRENT_USER, kSysinternalsKey, 0, KEY_READ | KEY_WOW64_64KEY, key.put()) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD value = 0;
-        DWORD type = 0;
-        DWORD cb = sizeof(value);
-        if (::RegQueryValueExW(key.get(), kEulaAccepted, nullptr, &type,
-                               reinterpret_cast<LPBYTE>(&value), &cb) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        return type == REG_DWORD && value != 0;
-    }
-
-    inline void Accept()
-    {
-        autologon::ScopedHKey key;
-        if (::RegCreateKeyExW(HKEY_CURRENT_USER, kSysinternalsKey, 0, nullptr, 0,
-                              KEY_WRITE | KEY_WOW64_64KEY, nullptr, key.put(), nullptr) == ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            ::RegSetValueExW(key.get(), kEulaAccepted, 0, REG_DWORD,
-                             reinterpret_cast<const BYTE*>(&one), sizeof(one));
-        }
+        const bool secretGone = StoreLsaSecret(nullptr);
+        return plainGone && secretGone ? DisableResult::Success : DisableResult::DeletePasswordFailed;
     }
 }

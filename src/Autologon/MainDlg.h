@@ -93,7 +93,7 @@ public:
         }
 
         const HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-        const autologon::EnableResult r = autologon::Enable(user, domain, password);
+        const autologon::EnableResult r = autologon::Enable(user, domain, password, true);
         ::SetCursor(prev);
         ::SecureZeroMemory(password, sizeof(password));
 
@@ -123,6 +123,7 @@ public:
             MessageBoxW(L"Could not write DefaultDomain", L"Autologon", MB_ICONERROR);
             break;
         case EnableResult::WritePasswordFailed:
+        case EnableResult::PlaintextRefused: // the dialog allows the fallback, so this is not reached
             MessageBoxW(L"Could not write DefaultPassword", L"Autologon", MB_ICONERROR);
             break;
         case EnableResult::SetAutoAdminFailed:
@@ -148,6 +149,10 @@ public:
             break;
         case DisableResult::SetAutoAdminFailed:
             MessageBoxW(L"Could not reset AutoAdminLogon", L"Autologon", MB_ICONERROR);
+            break;
+        case DisableResult::DeletePasswordFailed:
+            MessageBoxW(L"AutoLogon is disabled, but the stored password could not be deleted.", L"Autologon",
+                        MB_ICONWARNING);
             break;
         }
         EndDialog(IDCANCEL);
