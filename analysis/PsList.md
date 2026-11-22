@@ -215,4 +215,54 @@ configs rebuilt clean. Two checks confirmed the behaviour held.
 
 ## Note on scope
 
-Not added to any `.sln` by request. No commit was made.
+Built from `sysinternals.sln`.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. A standard user lists every
+process, since `NtQuerySystemInformation` needs no rights. Every run here was
+unelevated.
+
+## Exit codes
+
+| Code | When |
+|------|------|
+| 0 | the listing printed, or `-s` task mode ran to its end |
+| 1 | usage (`-?`, a bad switch), the named process or PID is not running, the EULA is declined, an argument cannot be represented in the ANSI code page |
+| -1 | the refresh rate is longer than the run time, a remote computer was named, the snapshot failed |
+
+Checked through quietrun against the original on `-?`, `-z`, `999999`, an unknown
+name, a plain listing, `-t` and `-d 4`. Before 2026-11-22 the recreation exited -1
+for usage and 0 for a process that is not running.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows A-M8, C-L6, B-M5, D-H1, D-H4, D-M5, D-M7, D-M9 and T-M5 of the review, and
+the exit codes found in the baseline.
+
+- **NT layouts (A-M8).** The local copies of the process and thread structures are
+  gone. `ProcessEnum.h` uses `rews::nt::SystemProcessInformation` and
+  `SystemThreadInformation` from `common\NtDefs.h`, whose size and offset checks
+  cover both architectures, and the snapshot comes from `rews::nt::QuerySystem`.
+- **Snapshot size (C-L6).** The size the last snapshot needed, plus slack, is the
+  first guess for the next, so a `-s` refresh makes one call per tick instead of
+  starting from 128 KiB each time. Checked with `-s 3 -r 1`.
+- **Exit codes (found in the baseline).** Usage now exits 1 and a process that is
+  not running exits 1, as the original does. The text is unchanged.
+- **Entry (B-M5).** `main` is `AnsiMain`, entered through `wmain` and
+  `rews::RunAnsiMain`. Deliberate deviation: an argument the ANSI code page cannot
+  hold exactly is refused with one line on stderr and exit 1.
+- **Banner comment (D-M9).** The 3B wording in `PsList.cpp`.
+
+Validation: against the original, the usage text, the bad switch and both
+not-found paths are byte-identical after the banner credit
+(`tests\PsListTests\regress.cases.psd1`, six runs). Against the build of the code
+before this pass, `PsList`, `-d System` and `-m System` print the same with the
+digits masked. The live listings differ only by the values that change between
+two snapshots.

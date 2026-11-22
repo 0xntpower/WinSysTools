@@ -8,9 +8,13 @@
 #include "CommandLine.h"
 #include "ProcessPrint.h"
 
+#include "../common/AnsiArgs.h"
+
 namespace
 {
-    // Version-resource fields of PsList64.exe v1.41, fixed here. Output is identical.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsList",
         "1.41",
@@ -23,7 +27,7 @@ namespace
     constexpr char kApp[] = "PsList";
 } // namespace
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     using namespace pslist;
 
@@ -42,7 +46,7 @@ int main(int argc, char** argv)
     {
         pstools::PrintBanner(kBanner, false);
         PrintUsage(argv[0]);
-        return -1;
+        return 1; // the original's code for usage, checked through quietrun
     }
     pstools::PrintBanner(kBanner, noBanner);
 
@@ -82,6 +86,13 @@ int main(int argc, char** argv)
         return -1;
     }
     const std::vector<Process> all = CollectProcesses(raw);
-    Render(all, o, computer);
-    return 0;
+    // The original exits 1 when the named process or PID is not running.
+    return Render(all, o, computer) == 0 ? 1 : 0;
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }
