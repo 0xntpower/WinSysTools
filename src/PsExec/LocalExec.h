@@ -9,8 +9,11 @@ namespace psexec
 {
     // Build a limited-user token from base. Mirrors sub_140002F30: disable the
     // Administrators group, delete every privilege the token holds that the Users
-    // account is not granted, drop the token to Low integrity, and grant the user
-    // full access to the token's own default DACL. Returns nullptr on failure.
+    // account is not granted, and drop the token to Low integrity. Returns nullptr
+    // with the last error set on failure. The original then also adds an allow ACE
+    // for the token user to the token's own DACL and default DACL
+    // (GetSecurityInfo, AddAccessAllowedAce, SetSecurityInfo, TokenDefaultDacl).
+    // That step is not reproduced, see analysis/PsExec.md.
     [[nodiscard]] inline HANDLE CreateLimitedUserToken(HANDLE base)
     {
         SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
@@ -106,30 +109,39 @@ namespace psexec
         SID_AND_ATTRIBUTES disable = {};
         disable.Sid = adminSid;
 
-        HANDLE restricted = nullptr;
+        HANDLE restrictedRaw = nullptr;
         const BOOL ok =
             ::CreateRestrictedToken(base, 0, 1, &disable, static_cast<DWORD>(deletePrivs.size()),
-                                    deletePrivs.empty() ? nullptr : deletePrivs.data(), 0, nullptr, &restricted);
+                                    deletePrivs.empty() ? nullptr : deletePrivs.data(), 0, nullptr, &restrictedRaw);
+        const DWORD restrictErr = ::GetLastError();
 
         ::FreeSid(adminSid);
         ::FreeSid(usersSid);
-        if (!ok || restricted == nullptr)
+        rews::UniqueHandle restricted(restrictedRaw);
+        if (!ok || !restricted)
         {
+            ::SetLastError(restrictErr);
             return nullptr;
         }
 
         // Drop to Low integrity, matching the original's S-1-16-4096 assignment.
+        // Either step failing returns no token at all, so -l never runs the program
+        // at the caller's own integrity (S-L5).
         PSID lowSid = nullptr;
-        if (::ConvertStringSidToSidW(L"S-1-16-4096", &lowSid))
+        if (!::ConvertStringSidToSidW(L"S-1-16-4096", &lowSid))
         {
-            TOKEN_MANDATORY_LABEL label = {};
-            label.Label.Sid = lowSid;
-            label.Label.Attributes = SE_GROUP_INTEGRITY;
-            const DWORD cb = sizeof(TOKEN_MANDATORY_LABEL) + ::GetLengthSid(lowSid);
-            ::SetTokenInformation(restricted, TokenIntegrityLevel, &label, cb);
-            ::LocalFree(lowSid);
+            return nullptr;
         }
-        return restricted;
+        const rews::UniqueLocal ownedLow{lowSid};
+        TOKEN_MANDATORY_LABEL label = {};
+        label.Label.Sid = lowSid;
+        label.Label.Attributes = SE_GROUP_INTEGRITY;
+        const DWORD cb = sizeof(TOKEN_MANDATORY_LABEL) + ::GetLengthSid(lowSid);
+        if (!::SetTokenInformation(restricted.get(), TokenIntegrityLevel, &label, cb))
+        {
+            return nullptr;
+        }
+        return restricted.release();
     }
 
     // Apply the chosen priority and affinity to a freshly created, still-suspended
@@ -202,7 +214,8 @@ namespace psexec
             SplitUser(o.user, account, domain);
             const std::wstring wuser = Widen(account);
             const std::wstring wdomain = Widen(domain);
-            const std::wstring wpass = Widen(o.password);
+            std::wstring wpass = Widen(o.password);
+            const rews::WipeOnExit<std::wstring> wipePass{wpass};
             const DWORD logonFlags = o.noProfile ? 0u : static_cast<DWORD>(LOGON_WITH_PROFILE);
             created =
                 ::CreateProcessWithLogonW(wuser.c_str(), domain.empty() ? nullptr : wdomain.c_str(), wpass.c_str(),
@@ -210,22 +223,27 @@ namespace psexec
         }
         else
         {
-            ScopedHandle base;
-            ::OpenProcessToken(::GetCurrentProcess(), kTokenAccess, base.Address());
-            ScopedHandle runToken;
+            rews::UniqueHandle base;
+            if (!::OpenProcessToken(::GetCurrentProcess(), kTokenAccess, base.put()))
+            {
+                const DWORD err = ::GetLastError();
+                std::fprintf(stderr, "\rPsExec could not start %s:\n", o.app.c_str());
+                pstools::PrintSystemError(err);
+                return static_cast<int>(err);
+            }
+            rews::UniqueHandle runToken;
             if (o.limited)
             {
-                HANDLE limited = CreateLimitedUserToken(base.Get());
-                if (limited == nullptr)
+                runToken.reset(CreateLimitedUserToken(base.get()));
+                if (!runToken)
                 {
                     const DWORD err = ::GetLastError();
                     std::fprintf(stderr, "\rPsExec could not create a limited user token:\n");
                     pstools::PrintSystemError(err);
                     return static_cast<int>(err);
                 }
-                runToken.Reset(limited);
             }
-            const HANDLE useToken = o.limited ? runToken.Get() : base.Get();
+            const HANDLE useToken = o.limited ? runToken.get() : base.get();
             created = ::CreateProcessAsUserW(useToken, nullptr, wcmd.data(), nullptr, nullptr, FALSE, flags, nullptr,
                                              cwd, &si, &pi) != 0;
         }

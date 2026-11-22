@@ -8,6 +8,44 @@
 
 namespace psexec
 {
+    // The child's argument tail as it was typed, so quotes and spacing reach the
+    // child unchanged (S-L48). Mirrors sub_140014030: each argv entry up to and
+    // including the command is found in turn in the raw command line and
+    // skipped, then one closing quote and one space, and the rest is the tail.
+    // Returns false when an entry is not found or the tail has no exact ANSI
+    // form, and the caller keeps the argv join.
+    [[nodiscard]] inline bool RawArgumentTail(const wchar_t* raw, char** argv, int appIndex, std::string& tail)
+    {
+        if (raw == nullptr)
+        {
+            return false;
+        }
+        const wchar_t* p = raw;
+        for (int k = 0; k <= appIndex; ++k)
+        {
+            const std::wstring token = Widen(argv[k]);
+            if (token.empty())
+            {
+                return false;
+            }
+            const wchar_t* at = std::wcsstr(p, token.c_str());
+            if (at == nullptr)
+            {
+                return false;
+            }
+            p = at + token.size();
+        }
+        if (*p == L'"')
+        {
+            ++p;
+        }
+        if (*p == L' ')
+        {
+            ++p;
+        }
+        return NarrowExact(p, tail);
+    }
+
     // Parse the PsExec command line into o. Returns false on any error. The
     // needsService output is set when a switch forces the PSEXESVC service path.
     [[nodiscard]] inline bool ParseCommandLine(int argc, char** argv, Options& o, bool& needsService)
@@ -206,13 +244,17 @@ namespace psexec
                 o.app = a;
                 o.appSpecified = true;
                 std::string tail;
-                for (int k = i + 1; k < argc; ++k)
+                if (!RawArgumentTail(::GetCommandLineW(), argv, i, tail))
                 {
-                    if (!tail.empty())
+                    tail.clear();
+                    for (int k = i + 1; k < argc; ++k)
                     {
-                        tail.push_back(' ');
+                        if (!tail.empty())
+                        {
+                            tail.push_back(' ');
+                        }
+                        tail += argv[k];
                     }
-                    tail += argv[k];
                 }
                 o.args = tail;
                 break;
