@@ -77,8 +77,9 @@ namespace
     }
 
     // Convert the original MAIN dialog footprint (237x173 dialog units, MS Shell
-    // Dlg 8pt) to a first-launch window rect centered on the work area, so the
-    // window matches the original before any saved placement.
+    // Dlg 8pt) to the creation rect centered on the work area. As in the
+    // original, the placement applied in OnCreate (saved or default) then moves
+    // the window before it is shown.
     void FirstLaunchRect(RECT& rc)
     {
         int bx = 6;

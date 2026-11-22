@@ -154,11 +154,10 @@ the ADsPath building and the settings.
 - **GUI shell.** The window renders with the File, Edit, Favorites, Search, Compare, History
   and Help menus, the light toolbar, the path band, the tree and attribute-list splitter and
   the status bar. The `ToolbarWindow32` empty area reads `240, 240, 240`.
-- **Geometry.** First launch is `372 x 340` pixels, the original MAIN template of
-  `237 x 173` dialog units centered on the work area. Measured again on 2026-11-22 with the
-  MSDART key cleared, the original opens larger, at 1712 x 915 on a 2560 x 1440 screen, so
-  the first-launch size does not match (open finding G2-N1). With the same saved placement
-  both open at the same rectangle.
+- **Geometry.** Superseded 2026-11-22 by the F3a section below. First launch was
+  `372 x 340` pixels, the MAIN template of `237 x 173` dialog units centered on the work
+  area, where the original opens at 1712 x 915 on a 2560 x 1440 screen (G2-N1, now closed).
+  With the same saved placement both open at the same rectangle.
 - **Connect dialog.** Renders `Connect to Active Directory` with the server, user and
   password fields and the snapshot and save controls, matching the original CONNECT template.
 - **About credit.** Renders `Independent source-accurate recreation of AD Explorer by
@@ -251,3 +250,38 @@ mode), build matrix 2 of 2 clean with hardening.
   the bind where the original connects in clear.
 - Earlier: snapshots, compare, create, delete, modify, rename, favorites and history are
   out of scope (see above).
+
+## First-launch placement (F3a, 2026-11-22)
+
+G2-N1 closed. `sub_14001B780` reads `ExplorerPos` in WM_INITDIALOG (`0x14001DDEB`). When the
+read fails it builds a WINDOWPLACEMENT itself (`0x14001DE0F` to `0x14001DEB2`): length 44,
+flags 0, `showCmd` 1, both points -1,-1, and `rcNormalPosition` the rectangle 0, 0,
+`GetSystemMetrics(SM_CXFULLSCREEN)`, `GetSystemMetrics(SM_CYFULLSCREEN)` passed to
+`InflateRect` with each size times -0.166 truncated (the double at `0x1400799B0`). It then
+reads `ExplorerSplit`, and when that fails too the splitter position is the normal width plus
+one, times 0.33 (the double at `0x1400799A8`), truncated. `SetWindowPlacement` applies the
+placement. The splitter (`WinSplitterClass`, `sub_14001A810`) reports and takes its bar's
+left edge in the dialog's client coordinates, the same quantity the recreation keeps as its
+tree width.
+
+The recreation now does the same in `LoadConfig`: `adexplorer::DefaultPlacement` and
+`adexplorer::DefaultSplit` in `Settings.h` fill whatever the key does not hold, and the
+placement is applied in `OnCreate` and shown with its `showCmd`, as a saved one already was.
+The creation rect from the MAIN template is kept, since the original's dialog is created at
+that size before the placement moves it.
+
+Evidence, with the MSDART key exported, cleared for each run and imported back (its values
+compared before and after, unchanged):
+
+- `tests\gui\ui-loop.ps1 -Case adexplorer` with `REWS_TARGETS`: before, rebuild 372 x 340 at
+  1094, 526 and original 1712 x 915 at 424, 227. After, both 1712 x 915 at 424, 227, showCmd
+  1, toolbar 240,240,240. The case now measures the original and compares the position.
+- A child-window probe on the hidden desktop: the original's splitter bar spans x 565 to 568,
+  the rebuild's tree ends and its bar starts at x 565. Both clients are 1696 x 856.
+- `ADExplorerTests` checks the two constants against the original's bit patterns, the
+  2560 by 1369 full-screen case (424, 227, 2136, 1142, split 565), a 1920 by 1017 case and
+  the zero case.
+
+Proven against the original, so no deviation entry. Still different, not changed here: the
+original's toolbar band is 30 px high where the rebuild's is 25, its path row has a `Path:`
+label with the edit from x 38, and its bar is 3 px wide where the rebuild's is 5.

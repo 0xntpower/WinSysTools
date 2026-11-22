@@ -602,15 +602,13 @@ void CMainFrame::OnLButtonUp(UINT, CPoint)
 void CMainFrame::LoadConfig()
 {
     const adexplorer::Settings s = adexplorer::LoadSettings(HKEY_CURRENT_USER, adexplorer::kSettingsKey);
-    if (s.haveSplit)
-    {
-        m_treeW = s.split;
-    }
-    if (s.havePlacement)
-    {
-        m_placement = s.placement;
-        m_havePlacement = true;
-    }
+    // A missing value takes the original's default, so the first launch opens
+    // where the original's does (G2-N1).
+    m_placement = s.havePlacement ? s.placement
+                                  : adexplorer::DefaultPlacement(::GetSystemMetrics(SM_CXFULLSCREEN),
+                                                                 ::GetSystemMetrics(SM_CYFULLSCREEN));
+    m_havePlacement = true;
+    m_treeW = s.haveSplit ? s.split : adexplorer::DefaultSplit(m_placement.rcNormalPosition);
 }
 
 void CMainFrame::SaveConfig()

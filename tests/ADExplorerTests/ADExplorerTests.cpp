@@ -7,6 +7,7 @@
 // in a throwaway key that is deleted afterwards.
 #include <windows.h>
 
+#include <bit>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -146,6 +147,32 @@ namespace
         ::RegCloseKey(key);
         CHECK(::RegDeleteTreeW(HKEY_CURRENT_USER, sub.c_str()) == ERROR_SUCCESS);
     }
+
+    // The first-launch defaults (G2-N1). The constants are the doubles stored in
+    // ADExplorer64.exe at 0x1400799A8 (0.33) and 0x1400799B0 (-0.166). The
+    // 2560 by 1369 case is the hidden desktop the original was measured on:
+    // 1712x915 at 424,227.
+    void TestDefaults()
+    {
+        CHECK(std::bit_cast<unsigned long long>(adexplorer::kDefaultSplit) == 0x3FD51EB851EB851FULL);
+        CHECK(std::bit_cast<unsigned long long>(-adexplorer::kDefaultInset) == 0xBFC53F7CED916873ULL);
+
+        const WINDOWPLACEMENT a = adexplorer::DefaultPlacement(2560, 1369);
+        CHECK(a.length == sizeof(a) && a.flags == 0 && a.showCmd == SW_SHOWNORMAL);
+        CHECK(a.ptMinPosition.x == -1 && a.ptMinPosition.y == -1 && a.ptMaxPosition.x == -1 && a.ptMaxPosition.y == -1);
+        CHECK(a.rcNormalPosition.left == 424 && a.rcNormalPosition.top == 227);
+        CHECK(a.rcNormalPosition.right == 2136 && a.rcNormalPosition.bottom == 1142);
+        CHECK(adexplorer::DefaultSplit(a.rcNormalPosition) == 565);
+
+        const WINDOWPLACEMENT b = adexplorer::DefaultPlacement(1920, 1017);
+        CHECK(b.rcNormalPosition.left == 318 && b.rcNormalPosition.top == 168);
+        CHECK(b.rcNormalPosition.right == 1602 && b.rcNormalPosition.bottom == 849);
+        CHECK(adexplorer::DefaultSplit(b.rcNormalPosition) == 424);
+
+        // GetSystemMetrics reports 0 when it fails: an empty rect, no fault.
+        const WINDOWPLACEMENT z = adexplorer::DefaultPlacement(0, 0);
+        CHECK(z.rcNormalPosition.left == 0 && z.rcNormalPosition.right == 0 && adexplorer::DefaultSplit(z.rcNormalPosition) == 0);
+    }
 }
 
 int main()
@@ -155,6 +182,7 @@ int main()
     TestFormatters();
     TestPaths();
     TestSettings();
+    TestDefaults();
     if (SUCCEEDED(hr))
     {
         ::CoUninitialize();

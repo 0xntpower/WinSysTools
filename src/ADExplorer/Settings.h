@@ -66,6 +66,33 @@ namespace adexplorer
         return s;
     }
 
+    // What the original applies when a value cannot be read (sub_14001B780 at
+    // 0x14001DE0F, constants at 0x1400799A8): the SM_CXFULLSCREEN by
+    // SM_CYFULLSCREEN rectangle from 0,0, each side moved in by 0.166 of that
+    // size truncated, shown normal, no minimized or maximized position. The
+    // splitter bar then sits at a third of the normal width plus one, also
+    // truncated, measured from the client's left edge as ExplorerSplit is.
+    inline constexpr double kDefaultInset = 0.166;
+    inline constexpr double kDefaultSplit = 0.33;
+
+    [[nodiscard]] inline WINDOWPLACEMENT DefaultPlacement(int cxFull, int cyFull)
+    {
+        const int dx = static_cast<int>(cxFull * kDefaultInset);
+        const int dy = static_cast<int>(cyFull * kDefaultInset);
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        wp.showCmd = SW_SHOWNORMAL;
+        wp.ptMinPosition = {-1, -1};
+        wp.ptMaxPosition = {-1, -1};
+        wp.rcNormalPosition = {dx, dy, cxFull - dx, cyFull - dy};
+        return wp;
+    }
+
+    [[nodiscard]] inline int DefaultSplit(const RECT& normal)
+    {
+        return static_cast<int>((normal.right - normal.left + 1) * kDefaultSplit);
+    }
+
     // Writes the placement (when present) and the split. Returns false when the
     // key cannot be opened or a value cannot be written.
     [[nodiscard]] inline bool SaveSettings(HKEY root, const wchar_t* sub, const Settings& s)
