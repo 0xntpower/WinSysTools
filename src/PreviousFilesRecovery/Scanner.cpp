@@ -23,6 +23,13 @@ namespace
         return name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0));
     }
 
+    // Directory reads in large batches and without the 8.3 name (N-M5).
+    HANDLE findFirst(const std::wstring& pattern, WIN32_FIND_DATAW& fd)
+    {
+        return ::FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
+                                  FIND_FIRST_EX_LARGE_FETCH);
+    }
+
     struct LiveFile
     {
         unsigned long long size;
@@ -47,7 +54,7 @@ namespace
             }
         }
 
-        // folder is the full live path, e.g. C:\Users\Me\Documents.
+        // folder is the full live path, for example D:\Data\Documents.
         void walk(const std::wstring& folder, int level)
         {
             if (cancelled)
@@ -55,11 +62,15 @@ namespace
                 return;
             }
 
-            // Gather the live folder's entries that match the wildcard.
+            // Gather the live folder's entries that match the wildcard. With the
+            // default "*" wildcard the same pass also collects the subfolders, so
+            // the folder is read once instead of twice (N-M5).
+            const bool allNames = opt.wildcard == L"*";
+            std::vector<std::wstring> subfolders;
             std::unordered_map<std::wstring, LiveFile> live;
             {
                 WIN32_FIND_DATAW fd{};
-                HANDLE h = ::FindFirstFileW((folder + L"\\" + opt.wildcard).c_str(), &fd);
+                HANDLE h = findFirst(folder + L"\\" + opt.wildcard, fd);
                 if (h != INVALID_HANDLE_VALUE)
                 {
                     do
@@ -68,10 +79,14 @@ namespace
                         {
                             continue;
                         }
+                        const bool dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                        if (allNames && dir)
+                        {
+                            subfolders.emplace_back(fd.cFileName);
+                        }
                         std::wstring key = fd.cFileName;
                         std::transform(key.begin(), key.end(), key.begin(), towlower);
-                        live[key] = {sizeOf(fd), fd.ftLastWriteTime, fd.dwFileAttributes,
-                                     (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0};
+                        live[key] = {sizeOf(fd), fd.ftLastWriteTime, fd.dwFileAttributes, dir};
                     } while (::FindNextFileW(h, &fd));
                     ::FindClose(h);
                 }
@@ -95,22 +110,29 @@ namespace
             // Recurse into live subfolders, honouring the depth limit.
             if (!cancelled && (opt.depth == 0 || opt.depth > level + 1))
             {
-                WIN32_FIND_DATAW fd{};
-                HANDLE h = ::FindFirstFileW((folder + L"\\*").c_str(), &fd);
-                if (h != INVALID_HANDLE_VALUE)
+                if (!allNames)
                 {
-                    do
+                    WIN32_FIND_DATAW fd{};
+                    HANDLE h = findFirst(folder + L"\\*", fd);
+                    if (h != INVALID_HANDLE_VALUE)
                     {
-                        if (cancelled)
+                        do
                         {
-                            break;
-                        }
-                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !isDots(fd.cFileName))
-                        {
-                            walk(folder + L"\\" + fd.cFileName, level + 1);
-                        }
-                    } while (::FindNextFileW(h, &fd));
-                    ::FindClose(h);
+                            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !isDots(fd.cFileName))
+                            {
+                                subfolders.emplace_back(fd.cFileName);
+                            }
+                        } while (::FindNextFileW(h, &fd));
+                        ::FindClose(h);
+                    }
+                }
+                for (const auto& sub : subfolders)
+                {
+                    if (cancelled)
+                    {
+                        break;
+                    }
+                    walk(folder + L"\\" + sub, level + 1);
                 }
             }
         }
@@ -120,7 +142,7 @@ namespace
         {
             std::wstring snapFolder = sc.deviceObject + rel;
             WIN32_FIND_DATAW fd{};
-            HANDLE h = ::FindFirstFileW((snapFolder + L"\\" + opt.wildcard).c_str(), &fd);
+            HANDLE h = findFirst(snapFolder + L"\\" + opt.wildcard, fd);
             if (h == INVALID_HANDLE_VALUE)
             {
                 return;
@@ -227,9 +249,14 @@ namespace
     }
 } // namespace
 
-std::vector<PrevFileRecord> ScanPreviousFiles(const ScanOptions& opt, const ScanProgress& progress)
+std::vector<PrevFileRecord> ScanPreviousFiles(const ScanOptions& opt, const ScanProgress& progress,
+                                              size_t* shadowCount)
 {
     std::vector<PrevFileRecord> out;
+    if (shadowCount)
+    {
+        *shadowCount = 0;
+    }
 
     // The base folder must be a local drive path (X:\...), as the original requires.
     if (opt.baseFolder.size() < 2 || opt.baseFolder[1] != L':')
@@ -238,6 +265,10 @@ std::vector<PrevFileRecord> ScanPreviousFiles(const ScanOptions& opt, const Scan
     }
 
     std::vector<ShadowCopy> shadows = EnumerateShadowCopies(opt.baseFolder[0]);
+    if (shadowCount)
+    {
+        *shadowCount = shadows.size();
+    }
     if (shadows.empty())
     {
         return out;

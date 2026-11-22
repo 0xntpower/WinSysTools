@@ -4,6 +4,7 @@
 // snapshot's device object path, original volume and creation time. The volume
 // name is mapped to a drive letter with GetVolumePathNamesForVolumeNameW.
 #include "ShadowCopy.h"
+#include <atlbase.h>
 #include <vss.h>
 #include <vswriter.h>
 #include <vsbackup.h>
@@ -45,15 +46,15 @@ std::vector<ShadowCopy> EnumerateShadowCopies(wchar_t driveFilter)
         ::GetProcAddress(vssApi, "?CreateVssBackupComponents@@YAJPEAPEAVIVssBackupComponents@@@Z"));
     auto freeProp = reinterpret_cast<FreePropFn>(::GetProcAddress(vssApi, "VssFreeSnapshotProperties"));
 
+    // Every step checked and the interfaces owned by CComPtr (B-L2). A failed
+    // step leaves the list empty, which the frame reports as no shadow copies.
     if (create)
     {
-        IVssBackupComponents* backup = nullptr;
-        if (SUCCEEDED(create(&backup)) && backup)
+        CComPtr<IVssBackupComponents> backup;
+        if (SUCCEEDED(create(&backup)) && backup && SUCCEEDED(backup->InitializeForBackup()) &&
+            SUCCEEDED(backup->SetContext(VSS_CTX_ALL)))
         {
-            backup->InitializeForBackup();
-            backup->SetContext(VSS_CTX_ALL);
-
-            IVssEnumObject* en = nullptr;
+            CComPtr<IVssEnumObject> en;
             if (SUCCEEDED(backup->Query(GUID_NULL, VSS_OBJECT_NONE, VSS_OBJECT_SNAPSHOT, &en)) && en)
             {
                 VSS_OBJECT_PROP prop{};
@@ -85,9 +86,7 @@ std::vector<ShadowCopy> EnumerateShadowCopies(wchar_t driveFilter)
                         out.push_back(std::move(sc));
                     }
                 }
-                en->Release();
             }
-            backup->Release();
         }
     }
 

@@ -152,8 +152,8 @@ I E X V keyed off the attribute bits (`sub_140002114`).
 
 Seven save formats behind File > Save and the `/s*` switches, STRINGTABLE 501-507 order.
 The comma report is UTF-8 with a BOM, every other report is UTF-16LE with a BOM, matching
-the encoding rule in `sub_14000B700`. Structure recovered by running the original and
-matched exactly:
+the encoding rule in `sub_14000B700`. Structure recovered by running the original on an
+empty result set (D-H2), rows not compared:
 
 - `/scomma` has a header row of titles joined by a comma with no trailing comma.
 - `/stab` has a header row with every field followed by a tab, so a trailing tab.
@@ -182,6 +182,9 @@ is uxtheme for `SetWindowTheme`.
 
 ## Validation
 
+> Validated on empty output only (D-H2). This proves the file framing, the header and
+> the encoding. Row formatting and the data path were not exercised, and the structure
+> notes below come from the empty result set.
 This machine has no Volume Shadow Copies (`vssadmin list shadows` reports none), so the
 scan returns an empty list and no file content is ever touched. The scan code path and
 the export format were validated instead, as the task directs. All launches of the
@@ -209,7 +212,8 @@ original and the rebuild went through the elevated launcher.
   size of 640 by 480. The X and Y differ between runs because both pass CW_USEDEFAULT and
   the window manager assigns the cascade position, which is the intended behaviour.
 
-- Top strip, light flat toolbar: `analysis/pfr-toolbar.png`, cropped to the title, menu
+- The screenshot below was not kept (D-M11). The tool needs administrator rights, so
+  the 2026-11-22 pass could not measure the frame on the hidden desktop either.- Top strip, light flat toolbar: `analysis/pfr-toolbar.png`, cropped to the title, menu
   and toolbar so no scan data is visible. The full window matches the original layout, a
   flat toolbar over the embedded search panel (Base Folder, the browse button, Subfolders
   Depth, Files Wildcard, the three checkboxes, the scan-mode combo, the shadow-copy combo,
@@ -251,7 +255,7 @@ is byte identical to the original at 195 bytes. The ToolbarWindow32 empty area r
 ## MainFrame header and body split
 
 The `CMainFrame` window-class method bodies were moved out of `MainFrame.h` into a new
-`MainFrame.cpp`, matching the WinObj golden template (commit 4a3adc0). Behaviour-preserving
+`MainFrame.cpp`, matching the WinObj split in commit 47e1349. Behaviour-preserving
 code motion plus the HRC clang-format pass, no logic change. The header now carries only the
 class shape, its members, the WTL macros, the message map and the method declarations. The
 `CSearchPanel` helper dialog stays inline in the header, the way WinObj keeps its `ScopedWait`
@@ -284,3 +288,47 @@ window, strictly read-only (no scan, no recover, no file touched, no reboot):
 ## Runtime DLL search restricted (2026-11-22)
 
 The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`VssApi.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML credit line with
+`https://github.com/0xntpower/WinSysTools`. HTML output recorded before that commit
+(the 1142-byte `/shtml` above) no longer matches byte for byte. The recreation keeps
+its settings in `PreviousFilesRecovery.cfg` and writes no registry key.
+
+## Fix pass (2026-11-22)
+
+Rows: S-M13, N-M5, N-L2, N-L4, S-M16, B-L2, B-M1, 1A-L4, S-M7, S-L9, Q-M13, T-H3,
+T-H5, T-M9, B-M3, B-L12, A-H1, A-M5, D-H1, D-H2, D-M11, F0a-4, F0a-7.
+
+- COM (B-L2). The original calls `CoInitialize` once (IDA imports `CoInitialize` and
+  `CoUninitialize` only). The recreation now holds one `ComInit(COINIT_APARTMENTTHREADED)`
+  for the whole of `wWinMain` instead of an uninitialise on every return path, and the
+  VSS objects are `CComPtr` with `InitializeForBackup` and `SetContext` checked.
+- S-M13 (deliberate deviation). Recovering a folder skips reparse points and copies
+  each file with `COPY_FILE_FAIL_IF_EXISTS`. The original's copy code is the same as
+  ShadowCopyView's (CreateFileW, no CopyFile import), which follows links.
+- N-M5, part. Folders are read with `FindFirstFileExW`, `FindExInfoBasic` and
+  `FIND_FIRST_EX_LARGE_FETCH`. With the default `*` wildcard the live pass also
+  collects the subfolders, so each live folder is read once. The scan hands back the
+  number of shadow copies, so the status line no longer asks VSS a second time. The
+  scan still runs on the window thread.
+- N-L2. The sort computes each row's key once. N-L4. The export request shares one copy
+  of the rows instead of copying them with every copy of the request.
+- S-M16. An ANSI save, and the export to standard output, narrow each cell before it
+  is escaped.
+- A-M5, not changed. A VSS failure already shows as the original's "Cannot find shadow
+  copies for this drive !", and the scan has no other failure to report.
+- A-H1, part. The clipboard, temp report, flush check and Find dialog use the shared
+  units. The Column Settings dialog and the INI writer stay local.
+- F0a-4. The example path in `Scanner.cpp` no longer names a user profile.
+- D-H2. The comments at the top of `Export.cpp` and `Format.h` now say the rows were
+  never compared with a populated original export.
+- The combo boxes are direct-initialised and the opt-out removed.
+
+Validation. The machine still has no shadow copies. All seven `/s*` exports of the
+original and the rebuild were run elevated in one batch with `BaseFolder` set to
+`C:\Windows\System32\drivers\etc` and are byte-identical after the credit URL, on
+empty output (framing only). The WinLab VM could not be used in this pass, so T-M9 and
+a populated comparison are not done. The planted `VssApi.dll` case (T-H3) passes
+elevated.

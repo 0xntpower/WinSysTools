@@ -24,4 +24,7 @@ struct ScanOptions
 // Progress callback: receives the running item count. Return false to cancel.
 using ScanProgress = std::function<bool(int count)>;
 
-std::vector<PrevFileRecord> ScanPreviousFiles(const ScanOptions& opt, const ScanProgress& progress = {});
+// shadowCount receives the number of shadow copies of the base folder's drive, so
+// the caller does not ask VSS a second time for its status line (N-M5).
+[[nodiscard]] std::vector<PrevFileRecord> ScanPreviousFiles(const ScanOptions& opt, const ScanProgress& progress = {},
+                                                            size_t* shadowCount = nullptr);
