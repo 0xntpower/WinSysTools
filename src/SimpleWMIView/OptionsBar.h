@@ -34,11 +34,11 @@ class COptionsBar : public CDialogImpl<COptionsBar>
 
     BOOL OnInitDialog(CWindow, LPARAM)
     {
-        CComboBox computer = GetDlgItem(IDC_BAR_COMPUTER_COMBO);
+        CComboBox computer{GetDlgItem(IDC_BAR_COMPUTER_COMBO)};
         computer.AddString(L"This computer");
         computer.AddString(L"Connect another computer");
 
-        CComboBox sync = GetDlgItem(IDC_BAR_SYNCMODE_COMBO);
+        CComboBox sync{GetDlgItem(IDC_BAR_SYNCMODE_COMBO)};
         sync.AddString(L"Asynchronous Query");
         sync.AddString(L"Synchronous Query");
         return TRUE;

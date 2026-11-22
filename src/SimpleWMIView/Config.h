@@ -19,6 +19,27 @@ enum SaveEncoding
     Enc_Utf8 = 3
 };
 
+// The original writes a blob as hex bytes separated by single spaces with none
+// at the end. cfgini::PutBlob adds a trailing space (request G6 R1), so the
+// blobs go through this until it is fixed.
+inline void PutBlobExact(const std::wstring& path, const wchar_t* name, const void* data, size_t bytes)
+{
+    const auto* p = static_cast<const BYTE*>(data);
+    std::wstring hex;
+    hex.reserve(bytes * 3);
+    for (size_t i = 0; i < bytes; ++i)
+    {
+        constexpr wchar_t kDigits[] = L"0123456789ABCDEF";
+        if (i != 0)
+        {
+            hex += L' ';
+        }
+        hex += kDigits[p[i] >> 4];
+        hex += kDigits[p[i] & 0x0F];
+    }
+    ::WritePrivateProfileStringW(cfgini::kSection, name, hex.c_str(), path.c_str());
+}
+
 struct Config
 {
     // WMI query (defaults recovered: root\CIMV2 / Win32_Process)
@@ -146,7 +167,7 @@ struct Config
         cfgini::PutInt(p, L"Sort", sortAscending ? sortColumn : -sortColumn);
         if (havePlacement)
         {
-            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement));
+            PutBlobExact(p, L"WinPos", &placement, sizeof(placement));
         }
     }
 };

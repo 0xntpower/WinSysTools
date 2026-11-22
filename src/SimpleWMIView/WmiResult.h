@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include "../common/Format.h"
 
 // CIM types are the standard WbemCimtypeEnum values (CIM_STRING = 8,
 // CIM_DATETIME = 101, and so on, defined in wbemcli.h). 2000 + type is the
@@ -74,25 +75,15 @@ struct Cell
         case Str:
             return str;
         case Int:
-        {
-            wchar_t b[32];
-            _i64tow(i64, b, 10);
-            return b;
-        }
+            return std::to_wstring(i64);
         case Uint:
-        {
-            wchar_t b[32];
-            _ui64tow((unsigned long long)i64, b, 10);
-            return b;
-        }
+            return std::to_wstring(static_cast<unsigned long long>(i64));
         case Bool:
             return i64 ? L"True" : L"False";
         case Real:
-        {
-            wchar_t b[64];
-            _snwprintf(b, 63, L"%f", real);
-            return b;
-        }
+            // Complete at any length. The old 63-character buffer cut long
+            // values and left them unterminated (S-M25).
+            return rews::FormatW(L"%f", real);
         case Date:
             return formatDate(o);
         default:
@@ -150,9 +141,7 @@ struct Cell
         out += time;
         if (o.showMilliseconds)
         {
-            wchar_t ms[16];
-            _snwprintf(ms, 15, L".%3.3d", st.wMilliseconds);
-            out += ms;
+            out += rews::FormatW(L".%3.3d", static_cast<int>(st.wMilliseconds));
         }
         return out;
     }
@@ -177,6 +166,19 @@ struct WmiResult
     std::vector<WmiRow> rows;
     HRESULT hr = S_OK;     // last WMI HRESULT (for the status bar)
     DWORD queryTimeMs = 0; // total query + enumeration time
+
+    // Properties come back in the same order for every object, so the column
+    // after the previous match is tried first (N-M1, as the original's value
+    // store does with its saved position), then the linear search.
+    int columnIndex(const std::wstring& name, int hint) const
+    {
+        if (hint >= 0 && hint < static_cast<int>(columns.size()) &&
+            _wcsicmp(columns[static_cast<size_t>(hint)].name.c_str(), name.c_str()) == 0)
+        {
+            return hint;
+        }
+        return columnIndex(name);
+    }
 
     int columnIndex(const std::wstring& name) const
     {

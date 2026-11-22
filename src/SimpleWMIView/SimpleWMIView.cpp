@@ -14,7 +14,9 @@
 #include "WmiResult.h"
 #include "WmiQuery.h"
 #include "Export.h"
+#include "Sort.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -44,12 +46,6 @@ namespace
         }
         return result;
     }
-
-    struct SortSpec
-    {
-        int col;
-        bool asc;
-    };
 
     std::vector<std::wstring> splitComma(const std::wstring& s)
     {
@@ -86,37 +82,6 @@ namespace
             return (idx >= 0 && idx < (int)res.columns.size()) ? (int)idx : -1;
         }
         return res.columnIndex(token);
-    }
-
-    void applySorts(WmiResult& res, std::vector<int>& order, const std::vector<SortSpec>& sorts,
-                    const DisplayOptions& d)
-    {
-        for (auto it = sorts.rbegin(); it != sorts.rend(); ++it)
-        {
-            int col = it->col;
-            bool asc = it->asc;
-            if (col < 0 || col >= (int)res.columns.size())
-            {
-                continue;
-            }
-            std::stable_sort(order.begin(), order.end(),
-                             [&](int a, int b)
-                             {
-                                 const Cell& ca = res.rows[a].cells[col];
-                                 const Cell& cb = res.rows[b].cells[col];
-                                 long long ka, kb;
-                                 int c;
-                                 if (ca.numericKey(ka) && cb.numericKey(kb))
-                                 {
-                                     c = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
-                                 }
-                                 else
-                                 {
-                                     c = _wcsicmp(ca.text(d).c_str(), cb.text(d).c_str());
-                                 }
-                                 return asc ? (c < 0) : (c > 0);
-                             });
-        }
     }
 
     // Returns true if a headless export was handled (caller should exit).
@@ -243,7 +208,7 @@ namespace
         {
             sorts.push_back({cfg.sortColumn, cfg.sortAscending});
         }
-        applySorts(res, order, sorts, d);
+        SortRows(res, order, sorts, d);
 
         // Reorder the rows into the sorted order.
         WmiResult sorted;
@@ -309,9 +274,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     PinToLightMode();
     ::InitCommonControlsEx(&icc);
 
-    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    ::CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
-                           nullptr, EOAC_NONE, nullptr);
+    // As the original wWinMain: a multithreaded apartment, and the security
+    // blanket only when this is the first initialisation (IDA, B-L2).
+    const rews::ComInit com(COINIT_MULTITHREADED);
+    if (com.Result() == S_OK)
+    {
+        (void)::CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_DEFAULT,
+                                     RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr);
+    }
 
     _Module.Init(nullptr, hInstance);
 
@@ -327,12 +297,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     if (runCommandLine(cfg, wantUpdate, exitCode))
     {
         _Module.Term();
-        ::CoUninitialize();
         return exitCode;
     }
 
     int ret = runGui(cfg, wantUpdate, nCmdShow);
     _Module.Term();
-    ::CoUninitialize();
     return ret;
 }

@@ -25,7 +25,10 @@ struct ExportOptions
 };
 
 // Build the report body as UTF-16 text.
-std::wstring BuildReport(const WmiResult& res, ExportFormat format, const ExportOptions& opt);
+[[nodiscard]] std::wstring BuildReport(const WmiResult& res, ExportFormat format, const ExportOptions& opt);
+
+// The file bytes in the chosen encoding, BOM included where the format has one.
+[[nodiscard]] std::string ReportBytes(const WmiResult& res, ExportFormat format, const ExportOptions& opt);
 
 // Write the report to a file, honouring the encoding. Empty path sends it to
 // stdout. Returns false on I/O failure.

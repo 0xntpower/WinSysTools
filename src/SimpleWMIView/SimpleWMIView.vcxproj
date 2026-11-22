@@ -11,9 +11,6 @@
     <RootNamespace>SimpleWMIView</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>SimpleWMIView</ProjectName>
-    <RewsPermissive>true</RewsPermissive>
-    <RewsCrtDeprecated>true</RewsCrtDeprecated>
-    <RewsDisableWarnings>4100</RewsDisableWarnings>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
@@ -74,7 +71,7 @@
     <ClInclude Include="WmiQuery.h" />
     <ClInclude Include="Export.h" />
     <ClInclude Include="Config.h" />
-    <ClInclude Include="RegKey.h" />
+    <ClInclude Include="Sort.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
