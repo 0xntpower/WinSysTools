@@ -1,29 +1,39 @@
 // MainFrame.cpp -- the Autoruns main window method bodies.
 //
-// Split out of MainFrame.h so the header carries only the class shape. The
-// bodies are unchanged: the autostart enumeration and the background
-// Authenticode verify, the tab-driven list rebuild with its bold location
-// headers, the Jump, Verify, Properties, Copy and Find commands, the registry
-// config load and save, and the toolbar-light fix (PinToolbarLight after the
-// toolbar is made, OnEraseBkgnd filling the frame with button-face).
+// Split out of MainFrame.h so the header carries only the class shape: the
+// autostart scan and the Authenticode verify, each on its own worker, the
+// tab-driven list rebuild with its bold location headers, the Jump, Verify,
+// Properties, Copy and Find commands, and the settings load and save through
+// Settings.h. The toolbar-light fix is PinToolbarLight after the toolbar is made
+// plus the LightToolbarFrame mixin that fills the frame with button-face.
 #include "MainFrame.h"
 
 #include "AutorunEntry.h"
 #include "Enumerators.h"
 #include "Signature.h"
 #include "Dialogs.h"
-#include "Eula.h"
+#include "../common/Clipboard.h"
+#include "../common/ComInit.h"
+#include "../common/Format.h"
 #include "../common/UiUtil.h"
+#include "../common/WorkerPost.h"
 
 #include <algorithm>
-#include <atomic>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
 {
+    // Esc cancels a running scan, as the original's "Press ESC to Cancel" says.
+    if (m_scanning && pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_ESCAPE)
+    {
+        m_scan.request_stop();
+        SetStatus(L"Cancelling...");
+        return TRUE;
+    }
     if (m_hAccel && ::TranslateAcceleratorW(m_hWnd, m_hAccel, pMsg))
     {
         return TRUE;
@@ -42,8 +52,8 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     m_hAccel = ::LoadAcceleratorsW(ModuleHelper::GetResourceInstance(), MAKEINTRESOURCEW(IDR_MAINFRAME));
 
     wchar_t w[MAX_PATH]{};
-    ::GetWindowsDirectoryW(w, MAX_PATH);
-    m_winDir = w;
+    const UINT wn = ::GetWindowsDirectoryW(w, MAX_PATH);
+    m_winDir = (wn > 0 && wn < MAX_PATH) ? std::wstring(w, wn) : std::wstring(L"C:\\Windows");
 
     LoadConfig();
     CreateToolbar();
@@ -179,21 +189,72 @@ void CMainFrame::BuildColumns()
     m_list.InsertColumn(5, L"Virus Total", LVCFMT_LEFT, 110);
 }
 
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
-}
-
 // ---- scan and verify ----------------------------------------------------
+// The scan runs on its own thread with COM in an apartment of its own, since
+// the Task Scheduler and IShellLink providers use it. The list keeps the last
+// scan until the new one is handed back.
 void CMainFrame::Scan()
 {
     StopVerify();
+    StopScan();
+    m_iconCache.clear();
+    m_scanError.clear();
+    m_scanning = true;
+    const unsigned gen = ++m_scanGen;
+    const HWND hwnd = m_hWnd;
+    m_scan = std::jthread(
+        [hwnd, gen](std::stop_token stop)
+        {
+            const rews::ComInit com(COINIT_APARTMENTTHREADED);
+            auto progress = [hwnd](ar::Category c)
+            {
+                static_cast<void>(::PostMessageW(hwnd, WM_APP_SCAN_PROGRESS, static_cast<WPARAM>(c), 0));
+            };
+            auto result = std::make_unique<rews::ScanResult<ar::Location>>(ar::EnumerateAll(stop, progress));
+            if (!com.ok())
+            {
+                result->Fail(com.Result(), L"CoInitializeEx");
+            }
+            static_cast<void>(rews::PostOwned(hwnd, WM_APP_SCAN_DONE, gen, std::move(result)));
+        });
+}
+
+void CMainFrame::StopScan()
+{
+    if (m_scan.joinable())
     {
-        ScopedWait wc;
-        m_locations = ar::EnumerateAll();
+        m_scan.request_stop();
+        m_scan.join();
     }
+    m_scanning = false;
+}
+
+LRESULT CMainFrame::OnScanProgress(UINT, WPARAM wParam, LPARAM, BOOL&)
+{
+    if (m_scanning)
+    {
+        SetStatus((std::wstring(L"Scanning ") + ar::CategoryName(static_cast<ar::Category>(wParam)) + L"...").c_str());
+    }
+    return 0;
+}
+
+LRESULT CMainFrame::OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
+{
+    std::unique_ptr<rews::ScanResult<ar::Location>> result = rews::TakePosted<rews::ScanResult<ar::Location>>(lParam);
+    if (static_cast<unsigned>(wParam) != m_scanGen)
+    {
+        return 0;
+    }
+    if (m_scan.joinable())
+    {
+        m_scan.join();
+    }
+    m_scanning = false;
+    m_locations = std::move(result->items);
+    m_scanError = result->Describe();
     RebuildList();
     StartVerify();
+    return 0;
 }
 
 void CMainFrame::StartVerify()
@@ -220,48 +281,40 @@ void CMainFrame::StartVerify()
         return;
     }
     SetStatus(L"Verifying image signatures...");
-    m_stop = false;
-    const unsigned gen = ++m_scanGen;
-    HWND hwnd = m_hWnd;
-    m_verify = std::thread(
-        [this, hwnd, gen, paths = std::move(paths)]() mutable
+    const unsigned gen = m_scanGen;
+    const HWND hwnd = m_hWnd;
+    m_verify = std::jthread(
+        [hwnd, gen, paths = std::move(paths)](std::stop_token stop)
         {
-            auto* results = new std::map<std::wstring, ar::sig::Info>();
+            auto results = std::make_unique<std::map<std::wstring, ar::sig::Info>>();
+            ar::sig::Verifier verifier; // one catalog context for the whole pass
             for (const std::wstring& p : paths)
             {
-                if (m_stop.load())
+                if (stop.stop_requested())
                 {
-                    break;
+                    return; // results are freed here
                 }
-                (*results)[p] = ar::sig::Query(p);
+                (*results)[p] = verifier.Query(p);
             }
-            if (m_stop.load())
-            {
-                delete results;
-            }
-            else
-            {
-                ::PostMessageW(hwnd, WM_APP_VERIFY_DONE, gen, reinterpret_cast<LPARAM>(results));
-            }
+            static_cast<void>(rews::PostOwned(hwnd, WM_APP_VERIFY_DONE, gen, std::move(results)));
         });
 }
 
 void CMainFrame::StopVerify()
 {
-    m_stop = true;
     if (m_verify.joinable())
     {
+        m_verify.request_stop();
         m_verify.join();
     }
-    m_stop = false;
 }
 
 LRESULT CMainFrame::OnVerifyDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
 {
-    auto* results = reinterpret_cast<std::map<std::wstring, ar::sig::Info>*>(lParam);
-    if (static_cast<unsigned>(wParam) != m_scanGen.load())
+    const std::unique_ptr<std::map<std::wstring, ar::sig::Info>> results =
+        rews::TakePosted<std::map<std::wstring, ar::sig::Info>>(lParam);
+    if (static_cast<unsigned>(wParam) != m_scanGen)
     {
-        delete results;
         return 0;
     }
     for (ar::Location& loc : m_locations)
@@ -287,7 +340,6 @@ LRESULT CMainFrame::OnVerifyDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
             }
         }
     }
-    delete results;
     if (m_verify.joinable())
     {
         m_verify.join();
@@ -298,31 +350,15 @@ LRESULT CMainFrame::OnVerifyDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
 }
 
 // ---- filters ------------------------------------------------------------
-// A Microsoft entry is one whose Authenticode signer or company names
-// Microsoft once verification has run. A Windows entry is a Microsoft one
-// whose image lives under the Windows directory. Both key off the signature
-// result, so nothing is hidden until verification completes.
-bool CMainFrame::IsMicrosoftEntry(const ar::AutorunEntry& e) const
-{
-    return e.sig == ar::SigState::Verified && e.IsMicrosoft();
-}
-
-bool CMainFrame::IsWindowsEntry(const ar::AutorunEntry& e) const
-{
-    if (!IsMicrosoftEntry(e) || e.imagePath.empty() || m_winDir.empty())
-    {
-        return false;
-    }
-    return _wcsnicmp(e.imagePath.c_str(), m_winDir.c_str(), m_winDir.size()) == 0;
-}
-
+// The Microsoft and Windows tests live in AutorunEntry.h. Both key off the
+// signature result, so nothing is hidden until verification completes.
 bool CMainFrame::EntryVisible(const ar::AutorunEntry& e) const
 {
-    if (m_hideWindows && IsWindowsEntry(e))
+    if (m_hideWindows && ar::IsWindowsEntry(e))
     {
         return false;
     }
-    if (m_hideMicrosoft && IsMicrosoftEntry(e))
+    if (m_hideMicrosoft && ar::IsMicrosoftEntry(e))
     {
         return false;
     }
@@ -390,23 +426,27 @@ void CMainFrame::RebuildList()
     m_list.SetRedraw(TRUE);
     m_list.Invalidate();
 
-    wchar_t s[64]{};
-    wsprintfW(s, L"%d entr%s", shown, shown == 1 ? L"y" : L"ies");
-    SetStatus(s);
+    SetStatus(rews::FormatW(L"%d entr%s", shown, shown == 1 ? L"y" : L"ies").c_str());
 }
 
+// The system icon index of an image, looked up once per path for the life of a
+// scan (2B.A-M1).
 int CMainFrame::IconIndex(const std::wstring& path)
 {
     if (path.empty())
     {
         return -1;
     }
-    SHFILEINFOW sfi{};
-    if (::SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+    auto [it, fresh] = m_iconCache.try_emplace(path, -1);
+    if (fresh)
     {
-        return sfi.iIcon;
+        SHFILEINFOW sfi{};
+        if (::SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON))
+        {
+            it->second = sfi.iIcon;
+        }
     }
-    return -1;
+    return it->second;
 }
 
 LRESULT CMainFrame::OnCustomDraw(int, LPNMHDR p, BOOL&)
@@ -544,15 +584,12 @@ void CMainFrame::DoJumpEntry()
     }
     if (loc->isRegistry)
     {
-        HKEY k = nullptr;
-        if (::RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit", 0,
-                              nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS)
-        {
-            ::RegSetValueExW(k, L"LastKey", 0, REG_SZ, reinterpret_cast<const BYTE*>(loc->jumpPath.c_str()),
-                             static_cast<DWORD>((loc->jumpPath.size() + 1) * sizeof(wchar_t)));
-            ::RegCloseKey(k);
-        }
-        ::ShellExecuteW(m_hWnd, L"open", L"regedit.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        // regedit still opens when LastKey cannot be written, at its last key.
+        static_cast<void>(ar::SetRegeditLastKey(loc->jumpPath));
+        // By full path, as the original's %systemroot%\regedit.exe, so no regedit.exe
+        // beside this tool or in the current folder is started instead (S-M4).
+        const std::wstring regedit = m_winDir + L"\\regedit.exe";
+        ::ShellExecuteW(m_hWnd, L"open", regedit.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     else
     {
@@ -571,8 +608,9 @@ LRESULT CMainFrame::OnJumpImage(WORD, WORD, HWND, BOOL&)
     const ar::AutorunEntry* e = FocusedEntry();
     if (e && !e->imagePath.empty())
     {
-        std::wstring arg = L"/select,\"" + e->imagePath + L"\"";
-        ::ShellExecuteW(m_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        const std::wstring arg = L"/select,\"" + e->imagePath + L"\"";
+        const std::wstring explorer = m_winDir + L"\\explorer.exe"; // the original's %systemroot%\explorer.exe (S-M4)
+        ::ShellExecuteW(m_hWnd, L"open", explorer.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL);
     }
     return 0;
 }
@@ -590,7 +628,7 @@ LRESULT CMainFrame::OnVerifyImage(WORD, WORD, HWND, BOOL&)
     ar::AutorunEntry& e = m_locations[m_rows[ri].loc].entries[m_rows[ri].entry];
     {
         ScopedWait wc;
-        const ar::sig::Info info = ar::sig::Query(e.imagePath);
+        const ar::sig::Info info = ar::sig::Query(e.imagePath); // a one-off verify on this thread
         e.sig = info.state;
         e.signer = info.signer;
         if (!info.description.empty())
@@ -641,7 +679,10 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         text = loc->label;
     }
-    CopyToClipboard(text);
+    if (!text.empty())
+    {
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, text));
+    }
     return 0;
 }
 
@@ -673,8 +714,12 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_findDlg->SetActiveWindow();
         return 0;
     }
-    m_findDlg = new CFindReplaceDialog();
-    m_findDlg->Create(TRUE, m_lastFind.c_str(), nullptr, FR_DOWN, m_hWnd);
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, m_lastFind.c_str(), nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0; // never shown, so freed here (B-L12)
+    }
+    m_findDlg = dlg.release(); // the dialog deletes itself in OnFinalMessage
     return 0;
 }
 
@@ -734,29 +779,16 @@ void CMainFrame::DoFind(const std::wstring& needle)
     }
 }
 
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (text.empty() || !::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        if (void* dst = ::GlobalLock(h))
-        {
-            memcpy(dst, text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-    }
-    ::CloseClipboard();
-}
-
+// The status text, followed by the first scan error when there was one, so an
+// empty list says why (A-M5).
 void CMainFrame::SetStatus(const wchar_t* text)
 {
-    m_status.SetText(0, text);
+    std::wstring s = text;
+    if (!m_scanError.empty())
+    {
+        s += L"   " + m_scanError;
+    }
+    m_status.SetText(0, s.c_str());
 }
 
 void CMainFrame::SyncMenu()
@@ -800,68 +832,48 @@ void CMainFrame::OnSize(UINT wParam, CSize)
     m_list.SetWindowPos(nullptr, disp.left, disp.top, disp.Width(), disp.Height(), SWP_NOZORDER);
 }
 
-// ---- config (registry) --------------------------------------------------
+// ---- config (registry, see Settings.h) ---------------------------------
 void CMainFrame::LoadConfig()
 {
-    HKEY k = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+    const ar::Settings st = ar::LoadSettings();
+    m_hideWindows = st.hideWindows;
+    m_hideMicrosoft = st.hideMicrosoft;
+    m_hideEmpty = st.hideEmpty;
+    m_alwaysOnTop = st.alwaysOnTop;
+    if (st.placement)
     {
-        return;
-    }
-    auto dword = [&](const wchar_t* name, bool& flag)
-    {
-        DWORD dw = 0, cb = sizeof(dw), type = 0;
-        if (::RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&dw), &cb) == ERROR_SUCCESS)
-        {
-            flag = dw != 0;
-        }
-    };
-    dword(L"HideWindowsEntries", m_hideWindows);
-    dword(L"HideMicrosoftEntries", m_hideMicrosoft);
-    dword(L"HideEmptyEntries", m_hideEmpty);
-    dword(L"AlwaysOnTop", m_alwaysOnTop);
-
-    WINDOWPLACEMENT wp{};
-    DWORD cb = sizeof(wp), type = 0;
-    if (::RegQueryValueExW(k, L"WindowPlacement", nullptr, &type, reinterpret_cast<LPBYTE>(&wp), &cb) ==
-            ERROR_SUCCESS &&
-        cb == sizeof(wp) && wp.length == sizeof(wp))
-    {
-        m_placement = wp;
+        m_placement = *st.placement;
         m_havePlacement = true;
     }
-    ::RegCloseKey(k);
 }
 
 void CMainFrame::SaveConfig()
 {
-    HKEY k = nullptr;
-    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-    {
-        return;
-    }
-    auto dword = [&](const wchar_t* name, bool flag)
-    {
-        DWORD dw = flag ? 1 : 0;
-        ::RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
-    };
-    dword(L"HideWindowsEntries", m_hideWindows);
-    dword(L"HideMicrosoftEntries", m_hideMicrosoft);
-    dword(L"HideEmptyEntries", m_hideEmpty);
-    dword(L"AlwaysOnTop", m_alwaysOnTop);
-
+    ar::Settings st;
+    st.hideWindows = m_hideWindows;
+    st.hideMicrosoft = m_hideMicrosoft;
+    st.hideEmpty = m_hideEmpty;
+    st.alwaysOnTop = m_alwaysOnTop;
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
     if (GetWindowPlacement(&wp))
     {
-        ::RegSetValueExW(k, L"WindowPlacement", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&wp), sizeof(wp));
+        st.placement = wp;
     }
-    ::RegCloseKey(k);
+    // The window is going away, so a failed write has nowhere to show. The
+    // result is still checked and the next run starts from the defaults.
+    if (!ar::SaveSettings(st))
+    {
+        ::OutputDebugStringW(L"Autoruns: the settings could not be saved\n");
+    }
 }
 
 void CMainFrame::OnDestroy()
 {
+    StopScan();
     StopVerify();
+    rews::DrainPosted<rews::ScanResult<ar::Location>>(m_hWnd, WM_APP_SCAN_DONE);
+    rews::DrainPosted<std::map<std::wstring, ar::sig::Info>>(m_hWnd, WM_APP_VERIFY_DONE);
     SaveConfig();
     if (m_tbImages)
     {

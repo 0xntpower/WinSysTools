@@ -16,12 +16,33 @@
 #include <vector>
 #include "resource.h"
 #include "MainFrame.h"
-#include "Eula.h"
+#include "../common/ComInit.h"
+#include "../common/Eula.h"
 
 CAppModule _Module;
 
 namespace
 {
+    // The gate this tool has always run: HKLM and HKCU Software\Sysinternals,
+    // then the per-tool key, a nonzero value of any type, the 64-bit view,
+    // acceptance written on every accepted run, and a Yes/No box (A-M3).
+    const rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\Autoruns",
+        L"Autoruns License Agreement",
+        L"Autoruns shows what programs are configured to run during system "
+        L"boot or login.\r\n\r\n"
+        L"This is an independent source-accurate recreation of the Sysinternals "
+        L"Autoruns utility. The Sysinternals Software License Terms apply to the "
+        L"original.\r\n\r\n"
+        L"You can also use the /accepteula command-line switch to accept the "
+        L"license.\r\n\r\nDo you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
+
     std::vector<std::wstring> Args()
     {
         std::vector<std::wstring> v;
@@ -89,14 +110,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     const std::vector<std::wstring> a = Args();
     const bool acceptFlag = HasFlag(a, L"-accepteula") || HasFlag(a, L"/accepteula");
 
-    if (!Eula::EnsureAccepted(nullptr, acceptFlag))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, acceptFlag))
     {
         return 0;
     }
 
-    // The Scheduled Tasks and Startup-folder providers use COM (the Task
-    // Scheduler service and IShellLink).
-    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // The shell dialogs (Properties, Find) need an STA on the UI thread. The
+    // scan worker initialises its own apartment for the Task Scheduler and
+    // IShellLink providers.
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES | ICC_COOL_CLASSES | ICC_BAR_CLASSES |
                                               ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_LINK_CLASS};
@@ -104,13 +126,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     if (!::InitCommonControlsEx(&icc))
     {
         ::MessageBoxW(nullptr, L"Error: Cannot load the common control classes.", L"Autoruns", MB_ICONERROR);
-        ::CoUninitialize();
         return 1;
     }
 
     _Module.Init(nullptr, hInstance);
     const int ret = RunGui(nCmdShow);
     _Module.Term();
-    ::CoUninitialize();
     return ret;
 }

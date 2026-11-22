@@ -6,6 +6,7 @@
 //   Services       HKLM\System\CurrentControlSet\Services where Type carries a
 //                  Win32 service bit and Start is auto or demand.
 //   Drivers        the same hive where Type is a kernel or file-system driver.
+//                  Services and Drivers come from one pass over the hive.
 //   Scheduled Tasks the Task Scheduler 2.0 COM store, every registered task.
 //   Winlogon       HKLM\...\Winlogon Userinit, Shell and the related values.
 // Nothing here writes, deletes or disables anything.
@@ -19,9 +20,11 @@
 #include <shlwapi.h>
 #include <taskschd.h>
 #include <atlbase.h>
+#include <algorithm>
 #include <string>
 #include <vector>
-#include <algorithm>
+
+#include "../common/RegKey.h"
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -33,115 +36,57 @@
 namespace
 {
     using namespace ar;
+    using Result = rews::ScanResult<Location>;
 
-    // ---- small RAII registry key ---------------------------------------
-    class RegKey
+    std::wstring FormatFileTime(const FILETIME& ft)
     {
-      public:
-        RegKey() = default;
-        ~RegKey()
+        if (ft.dwLowDateTime == 0 && ft.dwHighDateTime == 0)
         {
-            if (m_key)
-            {
-                ::RegCloseKey(m_key);
-            }
+            return {};
         }
-        RegKey(const RegKey&) = delete;
-        RegKey& operator=(const RegKey&) = delete;
+        SYSTEMTIME utc{};
+        SYSTEMTIME local{};
+        if (!::FileTimeToSystemTime(&ft, &utc) || !::SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
+        {
+            return {};
+        }
+        wchar_t d[64]{};
+        wchar_t t[64]{};
+        if (::GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, d, 64) == 0 ||
+            ::GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &local, nullptr, t, 64) == 0)
+        {
+            return {};
+        }
+        return std::wstring(d) + L" " + t;
+    }
 
-        bool Open(HKEY root, const wchar_t* sub, REGSAM extra = 0)
-        {
-            Close();
-            return ::RegOpenKeyExW(root, sub, 0, KEY_READ | extra, &m_key) == ERROR_SUCCESS;
-        }
-        void Close()
-        {
-            if (m_key)
-            {
-                ::RegCloseKey(m_key);
-                m_key = nullptr;
-            }
-        }
-        [[nodiscard]] HKEY get() const
-        {
-            return m_key;
-        }
-        [[nodiscard]] bool valid() const
-        {
-            return m_key != nullptr;
-        }
+    std::wstring LastWriteTime(const rews::RegKey& k)
+    {
+        const std::optional<FILETIME> ft = k.lastWriteTime();
+        return ft ? FormatFileTime(*ft) : std::wstring();
+    }
 
-        [[nodiscard]] bool QueryString(const wchar_t* name, std::wstring& out) const
-        {
-            DWORD type = 0;
-            DWORD cb = 0;
-            if (::RegQueryValueExW(m_key, name, nullptr, &type, nullptr, &cb) != ERROR_SUCCESS)
-            {
-                return false;
-            }
-            if (type != REG_SZ && type != REG_EXPAND_SZ)
-            {
-                return false;
-            }
-            std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
-            if (::RegQueryValueExW(m_key, name, nullptr, nullptr, reinterpret_cast<LPBYTE>(buf.data()), &cb) !=
-                ERROR_SUCCESS)
-            {
-                return false;
-            }
-            buf.resize(wcslen(buf.c_str()));
-            out = buf;
-            return true;
-        }
+    std::wstring QueryString(const rews::RegKey& k, const wchar_t* name)
+    {
+        return k.queryStringOr(name, rews::ExpandSz::Keep);
+    }
 
-        [[nodiscard]] bool QueryDword(const wchar_t* name, DWORD& out) const
+    // Open root\sub for reading. A key that is not there is not an error, any
+    // other failure is recorded for the status bar.
+    bool OpenOrRecord(rews::RegKey& k, HKEY root, const wchar_t* sub, Result& result, const wchar_t* where)
+    {
+        HKEY h = nullptr;
+        const LSTATUS st = ::RegOpenKeyExW(root, sub, 0, KEY_READ, &h);
+        if (st != ERROR_SUCCESS)
         {
-            DWORD type = 0;
-            DWORD data = 0;
-            DWORD cb = sizeof(data);
-            if (::RegQueryValueExW(m_key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&data), &cb) ==
-                    ERROR_SUCCESS &&
-                type == REG_DWORD)
+            if (st != ERROR_FILE_NOT_FOUND && st != ERROR_PATH_NOT_FOUND)
             {
-                out = data;
-                return true;
+                result.FailWin32(static_cast<DWORD>(st), where);
             }
             return false;
         }
-
-        [[nodiscard]] std::wstring LastWriteTime() const
-        {
-            FILETIME ft{};
-            if (::RegQueryInfoKeyW(m_key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                   nullptr, nullptr, &ft) != ERROR_SUCCESS)
-            {
-                return {};
-            }
-            return FormatFileTime(ft);
-        }
-
-        static std::wstring FormatFileTime(const FILETIME& ft)
-        {
-            if (ft.dwLowDateTime == 0 && ft.dwHighDateTime == 0)
-            {
-                return {};
-            }
-            SYSTEMTIME utc{};
-            SYSTEMTIME local{};
-            if (!::FileTimeToSystemTime(&ft, &utc) || !::SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
-            {
-                return {};
-            }
-            wchar_t d[64]{};
-            wchar_t t[64]{};
-            ::GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, d, 64);
-            ::GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &local, nullptr, t, 64);
-            return std::wstring(d) + L" " + t;
-        }
-
-      private:
-        HKEY m_key = nullptr;
-    };
+        return k.adopt(h);
+    }
 
     std::wstring Expand(const std::wstring& s)
     {
@@ -149,28 +94,50 @@ namespace
         {
             return s;
         }
-        const DWORD need = ::ExpandEnvironmentStringsW(s.c_str(), nullptr, 0);
-        if (!need)
+        DWORD need = ::ExpandEnvironmentStringsW(s.c_str(), nullptr, 0);
+        for (int attempt = 0; need != 0 && attempt < 4; ++attempt)
         {
-            return s;
+            std::wstring out(need, L'\0');
+            const DWORD got = ::ExpandEnvironmentStringsW(s.c_str(), out.data(), need);
+            if (got == 0)
+            {
+                break;
+            }
+            if (got <= need)
+            {
+                out.resize(got - 1);
+                return out;
+            }
+            need = got; // a variable grew between the two calls
         }
-        std::wstring out(need, L'\0');
-        ::ExpandEnvironmentStringsW(s.c_str(), out.data(), need);
-        out.resize(need ? need - 1 : 0);
-        return out;
+        return s;
     }
 
     std::wstring WinDir()
     {
         wchar_t w[MAX_PATH]{};
-        ::GetWindowsDirectoryW(w, MAX_PATH);
-        return w;
+        const UINT n = ::GetWindowsDirectoryW(w, MAX_PATH);
+        return (n > 0 && n < MAX_PATH) ? std::wstring(w, n) : std::wstring();
+    }
+
+    std::wstring SystemDir()
+    {
+        wchar_t w[MAX_PATH]{};
+        const UINT n = ::GetSystemDirectoryW(w, MAX_PATH);
+        return (n > 0 && n < MAX_PATH) ? std::wstring(w, n) : std::wstring();
     }
 
     bool FileExists(const std::wstring& p)
     {
         const DWORD a = ::GetFileAttributesW(p.c_str());
         return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    // A drive path (C:\...) or a UNC path. Anything else would resolve against
+    // the current folder.
+    bool IsFullPath(const std::wstring& p)
+    {
+        return (p.size() > 2 && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) || p.rfind(L"\\\\", 0) == 0;
     }
 
     void Trim(std::wstring& s)
@@ -180,10 +147,476 @@ namespace
         s = (b == std::wstring::npos) ? std::wstring() : s.substr(b, e - b + 1);
     }
 
+    // A bare image name, looked up where Windows looks when it starts one from
+    // an autostart location: System32, the Windows folder, then the App Paths
+    // registration (per user first). .exe is added to a name without extension.
+    std::wstring FindBareImage(const std::wstring& name)
+    {
+        std::vector<std::wstring> names{name};
+        if (*::PathFindExtensionW(name.c_str()) == L'\0')
+        {
+            names.push_back(name + L".exe");
+        }
+        for (const std::wstring& dir : {SystemDir(), WinDir()})
+        {
+            for (const std::wstring& n : names)
+            {
+                if (!dir.empty() && FileExists(dir + L"\\" + n))
+                {
+                    return dir + L"\\" + n;
+                }
+            }
+        }
+        for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE})
+        {
+            for (const std::wstring& n : names)
+            {
+                rews::RegKey k;
+                if (!k.open(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + n))
+                {
+                    continue;
+                }
+                std::wstring target = k.queryDefault(rews::ExpandSz::Expand);
+                Trim(target);
+                if (IsFullPath(target) && FileExists(target))
+                {
+                    return target;
+                }
+            }
+        }
+        return {};
+    }
+
+    std::wstring FileModifiedTime(const std::wstring& path)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (path.empty() || !::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        {
+            return {};
+        }
+        return FormatFileTime(fad.ftLastWriteTime);
+    }
+
+    std::wstring ResolveShortcut(const std::wstring& path);
+
+    // ---- Logon ----------------------------------------------------------
+    void ReadRunKey(HKEY root, const wchar_t* sub, const wchar_t* label, const wchar_t* jump, std::vector<Location>& out,
+                    Result& result)
+    {
+        rews::RegKey k;
+        if (!OpenOrRecord(k, root, sub, result, label))
+        {
+            return;
+        }
+        Location loc;
+        loc.label = label;
+        loc.jumpPath = jump;
+        loc.timestamp = LastWriteTime(k);
+        loc.category = Category::Logon;
+
+        DWORD index = 0;
+        std::vector<wchar_t> name(16384);
+        for (;;)
+        {
+            DWORD cchName = static_cast<DWORD>(name.size());
+            DWORD type = 0;
+            DWORD cbData = 0;
+            const LSTATUS st = ::RegEnumValueW(k.get(), index, name.data(), &cchName, nullptr, &type, nullptr, &cbData);
+            if (st == ERROR_NO_MORE_ITEMS)
+            {
+                break;
+            }
+            ++index;
+            if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || cchName == 0)
+            {
+                continue;
+            }
+            const std::wstring valueName(name.data(), cchName);
+            std::wstring value = QueryString(k, valueName.c_str());
+            if (value.empty())
+            {
+                continue;
+            }
+            AutorunEntry e;
+            e.name = valueName;
+            e.imagePath = ResolveImage(value);
+            e.launchString = std::move(value);
+            e.timestamp = loc.timestamp;
+            e.enabled = true;
+            loc.entries.push_back(std::move(e));
+        }
+        out.push_back(std::move(loc));
+    }
+
+    void ReadStartupFolder(REFKNOWNFOLDERID id, const wchar_t* label, std::vector<Location>& out, Result& result)
+    {
+        PWSTR raw = nullptr;
+        const HRESULT hr = ::SHGetKnownFolderPath(id, 0, nullptr, &raw);
+        const std::wstring folder = (SUCCEEDED(hr) && raw) ? raw : L"";
+        ::CoTaskMemFree(raw);
+        if (folder.empty())
+        {
+            result.Fail(hr, label);
+            return;
+        }
+        Location loc;
+        loc.label = label;
+        loc.jumpPath = folder;
+        loc.isRegistry = false;
+        loc.category = Category::Logon;
+        loc.timestamp = FileModifiedTime(folder);
+
+        const std::wstring pattern = folder + L"\\*";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                {
+                    continue;
+                }
+                if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0)
+                {
+                    continue;
+                }
+                const std::wstring full = folder + L"\\" + fd.cFileName;
+                AutorunEntry e;
+                e.name = fd.cFileName;
+                e.launchString = full;
+                e.imagePath = ResolveShortcut(full);
+                e.timestamp = FormatFileTime(fd.ftLastWriteTime);
+                e.enabled = true;
+                loc.entries.push_back(std::move(e));
+            } while (::FindNextFileW(h, &fd));
+            ::FindClose(h);
+        }
+        out.push_back(std::move(loc));
+    }
+
+    // A .lnk resolves to its target, any other file is its own image.
+    std::wstring ResolveShortcut(const std::wstring& path)
+    {
+        if (path.size() < 4 || _wcsicmp(path.c_str() + path.size() - 4, L".lnk") != 0)
+        {
+            return path;
+        }
+        CComPtr<IShellLinkW> link;
+        if (FAILED(link.CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER)) || !link)
+        {
+            return path;
+        }
+        CComQIPtr<IPersistFile> file(link.p);
+        if (!file || FAILED(file->Load(path.c_str(), STGM_READ)))
+        {
+            return path;
+        }
+        wchar_t target[MAX_PATH]{};
+        if (SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, SLGP_UNCPRIORITY)) && target[0])
+        {
+            return target;
+        }
+        return path;
+    }
+
+    void EnumLogon(std::vector<Location>& out, Result& result)
+    {
+        ReadRunKey(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   L"Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", out, result);
+        ReadRunKey(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                   L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                   L"Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", out, result);
+        ReadRunKey(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   L"HKLM\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   L"Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   out, result);
+        ReadRunKey(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   L"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+                   L"Computer\\HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", out, result);
+        ReadRunKey(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                   L"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                   L"Computer\\HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", out, result);
+        ReadStartupFolder(FOLDERID_CommonStartup, L"Common Startup Folder", out, result);
+        ReadStartupFolder(FOLDERID_Startup, L"User Startup Folder", out, result);
+    }
+
+    // ---- Winlogon -------------------------------------------------------
+    void EnumWinlogon(std::vector<Location>& out, Result& result)
+    {
+        const wchar_t* sub = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+        rews::RegKey k;
+        if (!OpenOrRecord(k, HKEY_LOCAL_MACHINE, sub, result, L"Winlogon"))
+        {
+            return;
+        }
+        Location loc;
+        loc.label = std::wstring(L"HKLM\\") + sub;
+        loc.jumpPath = std::wstring(L"Computer\\HKEY_LOCAL_MACHINE\\") + sub;
+        loc.timestamp = LastWriteTime(k);
+        loc.category = Category::Winlogon;
+
+        const wchar_t* values[] = {L"Userinit", L"Shell", L"Taskman", L"VmApplet", L"GinaDLL", L"System", L"AppSetup"};
+        for (const wchar_t* v : values)
+        {
+            const std::wstring data = QueryString(k, v);
+            if (data.empty())
+            {
+                continue;
+            }
+            // Userinit is a comma-separated list, the first item is the image.
+            std::wstring first = data;
+            const size_t comma = first.find(L',');
+            if (comma != std::wstring::npos)
+            {
+                first = first.substr(0, comma);
+            }
+            AutorunEntry e;
+            e.name = v;
+            e.launchString = data;
+            e.imagePath = ResolveImage(first);
+            e.timestamp = loc.timestamp;
+            e.enabled = true;
+            loc.entries.push_back(std::move(e));
+        }
+        out.push_back(std::move(loc));
+    }
+
+    // ---- Services and Drivers -------------------------------------------
+    // Service control manager Type flags: the Win32 service bits mark a user-mode
+    // service, the lower values mark a kernel or file-system driver.
+    constexpr DWORD kServiceWin32 = 0x10 | 0x20; // own-process | share-process
+    constexpr DWORD kStartAuto = 2;
+    constexpr DWORD kStartDemand = 3;
+    constexpr DWORD kStartDisabled = 4;
+
+    // One pass over the Services hive fills both tabs (2B.A-L1). The two
+    // locations come out in the old order, services first.
+    void EnumServicesAndDrivers(std::stop_token stop, const ScanProgress& progress, std::vector<Location>& out,
+                                Result& result)
+    {
+        const wchar_t* sub = L"SYSTEM\\CurrentControlSet\\Services";
+        rews::RegKey root;
+        if (!OpenOrRecord(root, HKEY_LOCAL_MACHINE, sub, result, L"Services"))
+        {
+            return;
+        }
+        Location services;
+        services.label = L"HKLM\\System\\CurrentControlSet\\Services";
+        services.jumpPath = L"Computer\\HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services";
+        services.timestamp = LastWriteTime(root);
+        services.category = Category::Services;
+        Location drivers = services;
+        drivers.label = L"HKLM\\System\\CurrentControlSet\\Services (Drivers)";
+        drivers.category = Category::Drivers;
+
+        for (const std::wstring& name : root.subKeys())
+        {
+            if (stop.stop_requested())
+            {
+                return;
+            }
+            rews::RegKey svc;
+            if (!svc.open(root.get(), name))
+            {
+                continue;
+            }
+            const std::optional<DWORD> type = svc.queryDword(L"Type", rews::DwordFrom::Dword);
+            const std::optional<DWORD> start = svc.queryDword(L"Start", rews::DwordFrom::Dword);
+            if (!type || !start)
+            {
+                continue;
+            }
+            const bool isWin32 = (*type & kServiceWin32) != 0;
+            if (isWin32 && *start != kStartAuto && *start != kStartDemand)
+            {
+                continue;
+            }
+
+            std::wstring image;
+            std::wstring serviceDll = QueryString(svc, L"ServiceDll");
+            rews::RegKey params;
+            if (serviceDll.empty() && params.open(svc.get(), L"Parameters"))
+            {
+                serviceDll = QueryString(params, L"ServiceDll");
+            }
+            image = ResolveImage(serviceDll.empty() ? QueryString(svc, L"ImagePath") : serviceDll);
+
+            std::wstring display = QueryString(svc, L"DisplayName");
+            if (display.empty() || display[0] == L'@')
+            {
+                display = name;
+            }
+
+            AutorunEntry e;
+            e.name = display;
+            e.launchString = image;
+            e.imagePath = image;
+            e.timestamp = LastWriteTime(svc);
+            e.enabled = (*start != kStartDisabled);
+            (isWin32 ? services : drivers).entries.push_back(std::move(e));
+        }
+
+        auto byName = [](const AutorunEntry& a, const AutorunEntry& b)
+        {
+            return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+        };
+        std::sort(services.entries.begin(), services.entries.end(), byName);
+        std::sort(drivers.entries.begin(), drivers.entries.end(), byName);
+        out.push_back(std::move(services));
+        if (progress)
+        {
+            progress(Category::Drivers);
+        }
+        out.push_back(std::move(drivers));
+    }
+
+    // ---- Scheduled Tasks ------------------------------------------------
+    std::wstring Bstr(BSTR b)
+    {
+        return (b && *b) ? std::wstring(b, ::SysStringLen(b)) : std::wstring();
+    }
+
+    void WalkTaskFolder(ITaskFolder* folder, Location& loc, std::stop_token stop)
+    {
+        CComPtr<IRegisteredTaskCollection> tasks;
+        if (SUCCEEDED(folder->GetTasks(TASK_ENUM_HIDDEN, &tasks)) && tasks)
+        {
+            LONG n = 0;
+            if (FAILED(tasks->get_Count(&n)))
+            {
+                n = 0;
+            }
+            for (LONG i = 1; i <= n && !stop.stop_requested(); ++i)
+            {
+                VARIANT vi;
+                ::VariantInit(&vi);
+                vi.vt = VT_I4;
+                vi.lVal = i;
+                CComPtr<IRegisteredTask> rt;
+                if (FAILED(tasks->get_Item(vi, &rt)) || !rt)
+                {
+                    continue;
+                }
+                AutorunEntry e;
+
+                CComBSTR path;
+                if (SUCCEEDED(rt->get_Path(&path)))
+                {
+                    e.name = Bstr(path);
+                }
+                TASK_STATE state = TASK_STATE_UNKNOWN;
+                if (FAILED(rt->get_State(&state)))
+                {
+                    state = TASK_STATE_UNKNOWN;
+                }
+                e.enabled = (state != TASK_STATE_DISABLED);
+
+                CComPtr<ITaskDefinition> def;
+                CComPtr<IActionCollection> acts;
+                if (SUCCEEDED(rt->get_Definition(&def)) && def && SUCCEEDED(def->get_Actions(&acts)) && acts)
+                {
+                    LONG ac = 0;
+                    if (FAILED(acts->get_Count(&ac)))
+                    {
+                        ac = 0;
+                    }
+                    for (LONG a = 1; a <= ac; ++a)
+                    {
+                        CComPtr<IAction> action;
+                        if (FAILED(acts->get_Item(a, &action)) || !action)
+                        {
+                            continue;
+                        }
+                        TASK_ACTION_TYPE at = TASK_ACTION_EXEC;
+                        if (FAILED(action->get_Type(&at)) || at != TASK_ACTION_EXEC)
+                        {
+                            continue;
+                        }
+                        CComQIPtr<IExecAction> ex(action.p);
+                        CComBSTR p;
+                        if (ex && SUCCEEDED(ex->get_Path(&p)))
+                        {
+                            e.launchString = Bstr(p);
+                            e.imagePath = ResolveImage(e.launchString);
+                        }
+                        break;
+                    }
+                }
+                if (!e.name.empty())
+                {
+                    loc.entries.push_back(std::move(e));
+                }
+            }
+        }
+
+        CComPtr<ITaskFolderCollection> subs;
+        if (SUCCEEDED(folder->GetFolders(0, &subs)) && subs)
+        {
+            LONG n = 0;
+            if (FAILED(subs->get_Count(&n)))
+            {
+                n = 0;
+            }
+            for (LONG i = 1; i <= n && !stop.stop_requested(); ++i)
+            {
+                VARIANT vi;
+                ::VariantInit(&vi);
+                vi.vt = VT_I4;
+                vi.lVal = i;
+                CComPtr<ITaskFolder> sub;
+                if (SUCCEEDED(subs->get_Item(vi, &sub)) && sub)
+                {
+                    WalkTaskFolder(sub, loc, stop);
+                }
+            }
+        }
+    }
+
+    void EnumScheduledTasks(std::stop_token stop, std::vector<Location>& out, Result& result)
+    {
+        Location loc;
+        loc.label = L"Task Scheduler";
+        loc.jumpPath = WinDir() + L"\\System32\\Tasks";
+        loc.isRegistry = false;
+        loc.category = Category::ScheduledTasks;
+
+        CComPtr<ITaskService> svc;
+        HRESULT hr = svc.CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER);
+        if (FAILED(hr) || !svc)
+        {
+            result.Fail(hr, L"Task Scheduler");
+        }
+        else
+        {
+            VARIANT empty;
+            ::VariantInit(&empty);
+            CComPtr<ITaskFolder> root;
+            hr = svc->Connect(empty, empty, empty, empty);
+            if (SUCCEEDED(hr))
+            {
+                hr = svc->GetFolder(CComBSTR(L"\\"), &root);
+            }
+            if (SUCCEEDED(hr) && root)
+            {
+                WalkTaskFolder(root, loc, stop);
+            }
+            else
+            {
+                result.Fail(hr, L"Task Scheduler");
+            }
+        }
+        out.push_back(std::move(loc));
+    }
+} // namespace
+
+namespace ar
+{
     // Turn a configured command line into the full path of its image. Handles a
     // quoted path, an unquoted path that itself contains spaces, a bare file
-    // name found on the search path, and the \SystemRoot, system32-relative and
-    // \??\ forms used by service and driver ImagePath values.
+    // name, and the \SystemRoot, Windows-folder-relative and \??\ forms used by
+    // service and driver ImagePath values.
     std::wstring ResolveImage(const std::wstring& raw)
     {
         std::wstring cmd = raw;
@@ -215,43 +648,33 @@ namespace
         }
         path = Expand(path);
 
-        // The whole string may be an image on its own.
-        if (FileExists(path))
-        {
-            return path;
-        }
-
         // Try the exe for each prefix split at a space, so a path that itself
-        // contains spaces is kept whole while the argument tail is dropped. At
-        // each boundary the prefix is tested as a full path, a system32-relative
-        // path and a bare name on the search path, which covers quoted paths,
-        // service and driver images and Run-key commands with arguments.
-        auto resolvePrefix = [&](const std::wstring& cand) -> std::wstring
+        // contains spaces is kept whole while the argument tail is dropped. A
+        // full path is tested as it is, a relative one only under the Windows
+        // folder (the System32\drivers form) and, for a bare name, where Windows
+        // looks for it. Nothing resolves against the current folder.
+        auto resolvePrefix = [](const std::wstring& cand) -> std::wstring
         {
             if (cand.empty())
             {
                 return {};
             }
-            if (FileExists(cand))
+            if (IsFullPath(cand))
             {
-                return cand;
-            }
-            if (FileExists(cand + L".exe"))
-            {
-                return cand + L".exe";
-            }
-            const std::wstring sysRel = WinDir() + L"\\" + cand;
-            if (FileExists(sysRel))
-            {
-                return sysRel;
-            }
-            if (cand.find(L'\\') == std::wstring::npos)
-            {
-                wchar_t found[MAX_PATH]{};
-                if (::SearchPathW(nullptr, cand.c_str(), L".exe", MAX_PATH, found, nullptr))
+                if (FileExists(cand))
                 {
-                    return found;
+                    return cand;
                 }
+                return FileExists(cand + L".exe") ? cand + L".exe" : std::wstring();
+            }
+            const std::wstring winRel = WinDir() + L"\\" + cand;
+            if (FileExists(winRel))
+            {
+                return winRel;
+            }
+            if (cand.find(L'\\') == std::wstring::npos && cand.find(L'/') == std::wstring::npos)
+            {
+                return FindBareImage(cand);
             }
             return {};
         };
@@ -272,442 +695,37 @@ namespace
         return path;
     }
 
-    std::wstring FileModifiedTime(const std::wstring& path)
+    rews::ScanResult<Location> EnumerateAll(std::stop_token stop, const ScanProgress& progress)
     {
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (path.empty() || !::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        Result result;
+        auto step = [&](Category c)
         {
-            return {};
-        }
-        return RegKey::FormatFileTime(fad.ftLastWriteTime);
-    }
-
-    std::wstring ResolveShortcut(const std::wstring& path);
-
-    // ---- Logon ----------------------------------------------------------
-    void ReadRunKey(HKEY root, const wchar_t* sub, REGSAM wow, const wchar_t* label, const wchar_t* jump,
-                    std::vector<Location>& out)
-    {
-        RegKey k;
-        if (!k.Open(root, sub, wow))
+            if (stop.stop_requested())
+            {
+                return false;
+            }
+            if (progress)
+            {
+                progress(c);
+            }
+            return true;
+        };
+        if (step(Category::Logon))
         {
-            return;
+            EnumLogon(result.items, result);
         }
-        Location loc;
-        loc.label = label;
-        loc.jumpPath = jump;
-        loc.timestamp = k.LastWriteTime();
-        loc.category = Category::Logon;
-
-        DWORD index = 0;
-        wchar_t name[16384];
-        for (;;)
+        if (step(Category::Services))
         {
-            DWORD cchName = static_cast<DWORD>(std::size(name));
-            DWORD type = 0;
-            DWORD cbData = 0;
-            const LSTATUS st = ::RegEnumValueW(k.get(), index, name, &cchName, nullptr, &type, nullptr, &cbData);
-            if (st == ERROR_NO_MORE_ITEMS)
-            {
-                break;
-            }
-            ++index;
-            if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || cchName == 0)
-            {
-                continue;
-            }
-            std::wstring value;
-            if (!k.QueryString(name, value) || value.empty())
-            {
-                continue;
-            }
-            AutorunEntry e;
-            e.name = name;
-            e.launchString = value;
-            e.imagePath = ResolveImage(value);
-            e.timestamp = loc.timestamp;
-            e.enabled = true;
-            loc.entries.push_back(std::move(e));
+            EnumServicesAndDrivers(stop, progress, result.items, result);
         }
-        out.push_back(std::move(loc));
-    }
-
-    void ReadStartupFolder(int csidl, const wchar_t* label, std::vector<Location>& out)
-    {
-        wchar_t folder[MAX_PATH]{};
-        if (::SHGetFolderPathW(nullptr, csidl, nullptr, SHGFP_TYPE_CURRENT, folder) != S_OK)
+        if (step(Category::ScheduledTasks))
         {
-            return;
+            EnumScheduledTasks(stop, result.items, result);
         }
-        Location loc;
-        loc.label = label;
-        loc.jumpPath = folder;
-        loc.isRegistry = false;
-        loc.category = Category::Logon;
-        loc.timestamp = FileModifiedTime(folder);
-
-        std::wstring pattern = std::wstring(folder) + L"\\*";
-        WIN32_FIND_DATAW fd{};
-        HANDLE h = ::FindFirstFileW(pattern.c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE)
+        if (step(Category::Winlogon))
         {
-            do
-            {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-                {
-                    continue;
-                }
-                if (_wcsicmp(fd.cFileName, L"desktop.ini") == 0)
-                {
-                    continue;
-                }
-                std::wstring full = std::wstring(folder) + L"\\" + fd.cFileName;
-                AutorunEntry e;
-                e.name = fd.cFileName;
-                e.launchString = full;
-                e.imagePath = ResolveShortcut(full);
-                e.timestamp = RegKey::FormatFileTime(fd.ftLastWriteTime);
-                e.enabled = true;
-                loc.entries.push_back(std::move(e));
-            } while (::FindNextFileW(h, &fd));
-            ::FindClose(h);
+            EnumWinlogon(result.items, result);
         }
-        out.push_back(std::move(loc));
-    }
-
-    // A .lnk resolves to its target, any other file is its own image.
-    std::wstring ResolveShortcut(const std::wstring& path)
-    {
-        if (path.size() < 4 || _wcsicmp(path.c_str() + path.size() - 4, L".lnk") != 0)
-        {
-            return path;
-        }
-        CComPtr<IShellLinkW> link;
-        if (FAILED(link.CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER)) || !link)
-        {
-            return path;
-        }
-        CComQIPtr<IPersistFile> file(link);
-        if (!file || FAILED(file->Load(path.c_str(), STGM_READ)))
-        {
-            return path;
-        }
-        wchar_t target[MAX_PATH]{};
-        if (SUCCEEDED(link->GetPath(target, MAX_PATH, nullptr, SLGP_UNCPRIORITY)) && target[0])
-        {
-            return target;
-        }
-        return path;
-    }
-
-    void EnumLogon(std::vector<Location>& out)
-    {
-        ReadRunKey(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
-                   L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
-                   L"Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", out);
-        ReadRunKey(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", 0,
-                   L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
-                   L"Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", out);
-        ReadRunKey(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
-                   L"HKLM\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
-                   L"Computer\\HKEY_LOCAL_MACHINE\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
-                   out);
-        ReadRunKey(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
-                   L"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
-                   L"Computer\\HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", out);
-        ReadRunKey(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", 0,
-                   L"HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
-                   L"Computer\\HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce", out);
-        ReadStartupFolder(CSIDL_COMMON_STARTUP, L"Common Startup Folder", out);
-        ReadStartupFolder(CSIDL_STARTUP, L"User Startup Folder", out);
-    }
-
-    // ---- Winlogon -------------------------------------------------------
-    void EnumWinlogon(std::vector<Location>& out)
-    {
-        const wchar_t* sub = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
-        RegKey k;
-        if (!k.Open(HKEY_LOCAL_MACHINE, sub))
-        {
-            return;
-        }
-        Location loc;
-        loc.label = std::wstring(L"HKLM\\") + sub;
-        loc.jumpPath = std::wstring(L"Computer\\HKEY_LOCAL_MACHINE\\") + sub;
-        loc.timestamp = k.LastWriteTime();
-        loc.category = Category::Winlogon;
-
-        const wchar_t* values[] = {L"Userinit", L"Shell", L"Taskman", L"VmApplet", L"GinaDLL", L"System", L"AppSetup"};
-        for (const wchar_t* v : values)
-        {
-            std::wstring data;
-            if (!k.QueryString(v, data) || data.empty())
-            {
-                continue;
-            }
-            // Userinit is a comma-separated list, the first item is the image.
-            std::wstring first = data;
-            const size_t comma = first.find(L',');
-            if (comma != std::wstring::npos)
-            {
-                first = first.substr(0, comma);
-            }
-            AutorunEntry e;
-            e.name = v;
-            e.launchString = data;
-            e.imagePath = ResolveImage(first);
-            e.timestamp = loc.timestamp;
-            e.enabled = true;
-            loc.entries.push_back(std::move(e));
-        }
-        out.push_back(std::move(loc));
-    }
-
-    // ---- Services and Drivers -------------------------------------------
-    // Service control manager Type flags: the Win32 service bits mark a user-mode
-    // service, the lower values mark a kernel or file-system driver.
-    constexpr DWORD kServiceWin32 = 0x10 | 0x20; // own-process | share-process
-    constexpr DWORD kStartAuto = 2;
-    constexpr DWORD kStartDemand = 3;
-    constexpr DWORD kStartDisabled = 4;
-
-    void EnumServices(bool drivers, std::vector<Location>& out)
-    {
-        const wchar_t* sub = L"SYSTEM\\CurrentControlSet\\Services";
-        RegKey root;
-        if (!root.Open(HKEY_LOCAL_MACHINE, sub))
-        {
-            return;
-        }
-        Location loc;
-        loc.label = drivers ? L"HKLM\\System\\CurrentControlSet\\Services (Drivers)"
-                            : L"HKLM\\System\\CurrentControlSet\\Services";
-        loc.jumpPath = L"Computer\\HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services";
-        loc.timestamp = root.LastWriteTime();
-        loc.category = drivers ? Category::Drivers : Category::Services;
-
-        DWORD index = 0;
-        wchar_t name[256];
-        for (;;)
-        {
-            DWORD cch = static_cast<DWORD>(std::size(name));
-            const LSTATUS st = ::RegEnumKeyExW(root.get(), index, name, &cch, nullptr, nullptr, nullptr, nullptr);
-            if (st == ERROR_NO_MORE_ITEMS)
-            {
-                break;
-            }
-            ++index;
-            if (st != ERROR_SUCCESS)
-            {
-                continue;
-            }
-            RegKey svc;
-            if (!svc.Open(root.get(), name))
-            {
-                continue;
-            }
-            DWORD type = 0;
-            DWORD start = 0;
-            if (!svc.QueryDword(L"Type", type) || !svc.QueryDword(L"Start", start))
-            {
-                continue;
-            }
-            const bool isWin32 = (type & kServiceWin32) != 0;
-            if (drivers)
-            {
-                if (isWin32) // keep only the kernel and file-system drivers here
-                {
-                    continue;
-                }
-            }
-            else
-            {
-                if (!isWin32)
-                {
-                    continue;
-                }
-                if (start != kStartAuto && start != kStartDemand)
-                {
-                    continue;
-                }
-            }
-
-            std::wstring image;
-            std::wstring serviceDll;
-            RegKey params;
-            if (svc.QueryString(L"ServiceDll", serviceDll) && !serviceDll.empty())
-            {
-                image = ResolveImage(serviceDll);
-            }
-            else if (params.Open(svc.get(), L"Parameters") && params.QueryString(L"ServiceDll", serviceDll) &&
-                     !serviceDll.empty())
-            {
-                image = ResolveImage(serviceDll);
-            }
-            else
-            {
-                std::wstring imagePath;
-                (void)svc.QueryString(L"ImagePath", imagePath);
-                image = ResolveImage(imagePath);
-            }
-
-            std::wstring display;
-            if (!svc.QueryString(L"DisplayName", display) || display.empty() || display[0] == L'@')
-            {
-                display = name;
-            }
-
-            AutorunEntry e;
-            e.name = display;
-            e.launchString = image;
-            e.imagePath = image;
-            e.timestamp = svc.LastWriteTime();
-            e.enabled = (start != kStartDisabled);
-            loc.entries.push_back(std::move(e));
-        }
-
-        std::sort(loc.entries.begin(), loc.entries.end(),
-                  [](const AutorunEntry& a, const AutorunEntry& b)
-                  {
-                      return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-                  });
-        out.push_back(std::move(loc));
-    }
-
-    // ---- Scheduled Tasks ------------------------------------------------
-    std::wstring Bstr(BSTR b)
-    {
-        return (b && *b) ? std::wstring(b, ::SysStringLen(b)) : std::wstring();
-    }
-
-    void WalkTaskFolder(ITaskFolder* folder, Location& loc)
-    {
-        CComPtr<IRegisteredTaskCollection> tasks;
-        if (SUCCEEDED(folder->GetTasks(TASK_ENUM_HIDDEN, &tasks)) && tasks)
-        {
-            LONG n = 0;
-            tasks->get_Count(&n);
-            for (LONG i = 1; i <= n; ++i)
-            {
-                VARIANT vi;
-                ::VariantInit(&vi);
-                vi.vt = VT_I4;
-                vi.lVal = i;
-                CComPtr<IRegisteredTask> rt;
-                if (FAILED(tasks->get_Item(vi, &rt)) || !rt)
-                {
-                    continue;
-                }
-                AutorunEntry e;
-
-                CComBSTR path;
-                if (SUCCEEDED(rt->get_Path(&path)))
-                {
-                    e.name = Bstr(path);
-                }
-                TASK_STATE state = TASK_STATE_UNKNOWN;
-                rt->get_State(&state);
-                e.enabled = (state != TASK_STATE_DISABLED);
-
-                DATE created = 0;
-                // The task file's timestamp stands in for the entry time.
-                CComPtr<ITaskDefinition> def;
-                if (SUCCEEDED(rt->get_Definition(&def)) && def)
-                {
-                    CComPtr<IActionCollection> acts;
-                    if (SUCCEEDED(def->get_Actions(&acts)) && acts)
-                    {
-                        LONG ac = 0;
-                        acts->get_Count(&ac);
-                        for (LONG a = 1; a <= ac; ++a)
-                        {
-                            CComPtr<IAction> action;
-                            if (FAILED(acts->get_Item(a, &action)) || !action)
-                            {
-                                continue;
-                            }
-                            TASK_ACTION_TYPE at = TASK_ACTION_EXEC;
-                            action->get_Type(&at);
-                            if (at == TASK_ACTION_EXEC)
-                            {
-                                if (CComQIPtr<IExecAction> ex = action)
-                                {
-                                    CComBSTR p;
-                                    if (SUCCEEDED(ex->get_Path(&p)))
-                                    {
-                                        e.launchString = Bstr(p);
-                                        e.imagePath = ResolveImage(e.launchString);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                (void)created;
-                if (!e.name.empty())
-                {
-                    loc.entries.push_back(std::move(e));
-                }
-            }
-        }
-
-        CComPtr<ITaskFolderCollection> subs;
-        if (SUCCEEDED(folder->GetFolders(0, &subs)) && subs)
-        {
-            LONG n = 0;
-            subs->get_Count(&n);
-            for (LONG i = 1; i <= n; ++i)
-            {
-                VARIANT vi;
-                ::VariantInit(&vi);
-                vi.vt = VT_I4;
-                vi.lVal = i;
-                CComPtr<ITaskFolder> sub;
-                if (SUCCEEDED(subs->get_Item(vi, &sub)) && sub)
-                {
-                    WalkTaskFolder(sub, loc);
-                }
-            }
-        }
-    }
-
-    void EnumScheduledTasks(std::vector<Location>& out)
-    {
-        Location loc;
-        loc.label = L"Task Scheduler";
-        loc.jumpPath = WinDir() + L"\\System32\\Tasks";
-        loc.isRegistry = false;
-        loc.category = Category::ScheduledTasks;
-
-        CComPtr<ITaskService> svc;
-        if (SUCCEEDED(svc.CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER)) && svc)
-        {
-            VARIANT empty;
-            ::VariantInit(&empty);
-            if (SUCCEEDED(svc->Connect(empty, empty, empty, empty)))
-            {
-                CComPtr<ITaskFolder> root;
-                if (SUCCEEDED(svc->GetFolder(CComBSTR(L"\\"), &root)) && root)
-                {
-                    WalkTaskFolder(root, loc);
-                }
-            }
-        }
-        out.push_back(std::move(loc));
-    }
-} // namespace
-
-namespace ar
-{
-    std::vector<Location> EnumerateAll()
-    {
-        std::vector<Location> out;
-        EnumLogon(out);
-        EnumServices(false, out);
-        EnumServices(true, out);
-        EnumScheduledTasks(out);
-        EnumWinlogon(out);
-        return out;
+        return result;
     }
 } // namespace ar

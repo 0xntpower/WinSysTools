@@ -1,10 +1,22 @@
 // Signature.h -- Authenticode verification and version-info lookup.
 //
-// Query reads the image's version info (FileDescription, CompanyName,
+// Verifier::Query reads the image's version info (FileDescription, CompanyName,
 // FileVersion) and runs WinVerifyTrust with WINTRUST_ACTION_GENERIC_VERIFY_V2
-// over the file. When the file is trusted the Authenticode subject name is
-// pulled from the embedded PKCS7 signer certificate. This runs on a background
-// worker, exactly as the original defers verification off the UI thread.
+// over the file, then over the security catalog that vouches for it when the
+// file carries no embedded signature. This runs on a background worker,
+// exactly as the original defers verification off the UI thread.
+//
+// One Verifier per worker holds one SHA-256 catalog admin context, so a scan of
+// a thousand Windows images acquires it once (2B.A-M2). The catalog's signer is
+// read from the verify itself, so no catalog is parsed a second time.
+//
+// The signer name comes from the verified state itself through
+// WTHelperProvDataFromStateData and WTHelperGetProvSignerFromChain, the calls the
+// original imports, instead of re-opening the file by path afterwards (S-L32).
+// Revocation is checked across the whole chain from the local cache only, so no
+// verify reaches the network. A certificate the cache shows as revoked fails the
+// verify. A chain whose revocation status is simply not cached still counts as
+// verified, as it did before.
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,6 +36,8 @@
 #pragma comment(lib, "version.lib")
 
 #include "AutorunEntry.h"
+#include "../common/Format.h"
+#include "../common/UniqueHandle.h"
 
 namespace ar::sig
 {
@@ -36,13 +50,12 @@ namespace ar::sig
         std::wstring version;
     };
 
-    inline std::wstring VerString(const unsigned char* block, const wchar_t* lang, const wchar_t* field)
+    inline std::wstring VerString(const unsigned char* block, const std::wstring& lang, const wchar_t* field)
     {
-        wchar_t sub[128]{};
-        wsprintfW(sub, L"\\StringFileInfo\\%s\\%s", lang, field);
+        const std::wstring sub = rews::FormatW(L"\\StringFileInfo\\%s\\%s", lang.c_str(), field);
         void* p = nullptr;
         UINT n = 0;
-        if (::VerQueryValueW(block, sub, &p, &n) && p && n)
+        if (::VerQueryValueW(block, sub.c_str(), &p, &n) && p && n)
         {
             return std::wstring(static_cast<wchar_t*>(p), n ? n - 1 : 0);
         }
@@ -78,8 +91,7 @@ namespace ar::sig
         {
             pair = *static_cast<LangCp*>(tp);
         }
-        wchar_t lang[16]{};
-        wsprintfW(lang, L"%04x%04x", pair.lang, pair.cp);
+        const std::wstring lang = rews::FormatW(L"%04x%04x", pair.lang, pair.cp);
 
         out.description = VerString(block, lang, L"FileDescription");
         out.company = VerString(block, lang, L"CompanyName");
@@ -94,182 +106,191 @@ namespace ar::sig
         }
     }
 
-    // Pull the subject display name from the file's embedded PKCS7 signer cert.
-    inline std::wstring EmbeddedSignerName(const std::wstring& path)
+    // A verify result that counts as trusted. Revocation that could not be
+    // checked from the cache is not a failure, a revoked certificate is.
+    [[nodiscard]] inline bool Trusted(LONG r)
     {
-        HCERTSTORE store = nullptr;
-        HCRYPTMSG msg = nullptr;
-        if (!::CryptQueryObject(CERT_QUERY_OBJECT_FILE, path.c_str(), CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-                                CERT_QUERY_FORMAT_FLAG_BINARY, 0, nullptr, nullptr, nullptr, &store, &msg, nullptr))
+        return r == ERROR_SUCCESS || r == static_cast<LONG>(CERT_E_REVOCATION_FAILURE) ||
+               r == static_cast<LONG>(CRYPT_E_REVOCATION_OFFLINE) || r == static_cast<LONG>(CRYPT_E_NO_REVOCATION_CHECK);
+    }
+
+    // The signer's simple display name, read from the state of a verify that
+    // has not been closed yet.
+    [[nodiscard]] inline std::wstring SignerFromState(HANDLE state)
+    {
+        CRYPT_PROVIDER_DATA* prov = ::WTHelperProvDataFromStateData(state);
+        if (!prov)
         {
             return {};
         }
-        std::wstring result;
-        DWORD cb = 0;
-        if (::CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &cb) && cb)
+        CRYPT_PROVIDER_SGNR* sgnr = ::WTHelperGetProvSignerFromChain(prov, 0, FALSE, 0);
+        if (!sgnr || sgnr->csCertChain == 0 || !sgnr->pasCertChain || !sgnr->pasCertChain[0].pCert)
         {
-            std::string raw(cb, '\0');
-            auto* si = reinterpret_cast<CMSG_SIGNER_INFO*>(raw.data());
-            if (::CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, si, &cb))
-            {
-                CERT_INFO ci{};
-                ci.Issuer = si->Issuer;
-                ci.SerialNumber = si->SerialNumber;
-                if (PCCERT_CONTEXT cert = ::CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                                                                       0, CERT_FIND_SUBJECT_CERT, &ci, nullptr))
-                {
-                    const DWORD n = ::CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, nullptr, 0);
-                    if (n > 1)
-                    {
-                        result.resize(n);
-                        ::CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, result.data(), n);
-                        result.resize(n - 1);
-                    }
-                    ::CertFreeCertificateContext(cert);
-                }
-            }
+            return {};
         }
-        if (msg)
+        PCCERT_CONTEXT cert = sgnr->pasCertChain[0].pCert;
+        const DWORD n = ::CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, nullptr, 0);
+        if (n <= 1)
         {
-            ::CryptMsgClose(msg);
+            return {};
         }
-        if (store)
+        std::wstring name(n, L'\0');
+        const DWORD got = ::CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name.data(), n);
+        name.resize(got > 0 ? got - 1 : 0);
+        return name;
+    }
+
+    // Run one verify, read the signer while the state is open, then close it.
+    [[nodiscard]] inline bool RunVerify(WINTRUST_DATA& wd, std::wstring& signer)
+    {
+        wd.cbStruct = sizeof(wd);
+        wd.dwUIChoice = WTD_UI_NONE;
+        wd.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+        wd.dwStateAction = WTD_STATEACTION_VERIFY;
+        wd.dwProvFlags = WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
+        GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        const LONG r = ::WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
+        const bool ok = Trusted(r);
+        if (ok)
         {
-            ::CertCloseStore(store, 0);
+            signer = SignerFromState(wd.hWVTStateData);
         }
-        return result;
+        wd.dwStateAction = WTD_STATEACTION_CLOSE;
+        static_cast<void>(::WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd));
+        return ok;
     }
 
     // Verify an embedded Authenticode signature on the file itself.
-    inline bool VerifyEmbedded(const std::wstring& path)
+    [[nodiscard]] inline bool VerifyEmbedded(const std::wstring& path, std::wstring& signer)
     {
         WINTRUST_FILE_INFO fi{};
         fi.cbStruct = sizeof(fi);
         fi.pcwszFilePath = path.c_str();
-
         WINTRUST_DATA wd{};
-        wd.cbStruct = sizeof(wd);
-        wd.dwUIChoice = WTD_UI_NONE;
-        wd.fdwRevocationChecks = WTD_REVOKE_NONE;
         wd.dwUnionChoice = WTD_CHOICE_FILE;
         wd.pFile = &fi;
-        wd.dwStateAction = WTD_STATEACTION_VERIFY;
-        wd.dwProvFlags = WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL;
-
-        GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        const LONG r = ::WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
-
-        wd.dwStateAction = WTD_STATEACTION_CLOSE;
-        ::WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
-        return r == ERROR_SUCCESS;
+        return RunVerify(wd, signer);
     }
 
-    // Many Windows components carry no embedded signature and are trusted
-    // through a security catalog instead. Hash the file, find the catalog that
-    // vouches for it, verify through WTD_CHOICE_CATALOG and take the signer from
-    // the catalog's own certificate (typically Microsoft Windows), matching how
-    // the original reports these images as verified.
-    inline bool VerifyCatalog(const std::wstring& path, std::wstring& signer)
+    // One per worker thread. Not shared between threads.
+    class Verifier
     {
-        HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE)
+      public:
+        Verifier()
         {
-            return false;
-        }
-        bool ok = false;
-        HCATADMIN admin = nullptr;
-        GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        // Modern Windows catalogs hash with SHA-256, so the SHA-256 context is
-        // used through CryptCATAdminAcquireContext2. The legacy SHA-1 path would
-        // miss every current OS catalog and leave Windows images unverified.
-        if (::CryptCATAdminAcquireContext2(&admin, nullptr, BCRYPT_SHA256_ALGORITHM, nullptr, 0))
-        {
-            DWORD hashLen = 0;
-            ::CryptCATAdminCalcHashFromFileHandle2(admin, file, &hashLen, nullptr, 0);
-            if (hashLen)
+            // Modern Windows catalogs hash with SHA-256, so the SHA-256 context is
+            // used through CryptCATAdminAcquireContext2. The legacy SHA-1 path would
+            // miss every current OS catalog and leave Windows images unverified.
+            if (!::CryptCATAdminAcquireContext2(&m_admin, nullptr, BCRYPT_SHA256_ALGORITHM, nullptr, 0))
             {
-                std::vector<BYTE> hash(hashLen);
-                if (::CryptCATAdminCalcHashFromFileHandle2(admin, file, &hashLen, hash.data(), 0))
-                {
-                    HCATINFO cat = ::CryptCATAdminEnumCatalogFromHash(admin, hash.data(), hashLen, 0, nullptr);
-                    if (cat)
-                    {
-                        CATALOG_INFO ci{};
-                        ci.cbStruct = sizeof(ci);
-                        if (::CryptCATCatalogInfoFromContext(cat, &ci, 0))
-                        {
-                            std::wstring tag;
-                            tag.reserve(hashLen * 2);
-                            for (DWORD i = 0; i < hashLen; ++i)
-                            {
-                                wchar_t hx[3]{};
-                                wsprintfW(hx, L"%02X", hash[i]);
-                                tag += hx;
-                            }
-                            WINTRUST_CATALOG_INFO wci{};
-                            wci.cbStruct = sizeof(wci);
-                            wci.pcwszCatalogFilePath = ci.wszCatalogFile;
-                            wci.pcwszMemberFilePath = path.c_str();
-                            wci.pcwszMemberTag = tag.c_str();
-                            wci.hMemberFile = file;
-                            wci.pbCalculatedFileHash = hash.data();
-                            wci.cbCalculatedFileHash = hashLen;
-                            // The admin context carries the SHA-256 algorithm, so
-                            // WinVerifyTrust hashes the member the same way the
-                            // catalog did. Without it the verify defaults to SHA-1
-                            // and fails with TRUST_E_NOSIGNATURE.
-                            wci.hCatAdmin = admin;
-
-                            WINTRUST_DATA wd{};
-                            wd.cbStruct = sizeof(wd);
-                            wd.dwUIChoice = WTD_UI_NONE;
-                            wd.fdwRevocationChecks = WTD_REVOKE_NONE;
-                            wd.dwUnionChoice = WTD_CHOICE_CATALOG;
-                            wd.pCatalog = &wci;
-                            wd.dwStateAction = WTD_STATEACTION_VERIFY;
-                            wd.dwProvFlags = WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL;
-
-                            const LONG r = ::WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
-                            wd.dwStateAction = WTD_STATEACTION_CLOSE;
-                            ::WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
-                            ok = (r == ERROR_SUCCESS);
-                            if (ok)
-                            {
-                                signer = EmbeddedSignerName(ci.wszCatalogFile);
-                            }
-                        }
-                        ::CryptCATAdminReleaseCatalogContext(admin, cat, 0);
-                    }
-                }
+                m_admin = nullptr;
             }
-            ::CryptCATAdminReleaseContext(admin, 0);
         }
-        ::CloseHandle(file);
-        return ok;
-    }
 
-    inline Info Query(const std::wstring& path)
-    {
-        Info out;
-        if (path.empty())
+        ~Verifier()
         {
+            if (m_admin)
+            {
+                ::CryptCATAdminReleaseContext(m_admin, 0);
+            }
+        }
+
+        Verifier(const Verifier&) = delete;
+        Verifier& operator=(const Verifier&) = delete;
+
+        [[nodiscard]] Info Query(const std::wstring& path)
+        {
+            Info out;
+            if (path.empty())
+            {
+                return out;
+            }
+            ReadVersionInfo(path, out);
+            if (VerifyEmbedded(path, out.signer) || VerifyCatalog(path, out.signer))
+            {
+                out.state = SigState::Verified;
+            }
+            else
+            {
+                out.signer.clear();
+                out.state = SigState::NotVerified;
+            }
             return out;
         }
-        ReadVersionInfo(path, out);
-        if (VerifyEmbedded(path))
+
+      private:
+        HCATADMIN m_admin = nullptr;
+
+        // Many Windows components carry no embedded signature and are trusted
+        // through a security catalog instead. Hash the file, find the catalog that
+        // vouches for it and verify through WTD_CHOICE_CATALOG, matching how the
+        // original reports these images as verified.
+        [[nodiscard]] bool VerifyCatalog(const std::wstring& path, std::wstring& signer)
         {
-            out.state = SigState::Verified;
-            out.signer = EmbeddedSignerName(path);
+            if (!m_admin)
+            {
+                return false;
+            }
+            const rews::UniqueFile file(::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (!file)
+            {
+                return false;
+            }
+            DWORD hashLen = 0;
+            static_cast<void>(::CryptCATAdminCalcHashFromFileHandle2(m_admin, file.get(), &hashLen, nullptr, 0));
+            if (hashLen == 0)
+            {
+                return false;
+            }
+            std::vector<BYTE> hash(hashLen);
+            if (!::CryptCATAdminCalcHashFromFileHandle2(m_admin, file.get(), &hashLen, hash.data(), 0))
+            {
+                return false;
+            }
+            HCATINFO cat = ::CryptCATAdminEnumCatalogFromHash(m_admin, hash.data(), hashLen, 0, nullptr);
+            if (!cat)
+            {
+                return false;
+            }
+            bool ok = false;
+            CATALOG_INFO ci{};
+            ci.cbStruct = sizeof(ci);
+            if (::CryptCATCatalogInfoFromContext(cat, &ci, 0))
+            {
+                std::wstring tag;
+                tag.reserve(static_cast<size_t>(hashLen) * 2);
+                for (DWORD i = 0; i < hashLen; ++i)
+                {
+                    tag += rews::FormatW(L"%02X", hash[i]);
+                }
+                WINTRUST_CATALOG_INFO wci{};
+                wci.cbStruct = sizeof(wci);
+                wci.pcwszCatalogFilePath = ci.wszCatalogFile;
+                wci.pcwszMemberFilePath = path.c_str();
+                wci.pcwszMemberTag = tag.c_str();
+                wci.hMemberFile = file.get();
+                wci.pbCalculatedFileHash = hash.data();
+                wci.cbCalculatedFileHash = hashLen;
+                // The admin context carries the SHA-256 algorithm, so WinVerifyTrust
+                // hashes the member the same way the catalog did. Without it the
+                // verify defaults to SHA-1 and fails with TRUST_E_NOSIGNATURE.
+                wci.hCatAdmin = m_admin;
+
+                WINTRUST_DATA wd{};
+                wd.dwUnionChoice = WTD_CHOICE_CATALOG;
+                wd.pCatalog = &wci;
+                ok = RunVerify(wd, signer);
+            }
+            static_cast<void>(::CryptCATAdminReleaseCatalogContext(m_admin, cat, 0));
+            return ok;
         }
-        else if (VerifyCatalog(path, out.signer))
-        {
-            out.state = SigState::Verified;
-        }
-        else
-        {
-            out.state = SigState::NotVerified;
-        }
-        return out;
+    };
+
+    // A one-off verify on the calling thread (Verify Image).
+    [[nodiscard]] inline Info Query(const std::wstring& path)
+    {
+        Verifier v;
+        return v.Query(path);
     }
 } // namespace ar::sig
