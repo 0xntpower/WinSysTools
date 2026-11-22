@@ -49,6 +49,9 @@ analysis/*.png
 # ---- local elevated-launcher infra (not part of the project) ----
 .tools/
 
+# ---- review session output ----
+.full-review/
+
 # ---- scratch ----
 *.tmp
 *.bak
