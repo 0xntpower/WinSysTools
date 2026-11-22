@@ -2,6 +2,8 @@
 // and attachment walk. See MapiScanner.h for the contract.
 #include "MapiScanner.h"
 #include "MapiMin.h"
+#include <cwchar>
+#include <cwctype>
 #include <string>
 
 namespace
@@ -592,11 +594,58 @@ namespace
         }
     };
 
-    std::wstring uniquePath(const std::wstring& folder, const std::wstring& name)
+    // How many " (n)" variants to try before giving up on one attachment.
+    constexpr int kMaxNameTries = 1000;
+
+    // The attachment name comes from the sender. Reduce it to one file name inside
+    // the chosen folder: no path part, no drive or stream colon, no characters
+    // Windows rejects, no trailing dots or spaces, and no bare device name.
+    std::wstring safeLeaf(std::wstring name)
+    {
+        const size_t cut = name.find_last_of(L"\\/");
+        if (cut != std::wstring::npos) name.erase(0, cut + 1);
+        for (wchar_t& c : name)
+        {
+            if (c < 32 || std::wcschr(L"<>:\"|?*", c)) c = L'_';
+        }
+        while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
+        if (name.empty()) return L"attachment";
+
+        std::wstring stem = name.substr(0, name.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+        for (wchar_t& c : stem) c = static_cast<wchar_t>(::towupper(c));
+        static const wchar_t* const kDevices[] = {
+            L"CON", L"PRN", L"AUX", L"NUL", L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7",
+            L"COM8", L"COM9", L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9",
+        };
+        for (const wchar_t* d : kDevices)
+        {
+            if (stem == d) return L"_" + name;
+        }
+        return name;
+    }
+
+    // Create a new file for the attachment in folder, never replacing an existing
+    // one. A taken name gets " (2)", " (3)" and so on before the extension. Returns
+    // INVALID_HANDLE_VALUE when no name could be created.
+    HANDLE createUnique(const std::wstring& folder, const std::wstring& name, std::wstring& pathOut)
     {
         std::wstring base = folder;
         if (!base.empty() && base.back() != L'\\') base += L'\\';
-        return base + (name.empty() ? std::wstring(L"attachment") : name);
+        const std::wstring leaf = safeLeaf(name);
+        const size_t dot = leaf.find_last_of(L'.');
+        const bool hasExt = dot != std::wstring::npos && dot != 0;
+        const std::wstring stem = hasExt ? leaf.substr(0, dot) : leaf;
+        const std::wstring ext = hasExt ? leaf.substr(dot) : std::wstring();
+        for (int n = 1; n <= kMaxNameTries; ++n)
+        {
+            pathOut = base + (n == 1 ? leaf : stem + L" (" + std::to_wstring(n) + L")" + ext);
+            HANDLE h = ::CreateFileW(pathOut.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) return h;
+            if (::GetLastError() != ERROR_FILE_EXISTS) break;
+        }
+        return INVALID_HANDLE_VALUE;
     }
 }
 
@@ -627,15 +676,20 @@ AttachOpResult SaveAttachments(const std::vector<AttachRecord>& recs, const std:
             if (SUCCEEDED(attach->GetProps(tags.p(), 0, &cValues, &props)) && props &&
                 props[0].ulPropTag == PR_ATTACH_DATA_BIN)
             {
-                std::wstring path = uniquePath(folder, rec.cells[0]);
-                HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+                std::wstring path;
+                HANDLE h = createUnique(folder, rec.cells[0], path);
                 if (h != INVALID_HANDLE_VALUE)
                 {
                     DWORD written = 0;
-                    ::WriteFile(h, props[0].Value.bin.lpb, props[0].Value.bin.cb, &written, nullptr);
+                    const bool wrote = ::WriteFile(h, props[0].Value.bin.lpb, props[0].Value.bin.cb, &written, nullptr) &&
+                                       written == props[0].Value.bin.cb;
                     ::CloseHandle(h);
-                    ++res.saved;
+                    if (wrote) ++res.saved;
+                    else
+                    {
+                        ::DeleteFileW(path.c_str()); // no partial file left behind
+                        ++res.failed;
+                    }
                 }
                 else ++res.failed;
             }

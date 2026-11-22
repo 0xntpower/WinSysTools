@@ -258,6 +258,12 @@ This supersedes the earlier Deviations note that the config used a clean INI rat
 the original's exact blob structure. The section, the Columns blob and the WinPos blob now
 match the original byte format.
 
+## Attachment save hardened (2026-11-22)
+
+Deliberate deviation for safety. Saved attachments were written to `folder + name` with `CREATE_ALWAYS`, where the name comes from the message sender. A name such as `..\..\AppData\...\Startup\x.bat` escaped the chosen folder, `x.txt:stream` wrote an alternate data stream, and an existing file was replaced without asking. `safeLeaf` now reduces the name to one file name: the path part is dropped, `<>:"|?*` and control characters become `_`, trailing dots and spaces are trimmed, and bare device names such as `CON` get a leading `_`. `createUnique` opens it with `CREATE_NEW` and adds ` (2)`, ` (3)` and so on when the name is taken. A failed or short `WriteFile` now counts as failed and the partial file is deleted.
+
+Validated with a harness that compiles `MapiScanner.cpp` and runs 14 hostile names plus a three-way duplicate, all as expected. The MAPI save path itself was not run end to end, because the review machine has no Outlook profile.
+
 ## Runtime DLL search restricted (2026-11-22)
 
 `wWinMain` now calls `HardenDllSearch()` from `common/DllSearch.h` first, so the bare-name `mapi32.dll` load searches System32 only, never the exe folder, the current directory or PATH. No visible change on a normal system.
