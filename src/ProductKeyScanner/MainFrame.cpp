@@ -4,7 +4,7 @@
 // are unchanged: the worker-thread scan over EnumerateProductKeys(), the owner-data
 // ListView feed, the sort, the clipboard and save commands, the HTML report, the
 // find dialog, the config load and save, and the toolbar-light fix (PinToolbarLight
-// after the toolbar is made, OnEraseBkgnd filling the frame with button-face).
+// after the toolbar is made, LightToolbarFrame filling the frame with button-face).
 #include "MainFrame.h"
 
 #include "ProductKey.h"
@@ -14,6 +14,10 @@
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
 #include "../common/CfgIni.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "../common/WorkerPost.h"
 
 #include <algorithm>
 #include <memory>
@@ -33,7 +37,7 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
 {
     if (pMsg->message == WM_KEYDOWN && pMsg->wParam == VK_ESCAPE && m_scanning.load())
     {
-        m_stop.store(true);
+        m_scan.request_stop();
         return TRUE;
     }
     if (m_hAccel && ::TranslateAcceleratorW(m_hWnd, m_hAccel, pMsg))
@@ -45,11 +49,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
         return TRUE;
     }
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
-}
-
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
 }
 
 // ---- creation -----------------------------------------------------------
@@ -169,43 +168,54 @@ void CMainFrame::ApplyFont()
 }
 
 // ---- scanning (worker thread) ------------------------------------------
-DWORD WINAPI CMainFrame::ScanProc(LPVOID p)
-{
-    auto* arg = static_cast<ScanArg*>(p);
-    auto* result = new std::vector<ProductKeyRecord>(EnumerateProductKeys(arg->opts, &arg->self->m_stop));
-    ::PostMessageW(arg->self->m_hWnd, WM_APP_SCANDONE, 0, reinterpret_cast<LPARAM>(result));
-    delete arg;
-    return 0;
-}
-
+// The worker hands its rows over through PostOwned (Q-M17): the rows are freed
+// here if the window is gone, never leaked. A stop request (Esc, Stop) ends the
+// walk early and the rows found so far are still shown, as before.
 void CMainFrame::StartScan()
 {
     if (m_scanning.load())
     {
         return;
     }
-    WaitThread();
+    StopScan();
     m_items.clear();
     m_list.SetItemCount(0);
     m_list.Invalidate();
-    m_stop.store(false);
     m_scanning.store(true);
     ::SetWindowTextW(m_hWndStatusBar, L"Loading...");
     ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-    auto* arg = new ScanArg{this, m_opts};
-    m_thread = ::CreateThread(nullptr, 0, ScanProc, arg, 0, nullptr);
-    if (!m_thread)
+    const ScanOptions opts = m_opts;
+    const HWND hwnd = m_hWnd;
+    m_scan = std::jthread(
+        [opts, hwnd](std::stop_token stop)
+        {
+            auto result = std::make_unique<std::vector<ProductKeyRecord>>(EnumerateProductKeys(opts, stop));
+            static_cast<void>(rews::PostOwned(hwnd, WM_APP_SCANDONE, 0, std::move(result)));
+        });
+}
+
+void CMainFrame::StopScan()
+{
+    m_scan.request_stop();
+    if (m_scan.joinable())
     {
-        delete arg;
-        m_scanning.store(false);
+        m_scan.join();
     }
+    rews::DrainPosted<std::vector<ProductKeyRecord>>(m_hWnd, WM_APP_SCANDONE);
 }
 
 LRESULT CMainFrame::OnScanDone(UINT, WPARAM, LPARAM lParam, BOOL&)
 {
-    std::unique_ptr<std::vector<ProductKeyRecord>> result(reinterpret_cast<std::vector<ProductKeyRecord>*>(lParam));
+    std::unique_ptr<std::vector<ProductKeyRecord>> result = rews::TakePosted<std::vector<ProductKeyRecord>>(lParam);
     m_scanning.store(false);
-    WaitThread();
+    if (m_scan.joinable())
+    {
+        m_scan.join();
+    }
+    if (!result)
+    {
+        return 0;
+    }
     m_items = std::move(*result);
     SortItems();
     m_list.SetItemCount(static_cast<int>(m_items.size()));
@@ -213,16 +223,6 @@ LRESULT CMainFrame::OnScanDone(UINT, WPARAM, LPARAM lParam, BOOL&)
     UpdateStatus();
     ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
     return 0;
-}
-
-void CMainFrame::WaitThread()
-{
-    if (m_thread)
-    {
-        ::WaitForSingleObject(m_thread, INFINITE);
-        ::CloseHandle(m_thread);
-        m_thread = nullptr;
-    }
 }
 
 // ---- sorting ------------------------------------------------------------
@@ -302,17 +302,11 @@ LRESULT CMainFrame::OnCustomDraw(int, LPNMHDR p, BOOL&)
 // ---- status -------------------------------------------------------------
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[128];
-    int sel = m_list.GetSelectedCount();
-    if (sel > 0)
-    {
-        wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-    }
-    else
-    {
-        wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-    }
-    ::SetWindowTextW(m_hWndStatusBar, buf);
+    const int count = static_cast<int>(m_items.size());
+    const int sel = m_list.GetSelectedCount();
+    const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                      : rews::FormatW(L"%d item(s)", count);
+    ::SetWindowTextW(m_hWndStatusBar, text.c_str());
 }
 
 // ---- selection helpers --------------------------------------------------
@@ -355,7 +349,7 @@ LRESULT CMainFrame::OnStop(WORD, WORD, HWND, BOOL&)
 {
     if (m_scanning.load())
     {
-        m_stop.store(true);
+        m_scan.request_stop();
     }
     return 0;
 }
@@ -460,7 +454,8 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    CopyToClipboard(BuildReport(sel, m_visible, ExportFormat::Tab, {m_addHeader}));
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_visible, ExportFormat::Tab, {m_addHeader}),
+                                                rews::Privacy::Secret));
     return 0;
 }
 
@@ -474,7 +469,7 @@ LRESULT CMainFrame::OnCopyKey(WORD, WORD, HWND, BOOL&)
     }
     if (!text.empty())
     {
-        CopyToClipboard(text);
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, text, rews::Privacy::Secret));
     }
     return 0;
 }
@@ -505,7 +500,7 @@ LRESULT CMainFrame::OnSave(WORD, WORD, HWND, BOOL&)
         ExportFormat::Text,         ExportFormat::Tab, ExportFormat::Json, ExportFormat::HtmlHorizontal,
         ExportFormat::HtmlVertical, ExportFormat::Xml, ExportFormat::Csv};
     ExportFormat fmt = byIndex[std::min<DWORD>(m_saveFilterIndex - 1, 6)];
-    WriteReport(dlg.m_szFileName, sel, m_visible, fmt, {m_addHeader});
+    static_cast<void>(WriteReport(dlg.m_szFileName, sel, m_visible, fmt, {m_addHeader}));
     return 0;
 }
 
@@ -526,11 +521,20 @@ LRESULT CMainFrame::OnHtmlSel(WORD, WORD, HWND, BOOL&)
 }
 void CMainFrame::ShowHtmlReport(const std::vector<ProductKeyRecord>& items)
 {
-    wchar_t dir[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    std::wstring html = std::wstring(dir) + L"report.html";
-    WriteReport(html, items, m_visible, ExportFormat::HtmlHorizontal, {m_addHeader});
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // The original writes %TEMP%\report.html. The name stays, the file is created
+    // link-safe (S-M7) and deleted when the tool exits (S-M20).
+    auto report = rews::CreateTempReportNamed(L"report.html");
+    if (!report)
+    {
+        return;
+    }
+    const bool written = rews::WriteAll(report->file.get(), EncodeReport(items, m_visible, ExportFormat::HtmlHorizontal, {m_addHeader}));
+    report->file.reset();
+    m_reports.Add(report->path);
+    if (written)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 LRESULT CMainFrame::OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -579,8 +583,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
-    m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    // WTL's find dialog deletes itself when its window goes, so ownership passes
+    // to the window only once Create has made it.
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0;
+    }
+    m_pFind = dlg.release();
     return 0;
 }
 LRESULT CMainFrame::OnFindReplace(UINT, WPARAM, LPARAM lParam, BOOL&)
@@ -645,23 +655,6 @@ LRESULT CMainFrame::OnRClick(int, LPNMHDR, BOOL&)
     ::TrackPopupMenu(sub, TPM_LEFTALIGN, pt.x, pt.y, 0, m_hWnd, nullptr);
     ::DestroyMenu(menu);
     return 0;
-}
-
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
 }
 
 // ---- config -------------------------------------------------------------
@@ -785,8 +778,8 @@ void CMainFrame::SaveConfig()
 
 void CMainFrame::OnDestroy()
 {
-    m_stop.store(true);
-    WaitThread();
+    StopScan();
+    static_cast<void>(m_reports.DeleteAll());
     SaveConfig();
     if (m_font)
     {

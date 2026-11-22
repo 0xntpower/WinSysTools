@@ -92,7 +92,7 @@ namespace
                 std::vector<int> cols;
                 for (int c = 0; c < kColumnCount; ++c) cols.push_back(c);
                 ScanOptions opts;  // current system, WMI + BIOS on
-                WriteReport(file, EnumerateProductKeys(opts), cols, fmt);
+                static_cast<void>(WriteReport(file, EnumerateProductKeys(opts), cols, fmt));
                 return true;
             }
         }
@@ -119,7 +119,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
 
     PinToLightMode(); // keep controls light, matching the original on a dark-mode system
 
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES };
     ::InitCommonControlsEx(&icc);
 

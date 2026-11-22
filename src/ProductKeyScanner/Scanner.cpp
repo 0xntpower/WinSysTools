@@ -1,10 +1,11 @@
 // Scanner.cpp -- registry / WMI / BIOS product-key collection.
 #include "Scanner.h"
 #include "Decoder.h"
-#include "RegKey.h"
+#include "../common/ComInit.h"
+#include "../common/RegKey.h"
+#include <atlbase.h>
 #include <windows.h>
 #include <wbemidl.h>
-#include <comdef.h>
 #include <string>
 
 #pragma comment(lib, "wbemuuid.lib")
@@ -28,10 +29,10 @@ namespace
         return false;
     }
 
-    std::wstring firstNonEmpty(const RegKey& k, std::initializer_list<const wchar_t*> names)
+    std::wstring firstNonEmpty(const rews::RegKey& k, std::initializer_list<const wchar_t*> names)
     {
         for (const wchar_t* n : names)
-            if (auto v = k.queryString(n); v && !v->empty())
+            if (auto v = k.queryString(n, rews::ExpandSz::Keep); v && !v->empty())
                 return *v;
         return {};
     }
@@ -78,7 +79,7 @@ namespace
 
     // Read DigitalProductId / DigitalProductId4 at one key and, on a successful
     // decode, append a row. Mirrors sub_14000FE18.
-    void tryValue(const RegKey& k, const std::wstring& displayPath,
+    void tryValue(const rews::RegKey& k, const std::wstring& displayPath,
                   const wchar_t* valueName, std::vector<ProductKeyRecord>& out)
     {
         auto blob = k.queryBinary(valueName);
@@ -99,46 +100,58 @@ namespace
         out.push_back(std::move(rec));
     }
 
-    void walk(RegKey& node, const std::wstring& displayPath, int depth,
-              std::vector<ProductKeyRecord>& out, std::atomic<bool>* stop)
+    // How many values a key holds, so the walk only asks a key with values for
+    // DigitalProductId and DigitalProductId4 (N-L5). An error reads as "has values".
+    DWORD valueCount(const rews::RegKey& k)
+    {
+        DWORD values = 0;
+        if (::RegQueryInfoKeyW(k.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values,
+                               nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+            return 1;
+        return values;
+    }
+
+    void walk(rews::RegKey& node, const std::wstring& displayPath, int depth,
+              std::vector<ProductKeyRecord>& out, rews::CancelToken stop)
     {
         if (depth > 0x20) return;                         // sub_1400100E4 depth cap
-        if (stop && stop->load()) return;
+        if (stop.stop_requested()) return;
         if (isSkipped(displayPath)) return;
 
-        tryValue(node, displayPath, L"DigitalProductId", out);
-        tryValue(node, displayPath, L"DigitalProductId4", out);
+        if (valueCount(node) != 0)
+        {
+            tryValue(node, displayPath, L"DigitalProductId", out);
+            tryValue(node, displayPath, L"DigitalProductId4", out);
+        }
 
         for (const auto& sub : node.subKeys())
         {
-            if (stop && stop->load()) return;
-            RegKey child;
+            if (stop.stop_requested()) return;
+            rews::RegKey child;
             if (child.open(node.get(), sub))
                 walk(child, displayPath + L"\\" + sub, depth + 1, out, stop);
         }
     }
 
-    void scanRegistryLive(std::vector<ProductKeyRecord>& out, std::atomic<bool>* stop)
+    void scanRegistryLive(std::vector<ProductKeyRecord>& out, rews::CancelToken stop)
     {
-        RegKey sw;
+        rews::RegKey sw;
         if (sw.open(HKEY_LOCAL_MACHINE, L"Software", KEY_READ | KEY_WOW64_64KEY))
             walk(sw, L"Software", 0, out, stop);
     }
 
     void scanRegistryHive(const std::wstring& hivePath, std::vector<ProductKeyRecord>& out,
-                          std::atomic<bool>* stop)
+                          rews::CancelToken stop)
     {
         HKEY loaded = nullptr;
         // RegLoadAppKey mounts a hive file without SeRestore privilege (Win7+).
         if (::RegLoadAppKeyW(hivePath.c_str(), &loaded, KEY_READ, 0, 0) != ERROR_SUCCESS)
             return;
-        RegKey root;
         // Walk from a "Software" virtual prefix so the skip paths and the Registry
-        // Key column match the live-scan shape. Opening the loaded root with an
-        // empty subkey yields an owned duplicate handle for the RAII wrapper.
-        if (root.open(loaded, L"", KEY_READ))
-            walk(root, L"Software", 0, out, stop);
-        ::RegCloseKey(loaded);
+        // Key column match the live-scan shape. The RAII wrapper owns the handle.
+        rews::RegKey root;
+        root.adopt(loaded);
+        walk(root, L"Software", 0, out, stop);
     }
 
     // ---- WMI (sub_140010AAC) -------------------------------------------------
@@ -149,17 +162,19 @@ namespace
     }
 
     void queryWmiClass(IWbemServices* svc, const wchar_t* query, bool licensingService,
-                       std::vector<ProductKeyRecord>& out, std::atomic<bool>* stop)
+                       std::vector<ProductKeyRecord>& out, rews::CancelToken stop)
     {
-        IEnumWbemClassObject* en = nullptr;
-        if (FAILED(svc->ExecQuery(_bstr_t(L"WQL"), _bstr_t(query),
+        CComPtr<IEnumWbemClassObject> en;
+        if (FAILED(svc->ExecQuery(CComBSTR(L"WQL"), CComBSTR(query),
                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) || !en)
             return;
 
-        IWbemClassObject* obj = nullptr;
-        ULONG got = 0;
-        while (!(stop && stop->load()) && en->Next(WBEM_INFINITE, 1, &obj, &got) == S_OK && got)
+        for (;;)
         {
+            CComPtr<IWbemClassObject> obj;
+            ULONG got = 0;
+            if (stop.stop_requested() || en->Next(WBEM_INFINITE, 1, &obj, &got) != S_OK || !got || !obj)
+                break;
             auto get = [&](const wchar_t* prop) -> std::wstring {
                 VARIANT v; VariantInit(&v);
                 std::wstring r;
@@ -191,34 +206,27 @@ namespace
             }
             if (!rec.productKey.empty())
                 out.push_back(std::move(rec));
-            obj->Release();
-            obj = nullptr;
         }
-        if (obj) obj->Release();
-        en->Release();
     }
 
-    void scanWmi(std::vector<ProductKeyRecord>& out, std::atomic<bool>* stop)
+    void scanWmi(std::vector<ProductKeyRecord>& out, rews::CancelToken stop)
     {
-        IWbemLocator* loc = nullptr;
-        if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
-                IID_IWbemLocator, reinterpret_cast<void**>(&loc))) || !loc)
+        CComPtr<IWbemLocator> loc;
+        if (FAILED(loc.CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER)) || !loc)
             return;
-        IWbemServices* svc = nullptr;
-        if (SUCCEEDED(loc->ConnectServer(_bstr_t(L"ROOT\\CIMV2"), nullptr, nullptr, nullptr,
-                0, nullptr, nullptr, &svc)) && svc)
-        {
-            CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
-                RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
-            queryWmiClass(svc,
-                L"SELECT * FROM SoftwareLicensingProduct WHERE PartialProductKey IS NOT NULL",
-                false, out, stop);
-            queryWmiClass(svc,
-                L"SELECT * FROM SoftwareLicensingService WHERE OA3xOriginalProductKey IS NOT NULL",
-                true, out, stop);
-            svc->Release();
-        }
-        loc->Release();
+        CComPtr<IWbemServices> svc;
+        if (FAILED(loc->ConnectServer(CComBSTR(L"ROOT\\CIMV2"), nullptr, nullptr, nullptr,
+                0, nullptr, nullptr, &svc)) || !svc)
+            return;
+        // A failed blanket leaves the default security, as before.
+        static_cast<void>(::CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+            RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE));
+        queryWmiClass(svc,
+            L"SELECT * FROM SoftwareLicensingProduct WHERE PartialProductKey IS NOT NULL",
+            false, out, stop);
+        queryWmiClass(svc,
+            L"SELECT * FROM SoftwareLicensingService WHERE OA3xOriginalProductKey IS NOT NULL",
+            true, out, stop);
     }
 
     // ---- BIOS: ACPI MSDM firmware table -------------------------------------
@@ -253,7 +261,7 @@ namespace
     }
 }
 
-std::vector<ProductKeyRecord> EnumerateProductKeys(const ScanOptions& opts, std::atomic<bool>* stop)
+std::vector<ProductKeyRecord> EnumerateProductKeys(const ScanOptions& opts, rews::CancelToken stop)
 {
     std::vector<ProductKeyRecord> out;
 
@@ -266,13 +274,11 @@ std::vector<ProductKeyRecord> EnumerateProductKeys(const ScanOptions& opts, std:
 
     scanRegistryLive(out, stop);
 
-    const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-    if (opts.useWMI && !(stop && stop->load()))
+    const rews::ComInit com(COINIT_MULTITHREADED);
+    if (opts.useWMI && !stop.stop_requested())
         scanWmi(out, stop);
-    if (opts.useBIOS && !(stop && stop->load()))
+    if (opts.useBIOS && !stop.stop_requested())
         scanBios(out);
-    if (comReady)
-        CoUninitialize();
 
     return out;
 }

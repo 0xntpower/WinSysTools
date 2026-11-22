@@ -21,13 +21,15 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <thread>
 #include "resource.h"
 #include "../common/UiUtil.h"
 #include "../common/CfgIni.h"
+#include "../common/FileOut.h"
+#include "../common/LightToolbarFrame.h"
 #include "ProductKey.h"
 #include "Columns.h"
 #include "Export.h"
-#include "RegKey.h"
 #include "Dialogs.h"
 #include "Scanner.h"
 
@@ -38,7 +40,9 @@ constexpr UINT WM_APP_SCANDONE = WM_APP + 1;
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"ProductKeyScanner", IDR_MAIN_MENU)
@@ -63,19 +67,19 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     HFONT m_font = nullptr;
     LOGFONTW m_logFont{};
     bool m_haveFont = false;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr; // owned by its window, it deletes itself
+    rews::TempReportList m_reports;        // the HTML report, deleted at exit (S-M20)
     UINT m_findMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
 
-    std::atomic<bool> m_stop{false};
     std::atomic<bool> m_scanning{false};
-    HANDLE m_thread = nullptr;
+    std::jthread m_scan; // the scan worker, stopped by Esc, Stop and OnDestroy
 
     CMainFrame();
 
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MESSAGE_HANDLER(WM_APP_SCANDONE, OnScanDone)
@@ -111,7 +115,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     COMMAND_ID_HANDLER(ID_FILE_EXIT, OnExit)
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-    LRESULT OnEraseBkgnd(CDCHandle dc);
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
@@ -124,16 +127,9 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void ApplyFont();
 
     // ---- scanning (worker thread) --------------------------------------
-    struct ScanArg
-    {
-        CMainFrame* self;
-        ScanOptions opts;
-    };
-
-    static DWORD WINAPI ScanProc(LPVOID p);
     void StartScan();
     LRESULT OnScanDone(UINT, WPARAM, LPARAM lParam, BOOL&);
-    void WaitThread();
+    void StopScan();
 
     // ---- sorting --------------------------------------------------------
     void SortItems();
@@ -180,7 +176,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void FindNext(const std::wstring& needle, bool down);
     LRESULT OnDblClk(int, LPNMHDR, BOOL&);
     LRESULT OnRClick(int, LPNMHDR, BOOL&);
-    void CopyToClipboard(const std::wstring& text);
 
     // ---- config ---------------------------------------------------------
     void SetCfgPath(const std::wstring& arg);

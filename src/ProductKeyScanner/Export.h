@@ -28,7 +28,13 @@ std::wstring BuildReport(const std::vector<ProductKeyRecord>& items,
                          ExportFormat format,
                          const ExportOptions& opts = {});
 
-bool WriteReport(const std::wstring& path,
+// The report bytes as written: a UTF-8 BOM, then the text as UTF-8.
+[[nodiscard]] std::string EncodeReport(const std::vector<ProductKeyRecord>& items,
+                                       const std::vector<int>& columns,
+                                       ExportFormat format,
+                                       const ExportOptions& opts = {});
+
+[[nodiscard]] bool WriteReport(const std::wstring& path,
                  const std::vector<ProductKeyRecord>& items,
                  const std::vector<int>& columns,
                  ExportFormat format,

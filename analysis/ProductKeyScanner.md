@@ -61,7 +61,10 @@ The ACPI **MSDM** firmware table via a dynamically resolved `GetSystemFirmwareTa
 Display order 0..6 -- **Product ID, Product Key, Product Name, Scan Type, Registry Key,
 Registry Value, Modified Time**. Scan Type values -- Registry (621), BIOS (622), WMI (623).
 
-## Config -- `HKCU\Software\NirSoft\ProductKeyScanner`
+## Config -- value names (storage superseded)
+
+**Superseded 2026-11-22.** This section first named the store `HKCU\Software\NirSoft\ProductKeyScanner`. The "Fidelity and HRC pass (2026-11-17)" below found the store is `ProductKeyScanner.cfg` next to the exe. The value names still hold.
+
 `MarkOddEvenRows`, `ShowGridLines` (default 1), `SaveFilterIndex`, `ShowInfoTip`,
 `AddExportHeaderLine`, `DataSource` (0 current system, 1 external hive), `SoftwareHivePath`,
 `UseBIOS`, `UseWMI`, `MainFont` (LOGFONT), `WinPos` (WINDOWPLACEMENT), `Sort`, `Columns`.
@@ -110,12 +113,12 @@ thread owns its own COM apartment instead of touching the UI thread's.
   the recreation's `/stext` against the original's populated GUI grid. Both produce the same
   ten rows with identical Product Keys, Product IDs, Scan Types, Registry Keys, Registry
   Values and Modified Times. Representative keys on this machine:
-  `NRG8B-VKK3Q-CXVCJ-9G2XF-6Q84J` (Windows 10 Pro for Workstations),
-  `XGVPP-NMH47-7TTHJ-W3FW7-8HV2C` (DefaultProductKey), and the WMI masked keys ending
-  `6Q84J` and `XQBR2`.
+  `NRG8B-VKK3Q-CXVCJ-9G2XF-6Q84J` (Windows 10 Pro for Workstations), which is Microsoft's published
+  KMS client setup key for that edition, and a WMI masked key ending `6Q84J`, the last
+  group of that key. (Edited 2026-11-22: a key read from this machine's DefaultProductKey value and a second masked tail were removed. Neither is on Microsoft's published generic key list.)
 - **GUI** -- launches with no crash, scans, populates all seven columns with per-row key
-  icons and grid lines. Screenshot `analysis/productkeyscanner-gui.png` (recreation),
-  `analysis/productkeyscanner-orig-gui.png` (original, for side-by-side).
+  icons and grid lines. The screenshots this line cited are no longer kept. The measured
+  values that stand in for them are in the 2026-11-22 pass below (frame 1920 by 1023, toolbar empty area 240,240,240).
 
 ### Deviations (all deliberate, noted)
 - `/stext` and the other `/s*` export switches plus `/selftest` are added (the original has
@@ -164,7 +167,7 @@ is a 44-byte WINDOWPLACEMENT in `2C 00 00 00 ...` hex, and no registry key is cr
 
 **Code motion -- MainFrame.h to MainFrame.cpp.** The `CMainFrame` method bodies moved
 out of `MainFrame.h` into a new `MainFrame.cpp`, following the WinObj template
-(commit 4a3adc0). The header now carries only the class shape -- members, the
+(the WinObj split in commit 47e1349). The header now carries only the class shape -- members, the
 `DECLARE_FRAME_WND_CLASS` macro, the message map, the nested `ScanArg` type, the two
 `constexpr` roots, and the method declarations. Every body moved verbatim in the same
 order, with `override` and `static` dropped on the out-of-line definitions and kept on
@@ -191,3 +194,70 @@ and is identical by construction, since OnCreate and the entry CreateEx call wer
 modified. No product key was captured, logged, or shown. The decoder was not re-run on
 real data -- this is code motion only and the known-vector round-trip from the original
 validation stands.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line and moved the
+registry root to `HKCU\Software\0xntpower\<Tool>`. HTML rows in the validation tables above
+predate that commit and no longer match byte for byte. The text, tab, tabular, comma and
+XML formats are unaffected. ProductKeyScanner keeps its settings in `ProductKeyScanner.cfg`,
+the registry root is only the one `/deleteregkey` removes.
+
+## Review fix pass (2026-11-22)
+
+Rows from `.full-review\fix-index.md` (G4). The tool was never run against this machine's
+data in this pass: its scan reads real product keys. Everything below rests on the unit
+tests, the build and a window measurement taken while the startup Scan Options dialog was
+up, before any scan.
+
+Decoder (T-C1, B-H2, B-M2, F0c-4). The blob dispatch reads its region through
+`rews::ByteReader`, the Windows 8 merge is a `std::string` insert instead of `strcat`, and
+the dispatch offset starts initialised. `tests\ProductKeyScannerTests` checks the decoder
+against an encoder written from the public base-24 description, run the other way: the two
+self-test vectors, Microsoft's published KMS client setup key for Windows 10/11 Pro for
+Workstations through a DigitalProductId4 blob (region at 808), a DigitalProductId blob (52)
+and the bare 16-byte form (0), 3,000 random classic keys and 3,000 random Windows 8 keys,
+every rejected size around the dispatch boundaries, and every blob size from 0 to 0x400 on a
+guarded buffer. Keys are generated at run time, so no key literal outside
+`tests\allowed-keys.sha256` is in the tree.
+
+Scanner (N-L5, B-L2, B-L8, Q-M17, A-H1). The walk asks `RegQueryInfoKeyW` for the value count
+and skips both value reads on a key with none, which is most of HKLM\SOFTWARE. WMI uses
+`CComPtr` and `CComBSTR` (no raw `Release` and no `_bstr_t`), COM is held by `rews::ComInit`.
+The scan runs on a `std::jthread` whose stop token Esc and Stop request, and the rows come
+back through `PostOwned`, so they are freed if the window is gone. The shared `rews::RegKey`
+(`ExpandSz::Keep`) replaces the local copy, which is deleted, and `LightToolbarFrame` carries
+the erase handler.
+
+Not moved: the Column Settings dialog. This tool's template 1096 has Select All and
+Deselect All buttons, which `CColumnsDlgT` does not handle (request `requests\G4.md` R2).
+
+Deliberate deviations, recorded here:
+
+- The HTML report from View > HTML Report keeps the original's fixed name
+  `%TEMP%\report.html`, is created link-safe (an earlier file or a link at that name is
+  removed first) and is deleted when the tool exits (S-M7, S-M20).
+- Copy and Copy Product Key keep the text out of clipboard history and cloud clipboard
+  (S-L34).
+- `/sjson` escapes every C0 control character as `\u00XX`. Before, only tab, CR and LF were
+  escaped and any other control character made the file invalid JSON.
+- `/sxml` drops C0 control characters other than tab, CR and LF (S-L10).
+- A `/stext` line longer than 1,024 characters is now written whole (B-M3, `FormatW`).
+- The obsolete `InitCommonControls` call is gone (B-L5). `InitCommonControlsEx` remains.
+
+Not fixed: T-M9, a config written by the original. The original writes its config when its
+window closes, after a scan of this machine's keys or a cancelled Scan Options dialog, which
+needs a GUI driver on the hidden desktop or the WinLab VM.
+
+Validation:
+
+- `tests\ProductKeyScannerTests` (Debug, Release, Asan, Analyze x64): the decoder checks
+  above, the hostile sentinel set through both HTML formats, the XML (strict parse) and the
+  JSON (strict parse, C0 escapes), the CSV header option, a 3,000-character text line, and
+  the write path.
+- Window, config cleared, on the hidden desktop with the startup Scan Options dialog up (no
+  scan): original and rebuild both 1920 by 1023 from CW_USEDEFAULT, toolbar empty area
+  240,240,240 in dark mode. The original's toolbar reports nine buttons (separators
+  included), the rebuild's six. Not changed in this pass.
+- Build: Debug and Release x64, no warnings, `RewsCrtDeprecated` removed, hardening clean,
+  `/selftest` exit 0 in both.

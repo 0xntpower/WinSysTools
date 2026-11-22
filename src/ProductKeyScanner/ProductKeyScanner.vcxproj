@@ -11,7 +11,6 @@
     <RootNamespace>ProductKeyScanner</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>ProductKeyScanner</ProjectName>
-    <RewsCrtDeprecated>true</RewsCrtDeprecated>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
@@ -71,7 +70,6 @@
     <ClInclude Include="Decoder.h" />
     <ClInclude Include="Scanner.h" />
     <ClInclude Include="Export.h" />
-    <ClInclude Include="RegKey.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

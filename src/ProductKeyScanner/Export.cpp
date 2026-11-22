@@ -1,6 +1,9 @@
 // Export.cpp -- report builders for the seven ProductKeyScanner save formats.
 #include "Export.h"
 #include "Columns.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
 #include <windows.h>
 #include <fstream>
 #include <algorithm>
@@ -11,20 +14,7 @@ namespace
 
     std::wstring htmlEscape(const std::wstring& s)
     {
-        std::wstring out;
-        out.reserve(s.size());
-        for (wchar_t c : s)
-        {
-            switch (c)
-            {
-            case L'&': out += L"&amp;";  break;
-            case L'<': out += L"&lt;";   break;
-            case L'>': out += L"&gt;";   break;
-            case L'"': out += L"&quot;"; break;
-            default:   out += c;         break;
-            }
-        }
-        return out;
+        return rews::EscapeHtml(s, rews::Quotes::Escape);
     }
 
     std::wstring jsonEscape(const std::wstring& s)
@@ -39,7 +29,11 @@ namespace
             case L'\n': out += L"\\n";  break;
             case L'\r': out += L"\\r";  break;
             case L'\t': out += L"\\t";  break;
-            default:    out += c;       break;
+            default:
+                // Any other control character is \u escaped, as JSON requires.
+                if (c < 0x20) out += rews::FormatW(L"\\u%04X", static_cast<unsigned>(c));
+                else          out += c;
+                break;
             }
         }
         return out;
@@ -48,11 +42,7 @@ namespace
     // CSV field quoting: wrap in quotes when the value holds a comma, quote or newline.
     std::wstring csvField(const std::wstring& s)
     {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos) return s;
-        std::wstring out = L"\"";
-        for (wchar_t c : s) { if (c == L'"') out += L'"'; out += c; }
-        out += L"\"";
-        return out;
+        return rews::CsvField(s);
     }
 
     // The XML/JSON element names: lowercased title with spaces turned into
@@ -67,11 +57,7 @@ namespace
 
     std::string toUtf8(const std::wstring& w)
     {
-        if (w.empty()) return {};
-        int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
-        return out;
+        return rews::ToAnsi(w, CP_UTF8, rews::AnsiMapping::BestFit);
     }
 
     void htmlHeader(std::wstring& out)
@@ -109,9 +95,7 @@ std::wstring BuildReport(const std::vector<ProductKeyRecord>& items,
         {
             for (int c : columns)
             {
-                wchar_t line[1024];
-                wsprintfW(line, L"%-18s: %s\r\n", kColumns[c].title, m.column(c).c_str());
-                out += line;
+                out += rews::FormatW(L"%-18s: %s\r\n", kColumns[c].title, m.column(c).c_str());
             }
             out += L"==================================================\r\n\r\n";
         }
@@ -191,7 +175,8 @@ std::wstring BuildReport(const std::vector<ProductKeyRecord>& items,
             for (int c : columns)
             {
                 std::wstring tag = tagName(kColumns[c].title);
-                out += L"<" + tag + L">" + htmlEscape(m.column(c)) + L"</" + tag + L">\r\n";
+                out += L"<" + tag + L">" + rews::EscapeXml(m.column(c), rews::Quotes::Escape, rews::Controls::DropC0) +
+                       L"</" + tag + L">\r\n";
             }
             out += L"</item>\r\n";
         }
@@ -221,6 +206,15 @@ std::wstring BuildReport(const std::vector<ProductKeyRecord>& items,
     return out;
 }
 
+std::string EncodeReport(const std::vector<ProductKeyRecord>& items,
+                         const std::vector<int>& columns,
+                         ExportFormat format,
+                         const ExportOptions& opts)
+{
+    // UTF-8 with a BOM, matching the UTF-8 XML declaration the original emits.
+    return std::string("\xEF\xBB\xBF", 3) + toUtf8(BuildReport(items, columns, format, opts));
+}
+
 bool WriteReport(const std::wstring& path,
                  const std::vector<ProductKeyRecord>& items,
                  const std::vector<int>& columns,
@@ -229,11 +223,9 @@ bool WriteReport(const std::wstring& path,
 {
     std::ofstream f(path, std::ios::binary);
     if (!f) return false;
-    // UTF-8 with a BOM, matching the UTF-8 XML declaration the original emits.
-    const unsigned char bom[] = { 0xEF, 0xBB, 0xBF };
-    f.write(reinterpret_cast<const char*>(bom), 3);
-    f << toUtf8(BuildReport(items, columns, format, opts));
-    return f.good();
+    const std::string bytes = EncodeReport(items, columns, format, opts);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return rews::FlushOk(f);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

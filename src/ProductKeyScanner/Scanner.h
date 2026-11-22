@@ -8,7 +8,7 @@
 #pragma once
 #include <string>
 #include <vector>
-#include <atomic>
+#include "../common/WorkerPost.h"
 #include "ProductKey.h"
 
 enum class ScanSource { CurrentSystem = 0, ExternalHive = 1 };
@@ -21,6 +21,7 @@ struct ScanOptions
     bool         useBIOS = true;   // UseBIOS
 };
 
-// Enumerate all product keys. `stop`, when non-null and set, cancels early (Esc).
-std::vector<ProductKeyRecord> EnumerateProductKeys(const ScanOptions& opts,
-                                                   std::atomic<bool>* stop = nullptr);
+// Enumerate all product keys. A stop request cancels early (Esc) and returns what
+// was found so far.
+[[nodiscard]] std::vector<ProductKeyRecord> EnumerateProductKeys(const ScanOptions& opts,
+                                                                 rews::CancelToken stop = {});
