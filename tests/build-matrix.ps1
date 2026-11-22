@@ -5,8 +5,9 @@
 # Project references and post-build events run as in a normal build.
 #
 # Projects under the same src\<Tool>\ folder build one after another, because
-# AdInsight builds AdInsightDll as a reference and embeds the copy it leaves in
-# src\AdInsight\res\. Folders build in parallel.
+# AdInsight builds AdInsightDll as a project reference and embeds the DLL that
+# build produced (staged in AdInsight's own intermediate folder), so a separate
+# AdInsightDll build at the same time would race it. Folders build in parallel.
 #
 # Fails (exit 1) on any error or warning in any configuration that is not on
 # the known-failure list, then runs check-hardening.ps1 over the outputs.
@@ -21,8 +22,6 @@ $repo = Split-Path $PSScriptRoot -Parent
 # Configurations that are known to fail, with the reason and the owning row.
 # A listed configuration that passes is reported so the entry can be removed.
 $knownFailures = @{
-    'PsKill|Debug|Win32'   = 'ProcessSnapshot.h static_asserts hold only the x64 layout (G7 row T-H4)'
-    'PsKill|Release|Win32' = 'ProcessSnapshot.h static_asserts hold only the x64 layout (G7 row T-H4)'
 }
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"

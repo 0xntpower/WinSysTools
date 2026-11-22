@@ -27,6 +27,11 @@
 // (each member line ends in a semicolon in real code). Def is the tool's column
 // table type, which needs title (const wchar_t*) and width (int) members.
 //
+// A dialog with Select All and Deselect All buttons (ProductKeyScanner,
+// TaskSchedulerView, SimpleWMIView, OutlookAttachView) adds kSelectAll and
+// kDeselectAll to the traits. They check or clear every row. A traits struct
+// without them, or with 0, has no such buttons.
+//
 // Construct it with the table, the default order (empty means every column in
 // table order, as ShadowCopyView and smsniff reset), and the current visible
 // indices and widths. After DoModal returns IDOK, read m_visible and m_widths.
@@ -45,6 +50,35 @@
 
 namespace rews
 {
+    namespace detail
+    {
+        template <class Ids>
+        [[nodiscard]] constexpr int SelectAllId() noexcept
+        {
+            if constexpr (requires { Ids::kSelectAll; })
+            {
+                return Ids::kSelectAll;
+            }
+            else
+            {
+                return 0;
+            }
+        }
+
+        template <class Ids>
+        [[nodiscard]] constexpr int DeselectAllId() noexcept
+        {
+            if constexpr (requires { Ids::kDeselectAll; })
+            {
+                return Ids::kDeselectAll;
+            }
+            else
+            {
+                return 0;
+            }
+        }
+    }
+
     template <class Ids, class Def>
     class CColumnsDlgT : public ATL::CDialogImpl<CColumnsDlgT<Ids, Def>>
     {
@@ -74,11 +108,48 @@ namespace rews
         COMMAND_ID_HANDLER(Ids::kShow, OnShow)
         COMMAND_ID_HANDLER(Ids::kHide, OnHide)
         COMMAND_ID_HANDLER(Ids::kDefault, OnDefault)
+        MESSAGE_HANDLER(WM_COMMAND, OnCheckAll)
         COMMAND_ID_HANDLER(IDOK, OnOK)
         COMMAND_ID_HANDLER(IDCANCEL, OnCancel)
         END_MSG_MAP()
 
       private:
+        static constexpr int kSelectAll = detail::SelectAllId<Ids>();
+        static constexpr int kDeselectAll = detail::DeselectAllId<Ids>();
+
+        // Select All and Deselect All, when the traits name them. Any other
+        // command falls through to the handlers after this one.
+        LRESULT OnCheckAll(UINT, WPARAM wParam, LPARAM, BOOL& bHandled)
+        {
+            const int id = LOWORD(wParam);
+            if constexpr (kSelectAll != 0)
+            {
+                if (id == kSelectAll)
+                {
+                    SetAllChecks(TRUE);
+                    return 0;
+                }
+            }
+            if constexpr (kDeselectAll != 0)
+            {
+                if (id == kDeselectAll)
+                {
+                    SetAllChecks(FALSE);
+                    return 0;
+                }
+            }
+            bHandled = FALSE;
+            return 0;
+        }
+
+        void SetAllChecks(BOOL checked)
+        {
+            for (int r = 0; r < m_list.GetItemCount(); ++r)
+            {
+                m_list.SetCheckState(r, checked);
+            }
+        }
+
         LRESULT OnInitDialog(UINT, WPARAM, LPARAM, BOOL&)
         {
             m_list.Attach(this->GetDlgItem(Ids::kList));

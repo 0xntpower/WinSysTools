@@ -15,9 +15,10 @@
 //
 // and the existing PinToolbarLight(tb) call from UiUtil.h after the toolbar is
 // created. A frame that already handles WM_ERASEBKGND itself keeps its handler
-// and does not chain this one. MIMEView needs neither (classic controls, no v6
-// manifest). Verify with the toolbar pixel check: the empty toolbar area reads
-// 240,240,240 on a dark-mode system.
+// and does not chain this one. MIMEView chains it too: without a v6 manifest the
+// flat toolbar is still transparent, and WTL's frame erase paints nothing while
+// a view exists. Verify with the toolbar pixel check: the empty toolbar area
+// reads 240,240,240 on a dark-mode system.
 #pragma once
 
 #include <atlbase.h>

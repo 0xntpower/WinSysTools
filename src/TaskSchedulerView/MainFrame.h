@@ -452,7 +452,7 @@ public:
 
     LRESULT OnChooseColumns(WORD, WORD, HWND, BOOL&)
     {
-        CColumnsDlg dlg(m_cfg.visibleColumns, m_cfg.columnWidths);
+        CColumnsDlg dlg(kColumns, kDefaultOrder, m_cfg.visibleColumns, m_cfg.columnWidths);
         if (dlg.DoModal(m_hWnd) == IDOK)
         {
             m_cfg.visibleColumns = dlg.m_visible;

@@ -405,9 +405,24 @@ namespace
         CHECK(SetRaw(h, L"bin8", REG_BINARY, bin8, sizeof(bin8)));
         CHECK(SetRaw(h, L"qw", REG_QWORD, &qw, sizeof(qw)));
         CHECK(SetRaw(h, nullptr, REG_SZ, sz, sizeof(sz)));
+        // Around the 256-character stack read (N-L6): terminated and unterminated
+        // values that just fit, just miss, and far exceed it.
+        for (const size_t len : {254u, 255u, 256u, 257u, 600u})
+        {
+            const std::wstring s(len, static_cast<wchar_t>(L'a' + len % 26));
+            CHECK(SetRaw(h, (L"t" + std::to_wstring(len)).c_str(), REG_SZ, s.c_str(),
+                         static_cast<DWORD>((len + 1) * sizeof(wchar_t))));
+            CHECK(SetRaw(h, (L"u" + std::to_wstring(len)).c_str(), REG_SZ, s.data(),
+                         static_cast<DWORD>(len * sizeof(wchar_t))));
+        }
+        const std::wstring longExpand = L"%SystemRoot%\\" + std::wstring(300, L'e');
+        CHECK(SetRaw(h, L"exLong", REG_EXPAND_SZ, longExpand.c_str(),
+                     static_cast<DWORD>((longExpand.size() + 1) * sizeof(wchar_t))));
 
         const wchar_t* const names[] = {L"sz",   L"ex",   L"exEmpty", L"emptyZeroBytes", L"nul", L"multi", L"unterminated",
-                                        L"oddBytes", L"dw", L"bin2", L"bin4", L"bin8", L"qw", L"", L"missing"};
+                                        L"oddBytes", L"dw", L"bin2", L"bin4", L"bin8", L"qw", L"", L"missing",
+                                        L"t254", L"t255", L"t256", L"t257", L"t600", L"u254", L"u255", L"u256",
+                                        L"u257", L"u600", L"exLong"};
         for (const wchar_t* n : names)
         {
             const bool odd = std::wstring_view(n) == L"oddBytes";
@@ -416,9 +431,12 @@ namespace
                 CHECK(k.queryString(n, rews::ExpandSz::Keep) == OldQueryString(h, n, false));
                 CHECK(k.queryString(n, rews::ExpandSz::Expand) == OldQueryString(h, n, true));
             }
+            CHECK(k.hasValue(n) == OldQueryString(h, n, false).has_value());
             CHECK(k.queryDword(n, rews::DwordFrom::Dword) == OldQueryDword(h, n, false));
             CHECK(k.queryDword(n, rews::DwordFrom::DwordOrBinary) == OldQueryDword(h, n, true));
         }
+        CHECK(k.queryString(L"u256", rews::ExpandSz::Keep) == std::wstring(256, static_cast<wchar_t>(L'a' + 256 % 26)));
+        CHECK(k.queryString(L"t600", rews::ExpandSz::Keep).value_or(L"").size() == 600);
         // The one known difference: RegGetValueW drops the dangling byte of an
         // odd-length REG_SZ, where the copies turned it into one more character.
         CHECK(k.queryString(L"oddBytes", rews::ExpandSz::Keep) == L"he");
@@ -991,6 +1009,18 @@ namespace
         cfgini::PutBlob(path, L"Small", "\x01\xAB", 2);
         CHECK(cfgini::GetBlob(path, L"Small") == (std::vector<uint8_t>{0x01, 0xAB}));
         CHECK(cfgini::GetStr(path, L"Small").rfind(L"01 AB", 0) == 0);
+        // The file bytes: the default keeps the last space, NoTrailingSpace cuts it.
+        // GetPrivateProfileString strips it on reading, so the raw file is checked.
+        cfgini::PutBlob(path, L"Tight", "\x01\xAB", 2, cfgini::BlobEnd::NoTrailingSpace);
+        cfgini::PutBlob(path, L"None", "", 0, cfgini::BlobEnd::NoTrailingSpace);
+        CHECK(cfgini::GetBlob(path, L"Tight") == (std::vector<uint8_t>{0x01, 0xAB}));
+        {
+            const std::vector<unsigned char> raw = rews::test::ReadAll(dir.path() / L"t.cfg");
+            const std::string text(raw.begin(), raw.end());
+            CHECK(text.find("Small=01 AB \r\n") != std::string::npos);
+            CHECK(text.find("Tight=01 AB\r\n") != std::string::npos);
+            CHECK(text.find("None=\r\n") != std::string::npos);
+        }
 
         const std::wstring longDir(400, L'L');
         CHECK(::SetEnvironmentVariableW(L"REWS_CT_LONG", longDir.c_str()));

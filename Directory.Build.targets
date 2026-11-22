@@ -28,6 +28,13 @@
     /OPT:ICF, and the static multithreaded CRT (/MT) so the binaries are
     standalone and load without the CRT DLLs, matching the originals.
 
+    Release and commit (O-M10). /p:RewsVersion=1.2.3 (a leading v is dropped)
+    and /p:RewsCommit=70788b5 reach rc.exe as REWS_VERSION_MAJOR, _MINOR,
+    _PATCH and REWS_COMMIT, which src\common\Version.h turns into
+    PRODUCTVERSION, ProductVersion and Comments in any .rc that includes it.
+    FILEVERSION stays the original's, written in each .rc. Without the
+    properties Version.h reads 0.0.0 and dev. A malformed value fails the build.
+
     Per-project opt-outs, each removed by the group that fixes the sites:
       RewsPermissive=true       keeps /permissive for code that does not yet
                                 compile conforming.
@@ -94,6 +101,27 @@
       <AdditionalOptions>/guard:ehcont %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
+
+  <!-- The rews release and commit for src\common\Version.h (O-M10). -->
+  <PropertyGroup>
+    <_RewsVersion>$(RewsVersion.TrimStart('v'))</_RewsVersion>
+    <_RewsVersionOk Condition="'$(_RewsVersion)'!=''">$([System.Text.RegularExpressions.Regex]::IsMatch('$(_RewsVersion)', '^\d{1,5}\.\d{1,5}\.\d{1,5}$'))</_RewsVersionOk>
+    <_RewsCommitOk Condition="'$(RewsCommit)'!=''">$([System.Text.RegularExpressions.Regex]::IsMatch('$(RewsCommit)', '^[0-9A-Za-z]{1,40}$'))</_RewsCommitOk>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(_RewsVersionOk)'=='True'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>REWS_VERSION_MAJOR=$(_RewsVersion.Split('.')[0]);REWS_VERSION_MINOR=$(_RewsVersion.Split('.')[1]);REWS_VERSION_PATCH=$(_RewsVersion.Split('.')[2]);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(_RewsCommitOk)'=='True'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>REWS_COMMIT=$(RewsCommit);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <Target Name="RewsCheckVersion" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(_RewsVersionOk)'=='False'" Code="REWS001" Text="RewsVersion '$(RewsVersion)' is not MAJOR.MINOR.PATCH (numbers, an optional leading v)." />
+    <Error Condition="'$(_RewsCommitOk)'=='False'" Code="REWS002" Text="RewsCommit '$(RewsCommit)' is not a bare commit id (letters and digits only)." />
+  </Target>
 
   <!-- Fail early with a clear message when a WTL project cannot find ATL or WTL. -->
   <Target Name="RewsCheckToolchain" BeforeTargets="PrepareForBuild" Condition="$(IncludePath.Contains('$(WtlIncludeDir)'))">

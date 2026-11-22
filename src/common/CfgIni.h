@@ -12,7 +12,11 @@
 //   integers  -- signed decimal, read with GetPrivateProfileInt
 //   strings   -- written directly
 //   blobs     -- uppercase hex bytes separated by one space ("%2.2X "), read back
-//                by pairing consecutive non-space hex characters
+//                by pairing consecutive non-space hex characters. PutBlob ends the
+//                value with that last space by default (BlobEnd::TrailingSpace).
+//                Some originals cut it (CredentialsFileView FUN_140011e64,
+//                WinUpdatesView, TaskSchedulerView, SimpleWMIView), and those
+//                tools pass BlobEnd::NoTrailingSpace. Reading is the same for both.
 #pragma once
 
 #include <windows.h>
@@ -151,7 +155,14 @@ namespace cfgini
         ::WritePrivateProfileStringW(kSection, name, value.c_str(), path.c_str());
     }
 
-    inline void PutBlob(const std::wstring& path, const wchar_t* name, const void* data, size_t bytes)
+    enum class BlobEnd
+    {
+        TrailingSpace,  // "AB CD " as "%2.2X " per byte
+        NoTrailingSpace // "AB CD", the last space cut
+    };
+
+    inline void PutBlob(const std::wstring& path, const wchar_t* name, const void* data, size_t bytes,
+                        BlobEnd end = BlobEnd::TrailingSpace)
     {
         const uint8_t* p = static_cast<const uint8_t*>(data);
         std::wstring hex;
@@ -161,6 +172,10 @@ namespace cfgini
         {
             swprintf(cell, std::size(cell), L"%2.2X ", p[i]);
             hex += cell;
+        }
+        if (end == BlobEnd::NoTrailingSpace && !hex.empty())
+        {
+            hex.pop_back();
         }
         ::WritePrivateProfileStringW(kSection, name, hex.c_str(), path.c_str());
     }

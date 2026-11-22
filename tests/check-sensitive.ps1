@@ -56,3 +56,4 @@ if ($bad.Count) {
     exit 1
 }
 Write-Host 'check-sensitive: clean'
+exit 0 # the last git grep that found nothing left LASTEXITCODE at 1

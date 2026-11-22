@@ -121,8 +121,8 @@ namespace
         const std::filesystem::path junction = dir.path() / L"junction";
         std::filesystem::create_directories(real);
         CHECK(MakeJunction(junction, real));
-        CHECK(PathHasLinkedDirectory((junction / L"x.dmp").wstring()));
-        CHECK(!PathHasLinkedDirectory((real / L"x.dmp").wstring()));
+        CHECK(rews::PathHasLinkedDirectory((junction / L"x.dmp").wstring()));
+        CHECK(!rews::PathHasLinkedDirectory((real / L"x.dmp").wstring()));
         {
             const rews::UniqueFile f = CreateDumpFile((junction / L"x.dmp").wstring(), false);
             CHECK(!f.valid() && GetLastError() == ERROR_CANT_ACCESS_FILE);

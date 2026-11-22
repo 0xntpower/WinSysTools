@@ -51,6 +51,12 @@ namespace
         static constexpr int kHeaderWidth = 140;
     };
 
+    struct PermissiveIdsAll : PermissiveIds
+    {
+        static constexpr int kSelectAll = IDC_TEST_COL_SELALL;
+        static constexpr int kDeselectAll = IDC_TEST_COL_DESELALL;
+    };
+
     class PermissiveFrame : public ATL::CWindowImpl<PermissiveFrame>,
                             public rews::LightToolbarFrame<PermissiveFrame>
     {
@@ -67,6 +73,7 @@ namespace
 }
 
 template class rews::CColumnsDlgT<PermissiveIds, PermissiveDef>;
+template class rews::CColumnsDlgT<PermissiveIdsAll, PermissiveDef>;
 template class rews::LightToolbarFrame<PermissiveFrame>;
 template class rews::UniqueResource<rews::FileHandleTraits>;
 template class rews::PostBatch<std::wstring>;
@@ -99,5 +106,6 @@ int WtlPermissiveCompiled()
     [[maybe_unused]] const auto clip = &rews::CopyTextToClipboard;
     [[maybe_unused]] const auto eula = &rews::eula::EnsureAccepted;
     [[maybe_unused]] const auto report = &rews::CreateTempReport;
+    [[maybe_unused]] const auto linkSafe = &rews::CreateLinkSafe;
     return ok;
 }

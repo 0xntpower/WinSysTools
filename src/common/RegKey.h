@@ -123,39 +123,35 @@ namespace rews
         }
 
         // A REG_SZ or REG_EXPAND_SZ value. An empty name reads the default value.
+        // Most values fit the stack buffer, so one call reads them. A longer one
+        // reports ERROR_MORE_DATA with the size it needs and takes a sized read
+        // (N-L6).
         [[nodiscard]] std::optional<std::wstring> queryString(const std::wstring& name, ExpandSz expand) const
         {
             if (key_ == nullptr)
             {
                 return std::nullopt;
             }
-            constexpr DWORD kFlags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
             const wchar_t* const valueName = name.empty() ? nullptr : name.c_str();
-            for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
+            DWORD type = 0;
+            wchar_t stack[kStackChars] = {};
+            DWORD bytes = sizeof(stack);
+            LSTATUS st = ::RegGetValueW(key_, nullptr, valueName, kStringFlags, &type, stack, &bytes);
+            if (st == ERROR_SUCCESS)
             {
-                DWORD type = 0;
-                DWORD bytes = 0;
-                if (::RegGetValueW(key_, nullptr, valueName, kFlags, &type, nullptr, &bytes) != ERROR_SUCCESS)
-                {
-                    return std::nullopt;
-                }
+                return Finish(std::wstring(stack, ::wcsnlen(stack, bytes / sizeof(wchar_t))), type, expand);
+            }
+            for (int attempt = 0; st == ERROR_MORE_DATA && attempt < kMaxAttempts; ++attempt)
+            {
                 std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
-                DWORD cb = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
-                const LSTATUS st = ::RegGetValueW(key_, nullptr, valueName, kFlags, &type, buf.data(), &cb);
-                if (st == ERROR_MORE_DATA)
+                bytes = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+                st = ::RegGetValueW(key_, nullptr, valueName, kStringFlags, &type, buf.data(), &bytes);
+                if (st == ERROR_SUCCESS)
                 {
-                    continue; // the value grew between the two calls
+                    buf.resize(::wcsnlen(buf.c_str(), buf.size()));
+                    return Finish(std::move(buf), type, expand);
                 }
-                if (st != ERROR_SUCCESS)
-                {
-                    return std::nullopt;
-                }
-                buf.resize(::wcsnlen(buf.c_str(), buf.size()));
-                if (expand == ExpandSz::Expand && type == REG_EXPAND_SZ && !buf.empty())
-                {
-                    return ExpandEnvironment(buf);
-                }
-                return buf;
+                // ERROR_MORE_DATA again: the value grew between the two calls
             }
             return std::nullopt;
         }
@@ -173,10 +169,12 @@ namespace rews
         }
 
         // True when name holds a REG_SZ or REG_EXPAND_SZ value (FileTypesMan's
-        // hasValue, which only ever asked about strings).
+        // hasValue, which only ever asked about strings). Asks for the type
+        // only, the data is never read (N-L6).
         [[nodiscard]] bool hasValue(const std::wstring& name) const
         {
-            return queryString(name, ExpandSz::Keep).has_value();
+            return key_ != nullptr && ::RegGetValueW(key_, nullptr, name.empty() ? nullptr : name.c_str(), kStringFlags,
+                                                     nullptr, nullptr, nullptr) == ERROR_SUCCESS;
         }
 
         [[nodiscard]] std::optional<DWORD> queryDword(const std::wstring& name, DwordFrom from) const
@@ -316,6 +314,17 @@ namespace rews
 
       private:
         static constexpr int kMaxAttempts = 4;
+        static constexpr DWORD kStackChars = 256;
+        static constexpr DWORD kStringFlags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+
+        [[nodiscard]] static std::wstring Finish(std::wstring text, DWORD type, ExpandSz expand)
+        {
+            if (expand == ExpandSz::Expand && type == REG_EXPAND_SZ && !text.empty())
+            {
+                return ExpandEnvironment(text);
+            }
+            return text;
+        }
 
         // Read a value of at most four bytes. A larger value fails, as the
         // copies' 4-byte RegQueryValueExW did.

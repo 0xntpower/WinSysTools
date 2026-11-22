@@ -50,13 +50,24 @@ namespace
 
     using TestColumnsDlg = rews::CColumnsDlgT<TestIds, TestDef>;
 
+    // The same dialog with Select All and Deselect All wired.
+    struct TestIdsAll : TestIds
+    {
+        static constexpr int kSelectAll = IDC_TEST_COL_SELALL;
+        static constexpr int kDeselectAll = IDC_TEST_COL_DESELALL;
+    };
+    using TestColumnsAllDlg = rews::CColumnsDlgT<TestIdsAll, TestDef>;
+
     // What the timer does inside the modal loop.
     enum class Script
     {
         MoveUpAndShow,
         Default,
         Cancel,
-        UncheckAllAndOk
+        UncheckAllAndOk,
+        SelectAllAndOk,
+        DeselectAllAndOk,
+        DeselectSelectHideOk
     };
 
     Script g_script = Script::Cancel;
@@ -121,10 +132,26 @@ namespace
             }
             Click(dlg, IDOK);
             break;
+        case Script::SelectAllAndOk:
+            Click(dlg, IDC_TEST_COL_SELALL);
+            Click(dlg, IDOK);
+            break;
+        case Script::DeselectAllAndOk:
+            Click(dlg, IDC_TEST_COL_DESELALL);
+            Click(dlg, IDOK);
+            break;
+        case Script::DeselectSelectHideOk:
+            Click(dlg, IDC_TEST_COL_DESELALL);
+            Click(dlg, IDC_TEST_COL_SELALL);
+            Select(list, 1);
+            Click(dlg, IDC_TEST_COL_HIDE);
+            Click(dlg, IDOK);
+            break;
         }
     }
 
-    INT_PTR RunDialog(TestColumnsDlg& dlg, Script script)
+    template <class Dlg>
+    INT_PTR RunDialog(Dlg& dlg, Script script)
     {
         g_script = script;
         g_ticks = 0;
@@ -166,6 +193,24 @@ namespace
         TestColumnsDlg e(kDefs, kDefaultOrder, {1, 2}, {61, 81});
         CHECK(RunDialog(e, Script::UncheckAllAndOk) == IDOK);
         CHECK(e.m_visible == (std::vector<int>{1, 2}) && e.m_widths == (std::vector<int>{61, 81}));
+
+        // Select All checks every row in list order, each at its table width.
+        TestColumnsAllDlg f(kDefs, kDefaultOrder, {2, 0}, {80, 100});
+        CHECK(RunDialog(f, Script::SelectAllAndOk) == IDOK);
+        CHECK(f.m_visible == (std::vector<int>{2, 0, 1, 3}));
+        CHECK(f.m_widths == (std::vector<int>{80, 100, 60, 200}));
+        // Deselect All clears every row, so OK keeps the state passed in.
+        TestColumnsAllDlg g(kDefs, kDefaultOrder, {2, 0}, {80, 100});
+        CHECK(RunDialog(g, Script::DeselectAllAndOk) == IDOK);
+        CHECK(g.m_visible == (std::vector<int>{2, 0}) && g.m_widths == (std::vector<int>{80, 100}));
+        // Both, then Hide on one row: the other rows stay checked.
+        TestColumnsAllDlg h(kDefs, kDefaultOrder, {2, 0}, {80, 100});
+        CHECK(RunDialog(h, Script::DeselectSelectHideOk) == IDOK);
+        CHECK(h.m_visible == (std::vector<int>{2, 1, 3}));
+        // Without the ids in the traits the two buttons do nothing.
+        TestColumnsDlg i(kDefs, kDefaultOrder, {2, 0}, {80, 100});
+        CHECK(RunDialog(i, Script::SelectAllAndOk) == IDOK);
+        CHECK(i.m_visible == (std::vector<int>{2, 0}) && i.m_widths == (std::vector<int>{80, 100}));
     }
 
     class TestFrame : public ATL::CWindowImpl<TestFrame>, public rews::LightToolbarFrame<TestFrame>

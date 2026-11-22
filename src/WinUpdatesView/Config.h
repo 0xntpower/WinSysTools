@@ -16,23 +16,7 @@
 #include <cstdlib>
 
 // The original writes a blob as hex bytes separated by single spaces with none
-// at the end. cfgini::PutBlob adds a trailing space (request G6 R1), so the
-// blobs go through this until it is fixed.
-inline void PutBlobExact(const std::wstring& path, const wchar_t* name, const void* data, size_t bytes)
-{
-    const auto* p = static_cast<const BYTE*>(data);
-    std::wstring hex;
-    hex.reserve(bytes * 3);
-    for (size_t i = 0; i < bytes; ++i)
-    {
-        constexpr wchar_t kDigits[] = L"0123456789ABCDEF";
-        if (i != 0) hex += L' ';
-        hex += kDigits[p[i] >> 4];
-        hex += kDigits[p[i] & 0x0F];
-    }
-    ::WritePrivateProfileStringW(cfgini::kSection, name, hex.c_str(), path.c_str());
-}
-
+// at the end, so the blobs go through cfgini::BlobEnd::NoTrailingSpace.
 struct Config
 {
     bool showTimeInGmt = false;
@@ -124,7 +108,7 @@ struct Config
         saveColumns(p);
         if (havePlacement)
         {
-            PutBlobExact(p, L"WinPos", &placement, sizeof(placement));
+            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 
@@ -171,7 +155,7 @@ private:
         }
         if (!blob.empty())
         {
-            PutBlobExact(p, L"Columns", blob.data(), blob.size());
+            cfgini::PutBlob(p, L"Columns", blob.data(), blob.size(), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 };

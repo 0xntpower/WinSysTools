@@ -6,8 +6,7 @@
 // Coreinfo, declared once. They are pure OS ABI and carry no fidelity content.
 // Every structure has a size check for both x86 and x64, and the key offsets
 // are checked too, so a layout that would read the wrong field fails the build
-// on the platform where it is wrong. PsKill's copy holds only the x64 layout,
-// which is why its Win32 build fails today (build-matrix known failure).
+// on the platform where it is wrong.
 //
 // The names follow winternl.h without the leading underscore and in PascalCase
 // (UnicodeString, SystemProcessInformation), inside rews::nt, so including this

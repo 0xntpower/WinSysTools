@@ -22,9 +22,21 @@
         @{ Name = 'psgetsid-administrators-sid'; Tool = 'PsGetSid'; Orig = 'sysinternals\PsGetsid64.exe'
             Configs = @('Release|x64', 'Release|Win32')
             Args = @('-accepteula', '-nobanner', 'S-1-5-32-544') }
-        # The bad SID, unknown account, missing @file and empty @file cases print on
-        # stderr only, and regress.ps1 counts a run with no stdout as missing output
-        # (request G7 R3). They were compared with the original by hand on
-        # 2026-11-22, see analysis\PsGetSid.md.
+        # These print on stderr only. regress.ps1 counts the empty stdout of a run
+        # that started as zero bytes (request G7 R3), so stderr and the exit code
+        # carry the comparison.
+        @{ Name = 'psgetsid-bad-sid'; Tool = 'PsGetSid'; Orig = 'sysinternals\PsGetsid64.exe'
+            Configs = @('Release|x64', 'Release|Win32')
+            Args = @('-accepteula', '-nobanner', 'S-1-x') }
+        @{ Name = 'psgetsid-unknown-account'; Tool = 'PsGetSid'; Orig = 'sysinternals\PsGetsid64.exe'
+            Configs = @('Release|x64', 'Release|Win32')
+            Args = @('-accepteula', '-nobanner', 'NoSuchUser_zzz123') }
+        @{ Name = 'psgetsid-missing-file'; Tool = 'PsGetSid'; Orig = 'sysinternals\PsGetsid64.exe'
+            Configs = @('Release|x64', 'Release|Win32')
+            Args = @('-accepteula', '-nobanner', '@missing.txt') }
+        @{ Name = 'psgetsid-empty-file'; Tool = 'PsGetSid'; Orig = 'sysinternals\PsGetsid64.exe'
+            Configs = @('Release|x64', 'Release|Win32')
+            Files = @(@{ Name = 'empty.txt'; Kind = 'Text'; Content = ''; Encoding = 'ascii' })
+            Args = @('-accepteula', '-nobanner', '@empty.txt') }
     )
 }

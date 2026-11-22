@@ -197,12 +197,16 @@ foreach ($c in $cases) {
                 $toolArgs = @($c.Args | ForEach-Object { Expand-RewsPlaceholders $_ $map })
                 $stdout = Join-Path $work 'stdout.bin'
                 $r = Invoke-Quiet -Exe $exe -Arguments $toolArgs -Cwd $work -Timeout ($c.Timeout ?? 60) -StdOutFile $stdout
+                # PowerShell makes no file for a run that printed nothing on stdout.
+                # A run that started and printed only to stderr has empty stdout.
+                if ($r.Started -and -not (Test-Path $stdout)) { [IO.File]::WriteAllBytes($stdout, [byte[]]::new(0)) }
                 $outFile = if ($c.Output -and $c.Output -ne 'stdout') { Expand-RewsPlaceholders $c.Output $map } else { $stdout }
-                $bytes = if (Test-Path $outFile) { [IO.File]::ReadAllBytes($outFile) } else { $null }
+                $missing = -not (Test-Path $outFile)
+                $bytes = if (-not $missing) { [IO.File]::ReadAllBytes($outFile) } else { $null }
                 $literals = @($exe, (Split-Path $exe -Leaf), $work)
                 $rules = @($toolRules[$c.Tool]) + @($c.Normalize)
                 $res[$side] = [pscustomobject]@{
-                    Run = $r; OutFile = $outFile; Missing = ($null -eq $bytes)
+                    Run = $r; OutFile = $outFile; Missing = $missing
                     Text = if ($bytes) { Get-Normalised $bytes $c.Encoding $literals $rules } else { '' }
                     Err = Get-Normalised ([Text.Encoding]::UTF8.GetBytes($r.StdErr)) 'latin1' $literals $rules
                     Hash = (Get-FileHash $exe -Algorithm SHA256).Hash

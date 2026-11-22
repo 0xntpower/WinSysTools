@@ -172,10 +172,11 @@ struct Config
         ss(L"CredentialsFolders3", credFolder3);
         si(L"Sort", sortAscending ? sortColumn : -sortColumn);
 
-        ss(L"Columns", saveColumns());
+        const std::vector<BYTE> columns = saveColumns();
+        cfgini::PutBlob(p, L"Columns", columns.data(), columns.size(), cfgini::BlobEnd::NoTrailingSpace);
         if (havePlacement)
         {
-            ss(L"WinPos", toHex(&placement, sizeof(placement)));
+            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 
@@ -200,25 +201,7 @@ struct Config
   private:
     // A blob is uppercase hex bytes separated by one space, with no trailing space:
     // the original's writer (FUN_140011e64, rea) prints "%2.2X " per byte and then
-    // ends the string on the last space. cfgini::PutBlob keeps that space, so it is
-    // not used here (requests\G4.md R1).
-    [[nodiscard]] static std::wstring toHex(const void* data, size_t bytes)
-    {
-        const BYTE* p = static_cast<const BYTE*>(data);
-        std::wstring s;
-        s.reserve(bytes * 3);
-        static const wchar_t* hx = L"0123456789ABCDEF";
-        for (size_t i = 0; i < bytes; ++i)
-        {
-            if (i)
-            {
-                s += L' ';
-            }
-            s += hx[p[i] >> 4];
-            s += hx[p[i] & 0xF];
-        }
-        return s;
-    }
+    // ends the string on the last space, which is cfgini::BlobEnd::NoTrailingSpace.
     [[nodiscard]] static std::vector<BYTE> fromHex(const std::wstring& s)
     {
         auto nib = [](wchar_t c) -> int
@@ -260,7 +243,7 @@ struct Config
     }
 
     // Columns blob: array of (WORD width, WORD columnIndex), display order.
-    [[nodiscard]] std::wstring saveColumns() const
+    [[nodiscard]] std::vector<BYTE> saveColumns() const
     {
         std::vector<BYTE> blob;
         for (size_t i = 0; i < visibleColumns.size(); ++i)
@@ -272,7 +255,7 @@ struct Config
             blob.push_back(c & 0xFF);
             blob.push_back((c >> 8) & 0xFF);
         }
-        return toHex(blob.data(), blob.size());
+        return blob;
     }
     void loadColumns(const std::wstring& hex)
     {

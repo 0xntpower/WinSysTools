@@ -13,6 +13,10 @@
 //   CreateTempReportNamed    the same for a fixed name such as report.html, for
 //                            the tools whose original uses one
 //   TempReportList           remembers reports and deletes them at exit
+//   PathHasLinkedDirectory   true when a directory on the way to a path is a
+//                            junction or a directory symbolic link
+//   CreateLinkSafe           a new file for an elevated writer, optionally
+//                            replacing the name, never following a link
 //
 // Link-safe creation (S-M7). GetTempPathW and GetTempFileNameW are checked and
 // write into zeroed buffers. GetTempFileNameW only reserves a unique stem, so its
@@ -20,6 +24,18 @@
 // FILE_FLAG_OPEN_REPARSE_POINT, so a file, symbolic link or mount point planted
 // at that name makes the call fail instead of being followed. The caller writes
 // through the returned handle and closes it before opening the report.
+//
+// Create or replace for an elevated writer (S-M3, S-M6, S-M21, LiveKd and
+// ProcDump). A standard user can plant a junction in a folder they can write,
+// or a file, hard or symbolic link at the name, and an elevated CREATE_ALWAYS
+// would write through it. CreateLinkSafe refuses a path whose directories hold
+// a junction or a directory symbolic link (cloud-file and other reparse tags are
+// left alone), with IfExists::Replace removes an existing name first with POSIX
+// semantics (the name itself, never a link's target, and never a directory),
+// then creates the file with CREATE_NEW and FILE_FLAG_OPEN_REPARSE_POINT, the
+// caller's sharing and security, and refuses a result with a second link. Both
+// refusals report ERROR_CANT_ACCESS_FILE. The path is used as given, so a caller
+// that wants every directory checked passes a full path.
 //
 // Delete at exit (S-M20). The five tools whose reports hold secrets
 // (CredentialsFileView, VNCPassView, rdpv, SniffPass, ProductKeyScanner) keep a
@@ -225,6 +241,94 @@ namespace rews
         std::wstring path = dir + fileName;
         ::DeleteFileW(path.c_str());
         return detail::CreateNew(std::move(path));
+    }
+
+    // True when a directory on the way to path is a junction or a directory
+    // symbolic link. The drive root, or the \\server\share root, is not checked.
+    [[nodiscard]] inline bool PathHasLinkedDirectory(const std::wstring& path)
+    {
+        size_t from = 0;
+        if (path.size() > 2 && path[1] == L':')
+        {
+            from = 3; // past "C:\"
+        }
+        else if (path.rfind(L"\\\\", 0) == 0)
+        {
+            const size_t server = path.find(L'\\', 2);
+            const size_t share = server == std::wstring::npos ? server : path.find(L'\\', server + 1);
+            from = share == std::wstring::npos ? path.size() : share + 1; // past "\\server\share\"
+        }
+        for (size_t slash = path.find(L'\\', from); slash != std::wstring::npos; slash = path.find(L'\\', slash + 1))
+        {
+            WIN32_FIND_DATAW find{};
+            const HANDLE h = ::FindFirstFileW(path.substr(0, slash).c_str(), &find);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                continue;
+            }
+            ::FindClose(h);
+            if ((find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                (find.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT || find.dwReserved0 == IO_REPARSE_TAG_SYMLINK))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    enum class IfExists
+    {
+        Fail,   // an existing name makes the call fail (ERROR_FILE_EXISTS)
+        Replace // an existing file or link at the name is removed first
+    };
+
+    // A new file at path, created link-safe (see the header). access always
+    // gains DELETE, so a refused result can be dropped through its handle. On
+    // failure the handle is empty and GetLastError says why.
+    [[nodiscard]] inline UniqueFile CreateLinkSafe(const std::wstring& path, DWORD access, DWORD share,
+                                                   SECURITY_ATTRIBUTES* security, DWORD attributes, IfExists existing)
+    {
+        if (PathHasLinkedDirectory(path))
+        {
+            ::SetLastError(ERROR_CANT_ACCESS_FILE);
+            return UniqueFile();
+        }
+        if (existing == IfExists::Replace)
+        {
+            const UniqueFile old(::CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                               nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            if (old)
+            {
+                // POSIX semantics drop the name at once even if someone holds the
+                // file open, so the CREATE_NEW below does not meet a pending delete.
+                FILE_DISPOSITION_INFO_EX gone{};
+                gone.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                             FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+                FILE_DISPOSITION_INFO plain{};
+                plain.DeleteFile = TRUE;
+                if (!::SetFileInformationByHandle(old.get(), FileDispositionInfoEx, &gone, sizeof(gone)) &&
+                    !::SetFileInformationByHandle(old.get(), FileDispositionInfo, &plain, sizeof(plain)))
+                {
+                    return UniqueFile();
+                }
+            }
+        }
+        UniqueFile file(::CreateFileW(path.c_str(), access | DELETE, share, security, CREATE_NEW,
+                                      attributes | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!file)
+        {
+            return file;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!::GetFileInformationByHandle(file.get(), &info) || info.nNumberOfLinks != 1)
+        {
+            FILE_DISPOSITION_INFO drop{};
+            drop.DeleteFile = TRUE;
+            static_cast<void>(::SetFileInformationByHandle(file.get(), FileDispositionInfo, &drop, sizeof(drop)));
+            ::SetLastError(ERROR_CANT_ACCESS_FILE);
+            return UniqueFile();
+        }
+        return file;
     }
 
     // Reports to delete when the tool exits (S-M20).

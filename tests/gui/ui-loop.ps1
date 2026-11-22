@@ -12,6 +12,10 @@
 #   Args        arguments for both sides
 #   ConfigKeys  registry keys that hold either side's settings. Each is exported,
 #               removed for the run and imported back afterwards.
+#   ConfigFiles settings files outside the exe folder (WinObj's
+#               %LOCALAPPDATA%\Sysinternals\WinObj.ini). Environment variables
+#               are expanded. Each is moved aside for the run, anything a run
+#               left at that path is removed, and the file is moved back.
 #   ToolbarRgb  the colour the rebuild's toolbar empty area must read, normally
 #               @(240,240,240). Omit it for a frame with no toolbar. When the
 #               original was measured too, the two pixels must also be equal.
@@ -72,6 +76,15 @@ foreach ($c in $cases) {
             $backups += @{ Key = $k; File = $file }
             Remove-Item $k -Recurse -Force
         }
+        foreach ($f in @($c.ConfigFiles) | Where-Object { $_ }) {
+            $path = [Environment]::ExpandEnvironmentVariables($f)
+            $saved = if (Test-Path -LiteralPath $path) { "$path.rews-ui-$PID" } else { '' }
+            if ($saved) {
+                if (Test-Path -LiteralPath $saved) { throw "$saved already exists from an earlier run, restore it by hand, case not run" }
+                Move-Item -LiteralPath $path $saved
+            }
+            $backups += @{ Path = $path; Saved = $saved }
+        }
         foreach ($cfg in @($(if ($c.Configs) { $c.Configs } else { 'Release|x64' }))) {
             $conf, $plat = $cfg -split '\|'
             $tag = "$($c.Name) $cfg"
@@ -116,6 +129,14 @@ foreach ($c in $cases) {
     catch { Write-Host "FAIL $($c.Name): $($_.Exception.Message)"; $fail++ }
     finally {
         foreach ($bk in $backups) {
+            if ($bk.Path) {
+                Remove-Item -LiteralPath $bk.Path -Force -ErrorAction SilentlyContinue
+                if ($bk.Saved) {
+                    try { Move-Item -LiteralPath $bk.Saved $bk.Path -Force }
+                    catch { Write-Host "WARNING could not restore $($bk.Path) from $($bk.Saved), move it back by hand" }
+                }
+                continue
+            }
             Remove-Item $bk.Key -Recurse -Force -ErrorAction SilentlyContinue
             & reg.exe import $bk.File *> $null
             if ($LASTEXITCODE -ne 0) { Write-Host "WARNING could not restore $($bk.Key) from $($bk.File), import it by hand" }

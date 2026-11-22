@@ -5,6 +5,8 @@
 
 #include "ProcDumpCommon.h"
 
+#include "../common/FileOut.h"
+
 namespace procdump
 {
     // MINIDUMP_TYPE flag words as the original computes them for a modern dbghelp
@@ -220,48 +222,14 @@ namespace procdump
         return L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + std::wstring(text) + L")";
     }
 
-    // True when a directory on the way to path is a junction or a directory
-    // symbolic link, which a standard user can make in any folder they can write
-    // and an elevated ProcDump would follow (S-M6). Other reparse tags, such as
-    // cloud files, are left alone.
-    [[nodiscard]] inline bool PathHasLinkedDirectory(const std::wstring& path)
-    {
-        size_t from = 0;
-        if (path.size() > 2 && path[1] == L':')
-        {
-            from = 3; // past "C:\"
-        }
-        else if (path.rfind(L"\\\\", 0) == 0)
-        {
-            const size_t server = path.find(L'\\', 2);
-            const size_t share = server == std::wstring::npos ? server : path.find(L'\\', server + 1);
-            from = share == std::wstring::npos ? path.size() : share + 1; // past "\\server\share\"
-        }
-        for (size_t slash = path.find(L'\\', from); slash != std::wstring::npos; slash = path.find(L'\\', slash + 1))
-        {
-            WIN32_FIND_DATAW find{};
-            const HANDLE h = FindFirstFileW(path.substr(0, slash).c_str(), &find);
-            if (h == INVALID_HANDLE_VALUE)
-            {
-                continue;
-            }
-            FindClose(h);
-            if ((find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-                (find.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT || find.dwReserved0 == IO_REPARSE_TAG_SYMLINK))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // Create the dump file link-safe (S-M6, S-M21). Always CREATE_NEW with
-    // FILE_FLAG_OPEN_REPARSE_POINT, no sharing and the dump DACL, so nothing
-    // planted at the name or on the way to it is followed. With -o an existing
-    // name is removed first, the name itself and never what a link points at, so
-    // an existing dump is still replaced as the original's CREATE_ALWAYS did. A
-    // path through a junction, or a new file with a second link, is refused with
-    // ERROR_CANT_ACCESS_FILE.
+    // Create the dump file link-safe (S-M6, S-M21) through rews::CreateLinkSafe:
+    // always CREATE_NEW with FILE_FLAG_OPEN_REPARSE_POINT, no sharing and the dump
+    // DACL, so nothing planted at the name or on the way to it is followed. The
+    // full path is checked, so every directory counts. With -o an existing name is
+    // removed first, the name itself and never what a link points at, so an
+    // existing dump is still replaced as the original's CREATE_ALWAYS did. A path
+    // through a junction, or a new file with a second link, is refused with
+    // ERROR_CANT_ACCESS_FILE. The DACL is built before anything is removed.
     [[nodiscard]] inline rews::UniqueFile CreateDumpFile(const std::wstring& path, bool replace)
     {
         wchar_t full[MAX_PATH * 4] = {};
@@ -270,32 +238,6 @@ namespace procdump
         {
             return rews::UniqueFile();
         }
-        if (PathHasLinkedDirectory(full))
-        {
-            SetLastError(ERROR_CANT_ACCESS_FILE);
-            return rews::UniqueFile();
-        }
-        if (replace)
-        {
-            const rews::UniqueFile old(CreateFileW(full, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                                   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-            if (old)
-            {
-                // POSIX semantics drop the name at once even if someone holds the
-                // file open, so the CREATE_NEW below does not meet a pending delete.
-                FILE_DISPOSITION_INFO_EX gone{};
-                gone.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
-                             FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
-                FILE_DISPOSITION_INFO plain{};
-                plain.DeleteFile = TRUE;
-                if (!SetFileInformationByHandle(old.get(), FileDispositionInfoEx, &gone, sizeof(gone)) &&
-                    !SetFileInformationByHandle(old.get(), FileDispositionInfo, &plain, sizeof(plain)))
-                {
-                    return rews::UniqueFile();
-                }
-            }
-        }
-
         const std::wstring sddl = DumpSddl();
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (sddl.empty() ||
@@ -305,22 +247,8 @@ namespace procdump
         }
         const rews::UniqueLocal sdOwner(sd);
         SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
-        rews::UniqueFile file(CreateFileW(full, GENERIC_WRITE | DELETE, 0, &sa, CREATE_NEW,
-                                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        if (!file)
-        {
-            return file;
-        }
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(file.get(), &info) || info.nNumberOfLinks != 1)
-        {
-            FILE_DISPOSITION_INFO drop{};
-            drop.DeleteFile = TRUE;
-            static_cast<void>(SetFileInformationByHandle(file.get(), FileDispositionInfo, &drop, sizeof(drop)));
-            SetLastError(ERROR_CANT_ACCESS_FILE);
-            return rews::UniqueFile();
-        }
-        return file;
+        return rews::CreateLinkSafe(std::wstring(full, fullLength), GENERIC_WRITE | DELETE, 0, &sa,
+                                    FILE_ATTRIBUTE_NORMAL, replace ? rews::IfExists::Replace : rews::IfExists::Fail);
     }
 
     // Load dbghelp, resolve MiniDumpWriteDump, write one dump and print the

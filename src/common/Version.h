@@ -14,8 +14,8 @@
  * REWS_VERSION_MAJOR, REWS_VERSION_MINOR, REWS_VERSION_PATCH (numbers) and
  * REWS_COMMIT (a bare token such as 70788b5, stringised here, so no quoting is
  * needed on the MSBuild command line). Without them a build is marked 0.0.0
- * and "dev". Feeding them from /p:RewsVersion and /p:RewsCommit belongs to the
- * build files and the release workflow (F2), not to this header.
+ * and "dev". Directory.Build.targets feeds them from /p:RewsVersion=1.2.3 and
+ * /p:RewsCommit=70788b5 and fails the build on a malformed value.
  *
  * Plain C preprocessor only, so rc.exe and cl.exe both accept it.
  */

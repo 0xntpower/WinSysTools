@@ -59,7 +59,7 @@
         # MIMEView lists HKCR MIME types, the same data for both sides. The original
         # keeps the type name in a 64-byte field (sub_402A98, 63 characters), the
         # rebuild keeps the whole name. The rule cuts the first column at 63 on both
-        # sides until that deviation is recorded or reverted in analysis\MIMEView.md.
+        # sides. Recorded as a deviation in analysis\MIMEView.md (F0c-1).
         # Win32 only: the original is x86, and an x64 build reads the 64-bit CLSID
         # view, so its handler columns differ by design.
         @{ Name = 'mimeview-stab'; Tool = 'MIMEView'; Orig = 'mimeview\MIMEView.exe'
