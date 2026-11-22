@@ -22,10 +22,10 @@ namespace psinfo
     // Recurse Software\Microsoft\Updates: a key with a "Description" value is one
     // hotfix named by that description, a key without it is a container to recurse
     // into. Mirrors sub_140007730.
-    inline void CollectUpdates(HKEY root, const std::wstring& path, std::vector<Hotfix>& out)
+    inline void CollectUpdates(HKEY root, const std::wstring& path, std::vector<Hotfix>& out, REGSAM access)
     {
         RegKey key;
-        if (!key.Open(root, path.c_str(), kRead))
+        if (!key.Open(root, path.c_str(), access))
         {
             return;
         }
@@ -33,14 +33,14 @@ namespace psinfo
         for (DWORD i = 0; EnumSubKey(key.key, i, name); ++i)
         {
             RegKey sub;
-            if (!sub.Open(key.key, name, kRead))
+            if (!sub.Open(key.key, name, access))
             {
                 continue;
             }
             DWORD cb = 0;
             if (::RegQueryValueExW(sub.key, L"Description", nullptr, nullptr, nullptr, &cb) != ERROR_SUCCESS)
             {
-                CollectUpdates(root, path + L"\\" + name, out);
+                CollectUpdates(root, path + L"\\" + name, out, access);
                 continue;
             }
             Hotfix h;
@@ -53,10 +53,10 @@ namespace psinfo
 
     // Enumerate the Hotfix key subkeys, skipping any name already present as a
     // substring of a collected entry. Mirrors the Hotfix branch of sub_140004E70.
-    inline void CollectHotfixKeys(HKEY root, std::vector<Hotfix>& out)
+    inline void CollectHotfixKeys(HKEY root, std::vector<Hotfix>& out, REGSAM access)
     {
         RegKey key;
-        if (!key.Open(root, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Hotfix", kRead))
+        if (!key.Open(root, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Hotfix", access))
         {
             return;
         }
@@ -68,7 +68,7 @@ namespace psinfo
                 continue;
             }
             RegKey sub;
-            if (!sub.Open(key.key, name, kRead))
+            if (!sub.Open(key.key, name, access))
             {
                 continue;
             }
@@ -82,10 +82,10 @@ namespace psinfo
 
     // Split Internet Settings MinorVersion into semicolon separated tokens and add
     // one "Internet Explorer - token" entry per token. Mirrors sub_140007520.
-    inline void CollectIeVersions(HKEY root, std::vector<Hotfix>& out)
+    inline void CollectIeVersions(HKEY root, std::vector<Hotfix>& out, REGSAM access)
     {
         RegKey key;
-        if (!key.Open(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", kRead))
+        if (!key.Open(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", access))
         {
             return;
         }

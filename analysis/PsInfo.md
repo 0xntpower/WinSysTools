@@ -177,9 +177,12 @@ rebuilt x64 Debug and Release clean. Original and rebuild were rerun with
 ## Build
 
 VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
-clean at the repo policy (`/W4 /WX /permissive-`). The Win32 build reads the
-32-bit registry view, so fields such as Kernel version can differ from the x64
-build and the original (which is x64 only) on the same machine.
+clean at the repo policy (`/W4 /WX /permissive-`). The Win32 build reads
+Kernel version and the other CurrentVersion fields from the 32-bit registry
+view, as the original's own 32-bit build does, so on a 64-bit system those
+fields can differ from the x64 build and from `PsInfo64.exe`. The hotfix
+sources come from the 64-bit view in both builds (see the 2026-11-22 cleanup
+pass below).
 
 ```
 MSBuild src\PsInfo\PsInfo.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -283,7 +286,7 @@ refused with exit 1 (B-M5, the original is a Unicode program).
 
 Observed and left as it was, not routed to this pass: the original ends its
 `Querying information for <computer>...` progress line on stderr with one more
-CRLF than the rebuild.
+CR than the rebuild. Fixed in the cleanup pass below.
 
 ### Validation (2026-11-22)
 
@@ -305,6 +308,74 @@ CRLF than the rebuild.
 - Before and after on the rebuild (9 cases, x64 and Win32, uptime normalized):
   identical except the two `@file` exit codes, -1 before and 1 now, the
   original's value.
+
+## Cleanup pass (2026-11-22, F3b)
+
+IDA on `PsInfo64.exe` (`sub_140004D20`, `sub_140004E70`, `sub_1400035C0`,
+`sub_140002F80`, `sub_140007730`, `sub_140007520`), checked against the real
+32-bit `PsInfo.exe` from Sysinternals Live (v1.80, Microsoft signature valid,
+run through quietrun only to settle the registry view).
+
+- **Progress line.** The original prints `Querying information for <computer>...`
+  with no CR and wipes it once the data is in with `sub_140002F80`: a CR, one
+  space short of the console width of stdout, and a CR. With stdout redirected
+  the width is 0, so the bytes are `...\r\r`. The rebuild baked one CR into the
+  progress text. It now prints the text bare and wipes it the same way through
+  `ClearProgressLine`, which caches the width once a query succeeds as the
+  original does. Under `-c` nothing is printed and nothing is wiped, except
+  that a failure wipes before its error.
+- **Remote progress and errors.** For a remote computer the original first
+  prints `\rConnecting to <computer>...` (not under `-c`) and wipes it once
+  connected. A failed `RegConnectRegistryW` prints `Cannot connect to remote
+  registry on <computer>:` and the error, then the wipe, then `Could not
+  connect to <computer>:` and the error again. A failed `LogonUserW` or
+  `ImpersonateLoggedOnUser` does the same with `Cannot log on to <computer>:`.
+  The rebuild had none of the first three. All of it now matches, byte for
+  byte on a `.invalid` name with and without `-c` and with `-u`, x64 and Win32.
+  Each progress print flushes stdout, as the original does.
+- **S-L44 correction.** `sub_1400035C0` returns the logon error and
+  `sub_140004D20` ends that computer with it, so a failed logon stopping the
+  computer is the original's behaviour, not a deviation. The earlier entry
+  listing it as one is withdrawn.
+- **Hotfix sources in the 64-bit view.** `sub_140004E70` asks
+  `IsWow64Process` and, under WOW64, ORs `KEY_WOW64_64KEY` into the access for
+  `Software\Microsoft\Updates` (recursively), the `Hotfix` key and its subkeys,
+  and `Internet Settings`. Every other key opens with plain `KEY_READ`. The
+  rebuild now does the same through `HotfixAccess()`. On this machine both
+  views hold no hotfix data, so the `-h` output does not change here.
+- **Kernel version on Win32.** Left as it was. The 32-bit original prints
+  `Windows 10 Enterprise` on this machine, the same as the Win32 rebuild and
+  unlike `PsInfo64.exe` (`Pro for Workstations`), because CurrentVersion is
+  read without `KEY_WOW64_64KEY` and the WOW64 copy of `ProductName` differs.
+  The Win32 rebuild matches the 32-bit original on `kernel`, `-h` and `-s -d`
+  apart from the one line below.
+- **Deliberate deviation (2026-11-22): physical memory on Win32.** The 32-bit
+  original v1.80 prints `Physical memory: 4008 MB` on a 64 GB machine, a 32-bit
+  cap. The Win32 rebuild keeps the full value from `GlobalMemoryStatusEx`, as
+  the x64 original does. The guide allows full data where the original
+  truncates.
+- **Error code kept across the cleanup.** `Unable to query system information`
+  now prints the error saved after the collect, so the wipe and the message
+  print cannot replace it.
+
+Observed, not changed: under `-c` the original prints no banner (`main` gates
+`sub_1400029D0` on the CSV flag), where the rebuild still prints it on stderr.
+Moving the banner after the parse also moves it after the EULA and password
+prompts, which belongs with deviation 4, so it is left for a decision.
+
+Validation:
+
+- Baseline from the HEAD build, then after, against `PsInfo64.exe` through
+  quietrun, raw bytes of stdout and stderr: `kernel`, `-c kernel`, `-h`,
+  `-s -d` (uptime normalized) identical on both streams for x64.
+  Before, stderr differed by the one CR on every non-CSV case.
+- `tests\build-matrix.ps1 -Only PsInfo`: 4 of 4 clean, hardening 4 binaries
+  clean.
+- `tests\run-tests.ps1 -Only PsInfoTests`: 6 of 6. New `TestHotfixSources`
+  checks the access mask for each bitness and walks an invented Updates,
+  Hotfix and Internet Settings tree with it.
+- `tests\regress.ps1 -Tool PsInfo`: 8 of 8, stderr now compared. Two new
+  cases on `\\rews-nosuchhost.invalid`, with and without `-c`, x64 and Win32.
 
 ## Recreation credit (2026-11-18)
 

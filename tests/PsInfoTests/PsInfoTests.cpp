@@ -145,6 +145,73 @@ namespace
         CHECK(count <= 1);
     }
 
+    [[nodiscard]] bool MakeKey(HKEY parent, const std::wstring& sub, const wchar_t* description = nullptr)
+    {
+        HKEY key = nullptr;
+        if (::RegCreateKeyExW(parent, sub.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr) !=
+            ERROR_SUCCESS)
+        {
+            return false;
+        }
+        LSTATUS st = ERROR_SUCCESS;
+        if (description != nullptr)
+        {
+            st = ::RegSetValueExW(key, L"Description", 0, REG_SZ, reinterpret_cast<const BYTE*>(description),
+                                  static_cast<DWORD>((::wcslen(description) + 1) * sizeof(wchar_t)));
+        }
+        ::RegCloseKey(key);
+        return st == ERROR_SUCCESS;
+    }
+
+    // The hotfix sources open with KEY_WOW64_64KEY in a 32-bit build under
+    // WOW64, as the original's IsWow64Process check does, and with plain
+    // KEY_READ otherwise. The walks are run on an invented tree with that mask.
+    void TestHotfixSources()
+    {
+#if defined(_WIN64)
+        CHECK(psinfo::HotfixAccess() == static_cast<REGSAM>(KEY_READ));
+#else
+        BOOL wow64 = FALSE;
+        CHECK(::IsWow64Process(::GetCurrentProcess(), &wow64));
+        const REGSAM expected = wow64 ? static_cast<REGSAM>(KEY_READ | KEY_WOW64_64KEY) : static_cast<REGSAM>(KEY_READ);
+        CHECK(psinfo::HotfixAccess() == expected);
+#endif
+        TestKey k;
+        if (k.key == nullptr)
+        {
+            return;
+        }
+        const REGSAM access = psinfo::HotfixAccess();
+        CHECK(MakeKey(k.key, L"Updates\\KB2", L"Synthetic update two"));
+        CHECK(MakeKey(k.key, L"Updates\\Pack\\KB1", L"Synthetic update one"));
+        std::vector<psinfo::Hotfix> list;
+        psinfo::CollectUpdates(HKEY_CURRENT_USER, k.path + L"\\Updates", list, access);
+        CHECK(list.size() == 2);
+        CHECK(list.size() == 2 && list[0].name == L"Synthetic update two" && list[1].name == L"Synthetic update one");
+
+        // The Hotfix key under the test root: a name already inside a collected
+        // entry is skipped, a new one is added.
+        CHECK(MakeKey(k.key, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Hotfix\\one"));
+        CHECK(MakeKey(k.key, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Hotfix\\Q999"));
+        psinfo::CollectHotfixKeys(k.key, list, access);
+        CHECK(list.size() == 3 && list.back().name == L"Q999");
+
+        HKEY ie = nullptr;
+        CHECK(::RegCreateKeyExW(k.key, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0, nullptr, 0,
+                                KEY_ALL_ACCESS, nullptr, &ie, nullptr) == ERROR_SUCCESS);
+        if (ie != nullptr)
+        {
+            const std::wstring minor = L";SP1;;KB7;";
+            static_cast<void>(::RegSetValueExW(ie, L"MinorVersion", 0, REG_SZ,
+                                               reinterpret_cast<const BYTE*>(minor.c_str()),
+                                               static_cast<DWORD>((minor.size() + 1) * sizeof(wchar_t))));
+            ::RegCloseKey(ie);
+        }
+        psinfo::CollectIeVersions(k.key, list, access);
+        CHECK(list.size() == 5 && list[3].name == L"Internet Explorer - SP1" &&
+              list[4].name == L"Internet Explorer - KB7");
+    }
+
     void TestHelpers()
     {
         CHECK(psinfo::TrimProcessorName(L"   Intel(R) Core(TM) i7 CPU @ 3.60GHz") == L"Intel(R) Core(TM) i7 CPU @");
@@ -183,6 +250,7 @@ int main()
 {
     TestReadString();
     TestEnum();
+    TestHotfixSources();
     TestHelpers();
     return rews::test::Report("PsInfoTests");
 }

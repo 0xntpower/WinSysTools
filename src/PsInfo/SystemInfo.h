@@ -59,6 +59,38 @@ namespace psinfo
         return ok;
     }
 
+    // Access for the hotfix sources. A 32-bit build under WOW64 reads them from
+    // the 64-bit view, every other key from its own view, as the original's
+    // IsWow64Process check in sub_140004E70 does.
+    [[nodiscard]] inline REGSAM HotfixAccess()
+    {
+        BOOL wow64 = FALSE;
+        if (::IsWow64Process(::GetCurrentProcess(), &wow64) && wow64)
+        {
+            return kRead | KEY_WOW64_64KEY;
+        }
+        return kRead;
+    }
+
+    // Wipe the progress line on stderr: a CR, one space short of the console
+    // width of stdout, and a CR. With stdout redirected the width stays 0 and
+    // only the two CRs are written. Mirrors sub_140002F80, which caches the
+    // width once a query succeeds.
+    inline void ClearProgressLine()
+    {
+        static SHORT width = 0;
+        if (width == 0)
+        {
+            CONSOLE_SCREEN_BUFFER_INFO info = {};
+            if (::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info))
+            {
+                width = info.dwSize.X;
+            }
+        }
+        const std::wstring blanks(width > 1 ? static_cast<size_t>(width - 1) : 0, L' ');
+        std::fwprintf(stderr, L"\r%s\r", blanks.c_str());
+    }
+
     inline bool Collect(const Options& opt, HKEY root, const std::wstring& computer, SystemData& d)
     {
         RegKey nt;
@@ -103,9 +135,10 @@ namespace psinfo
 
         if (opt.hotfixes)
         {
-            CollectUpdates(root, L"Software\\Microsoft\\Updates", d.hotfixList);
-            CollectHotfixKeys(root, d.hotfixList);
-            CollectIeVersions(root, d.hotfixList);
+            const REGSAM access = HotfixAccess();
+            CollectUpdates(root, L"Software\\Microsoft\\Updates", d.hotfixList, access);
+            CollectHotfixKeys(root, d.hotfixList, access);
+            CollectIeVersions(root, d.hotfixList, access);
         }
         if (opt.software)
         {
@@ -159,12 +192,14 @@ namespace psinfo
 
     // Open the registry root for the target: the local hive directly, or the
     // remote machine through RegConnectRegistry with optional impersonation.
-    // Mirrors sub_1400035C0 for the remote path.
+    // Mirrors sub_1400035C0 for the remote path, which prints its own error
+    // first. sub_140004D20 then wipes the progress line and prints the error
+    // again under "Could not connect to".
     //
     // With -u, a failed LogonUserW or ImpersonateLoggedOnUser ends this computer
-    // with the error instead of carrying on as the caller (S-L44). A wrong
-    // password still passes here, because NEW_CREDENTIALS does not check it, and
-    // fails at RegConnectRegistryW as before.
+    // with the error, as the original does (S-L44). A wrong password still
+    // passes here, because NEW_CREDENTIALS does not check it, and fails at
+    // RegConnectRegistryW as before.
     inline bool ConnectRoot(const Options& opt, const std::wstring& computer, const std::wstring& local, HKEY& root,
                             bool& remote, rews::UniqueHandle& token, bool& impersonating)
     {
@@ -190,6 +225,9 @@ namespace psinfo
                 !::ImpersonateLoggedOnUser(token.get()))
             {
                 const DWORD err = ::GetLastError();
+                std::fwprintf(stderr, L"Cannot log on to %s:\n", computer.c_str());
+                pstools::PrintSystemError(err);
+                ClearProgressLine();
                 std::fwprintf(stderr, L"Could not connect to %s:\n", computer.c_str());
                 pstools::PrintSystemError(err);
                 return false;
@@ -200,6 +238,9 @@ namespace psinfo
         const LSTATUS st = ::RegConnectRegistryW(unc.c_str(), HKEY_LOCAL_MACHINE, &root);
         if (st != ERROR_SUCCESS)
         {
+            std::fwprintf(stderr, L"Cannot connect to remote registry on %s:\n", computer.c_str());
+            pstools::PrintSystemError(static_cast<DWORD>(st));
+            ClearProgressLine();
             std::fwprintf(stderr, L"Could not connect to %s:\n", computer.c_str());
             pstools::PrintSystemError(static_cast<DWORD>(st));
             return false;
@@ -207,13 +248,21 @@ namespace psinfo
         return true;
     }
 
+    // The progress text follows sub_140004D20 and sub_140004E70: "Connecting to"
+    // for a remote computer, wiped once connected, then "Querying information
+    // for", wiped once the data is in. A failure wipes the line before its error
+    // even under -c. Each progress print flushes stdout, as the original does.
     inline bool PerComputer(const char* computerA, const std::wstring& local)
     {
         const std::wstring computer = Widen(computerA);
-        if (!g_opt.csv)
+        const bool isLocal = ::_wcsicmp(computer.c_str(), local.c_str()) == 0;
+        if (!isLocal && !g_opt.csv)
         {
-            std::fwprintf(stderr, L"Querying information for %s...\r", computer.c_str());
-            std::fflush(stderr);
+            std::fwprintf(stderr, L"\rConnecting to %s...", computer.c_str());
+        }
+        if (!isLocal)
+        {
+            std::fflush(stdout);
         }
 
         HKEY root = nullptr;
@@ -221,6 +270,18 @@ namespace psinfo
         rews::UniqueHandle token;
         bool impersonating = false;
         const bool connected = ConnectRoot(g_opt, computer, local, root, remote, token, impersonating);
+        if (connected && remote && !g_opt.csv)
+        {
+            ClearProgressLine();
+        }
+        if (connected && !g_opt.csv)
+        {
+            std::fwprintf(stderr, L"Querying information for %s...", computer.c_str());
+        }
+        if (connected)
+        {
+            std::fflush(stdout);
+        }
 
         SystemData data;
         const bool ok = connected && Collect(g_opt, root, computer, data);
@@ -238,13 +299,17 @@ namespace psinfo
         {
             return false;
         }
-        ::SetLastError(collectErr);
 
         if (!ok)
         {
+            ClearProgressLine();
             std::fwprintf(stderr, L"Unable to query system information for %s:\n", computer.c_str());
-            pstools::PrintSystemError(::GetLastError());
+            pstools::PrintSystemError(collectErr);
             return false;
+        }
+        if (!g_opt.csv)
+        {
+            ClearProgressLine();
         }
 
         PrintInfo(computer, data);
