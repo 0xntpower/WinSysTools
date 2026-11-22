@@ -6,55 +6,44 @@
 #include "Export.h"
 #include <windows.h>
 #include <algorithm>
-#include <fstream>
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 
 namespace
 {
     const char* kProduct = "SniffPass";
     const char* kHomePage = "https://github.com/0xntpower/WinSysTools";
 
+    // Narrow first, escape after (S-M16), with the original's best-fit bytes.
     std::string narrow(const std::wstring& w)
     {
-        if (w.empty()) return {};
-        int n = ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
-        return out;
+        return rews::ToAnsi(w, CP_ACP, rews::AnsiMapping::BestFit);
     }
 
     std::string htmlEscape(const std::string& s)
     {
-        std::string out;
-        out.reserve(s.size());
-        for (char c : s)
-        {
-            switch (c)
-            {
-            case '&': out += "&amp;";  break;
-            case '<': out += "&lt;";   break;
-            case '>': out += "&gt;";   break;
-            case '"': out += "&quot;"; break;
-            default:  out += c;         break;
-            }
-        }
-        return out;
+        return rews::EscapeHtml(s, rews::Quotes::Escape);
+    }
+
+    // XML 1.0 has no form for C0 controls other than tab, CR and LF, so they are
+    // dropped (S-L10, lead decision). The HTML formats keep them, as the original does.
+    std::string xmlEscape(const std::string& s)
+    {
+        return rews::EscapeXml(s, rews::Quotes::Escape, rews::Controls::DropC0);
     }
 
     std::string xmlTag(const std::string& title)
     {
         std::string t = title;
-        std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        std::transform(t.begin(), t.end(), t.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         std::replace(t.begin(), t.end(), ' ', '_');
         return t;
     }
 
     std::string csvField(const std::string& s)
     {
-        if (s.find_first_of(",\"\r\n") == std::string::npos) return s;
-        std::string out = "\"";
-        for (char c : s) { if (c == '"') out += '"'; out += c; }
-        out += '"';
-        return out;
+        return rews::CsvField(s);
     }
 
     void htmlPreamble(std::string& out, const std::string& title)
@@ -189,7 +178,7 @@ std::string BuildReport(const ExportRequest& req, ExportFormat format)
             for (int c : cols)
             {
                 std::string tag = xmlTag(title(c));
-                out += "<" + tag + ">" + htmlEscape(cell(r, c)) + "</" + tag + ">\r\n";
+                out += "<" + tag + ">" + xmlEscape(cell(r, c)) + "</" + tag + ">\r\n";
             }
             out += "</item>\r\n";
         }
@@ -202,12 +191,17 @@ std::string BuildReport(const ExportRequest& req, ExportFormat format)
 
 bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format)
 {
-    std::string body = BuildReport(req, format);
     if (path.empty()) return true;
-    std::ofstream f(path, std::ios::binary);
+    // CreateFile and a checked WriteFile (Q-M13), so GetLastError says why a save failed.
+    const rews::UniqueFile f{::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (!f) return false;
-    f.write(body.data(), (std::streamsize)body.size());
-    return f.good();
+    return WriteReport(f.get(), req, format);
+}
+
+bool WriteReport(void* file, const ExportRequest& req, ExportFormat format)
+{
+    return rews::WriteAll(static_cast<HANDLE>(file), BuildReport(req, format));
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

@@ -3,6 +3,13 @@
 // runs the protocol detectors. Segment index drives the POP3, FTP and SMTP timing, the
 // same way the original keys off the packet index. Only the five plaintext auth schemes
 // the original handles are recovered here.
+//
+// Every byte here is untrusted network data. Each read is bounded by the std::string it
+// comes from. The original copies into fixed buffers (a 1022-character line, 128
+// characters of user and password, a 31-character IMAP tag, a decode buffer of 1000 or
+// 256 bytes). The recreation keeps the whole value instead, a recorded deviation.
+// Everything else follows the decompiled control flow, including its quirks, which the
+// tests pin (T-M4).
 #include "CredParser.h"
 #include "Columns.h"
 #include <cctype>
@@ -19,20 +26,17 @@ namespace
         {
             size_t k = 0;
             for (; k < nlen; ++k)
-                if (std::tolower((unsigned char)hay[i + k]) != std::tolower((unsigned char)needle[k])) break;
-            if (k == nlen) return (int)i;
+                if (std::tolower(static_cast<unsigned char>(hay[i + k])) != std::tolower(static_cast<unsigned char>(needle[k]))) break;
+            if (k == nlen) return static_cast<int>(i);
         }
         return -1;
     }
 
-    bool startsWithCI(const std::string& s, const char* prefix)
+    bool startsWithCI(const std::string& s, const std::string& prefix)
     {
-        size_t i = 0;
-        for (; prefix[i]; ++i)
-        {
-            if (i >= s.size()) return false;
-            if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)prefix[i])) return false;
-        }
+        if (prefix.size() > s.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) return false;
         return true;
     }
 
@@ -40,8 +44,15 @@ namespace
     {
         size_t i = 0;
         for (; i < a.size() && b[i]; ++i)
-            if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i])) return false;
+            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
         return i == a.size() && b[i] == 0;
+    }
+
+    // The original keeps every decoded value in a char buffer and reads it back as a C
+    // string, so a decoded NUL ends the value.
+    std::string cstr(const std::string& s)
+    {
+        return s.substr(0, s.find('\0'));
     }
 
     // Split on single spaces, dropping empty tokens. Matches sub_14000DBB8.
@@ -59,35 +70,76 @@ namespace
         return out;
     }
 
-    // Quote aware space split used by the IMAP LOGIN path. A quoted run becomes one
-    // token with the quotes removed, and trailing spaces inside a token are trimmed.
+    // The quote aware split of the IMAP LOGIN path, a literal port of the loop inside
+    // sub_14000DCF0. A token ends at an unquoted space or at the end of the line. When it
+    // holds a quote, the token is what lies between the first opening quote and the last
+    // closing quote. strchr("\"", c) also matches the terminating NUL, so an unterminated
+    // quote is closed by the end of the line. Leading spaces are then dropped by the
+    // original's counting loop, which stops early on a long run, and trailing spaces are
+    // trimmed. An empty token is kept.
     std::vector<std::string> splitQuoted(const std::string& s)
     {
         std::vector<std::string> out;
-        size_t i = 0;
-        while (i < s.size())
+        const auto at = [&s](size_t k) { return k < s.size() ? s[k] : '\0'; };
+        size_t pos = 0;   // index of the next character, the original's uVar20
+        size_t start = 0; // first character of the token, local_ae8
+        while (at(pos) != '\0')
         {
             bool inQuote = false;
-            size_t start = i;
-            int qOpen = -1, qClose = -1;
-            while (i < s.size())
+            long long qOpen = -1;
+            long long qClose = -1;
+            char c = '\0';
+            for (;;)
             {
-                char c = s[i];
-                if (c == '"')
+                c = at(pos);
+                if (c == '"' || c == '\0')
                 {
                     inQuote = !inQuote;
-                    if (inQuote) { if (qOpen < 0) qOpen = (int)(i - start); }
-                    else qClose = (int)(i - start);
+                    if (inQuote)
+                    {
+                        if (qOpen < 0) qOpen = static_cast<long long>(pos);
+                    }
+                    else
+                    {
+                        qClose = static_cast<long long>(pos);
+                    }
                 }
-                if (c == 0 || (c == ' ' && !inQuote)) break;
-                ++i;
+                if (c == '\0' || (c == ' ' && !inQuote)) break;
+                ++pos;
             }
-            size_t tokStart = start, tokLen = i - start;
-            if (qOpen >= 0 && qClose >= 0) { tokStart = start + qOpen + 1; tokLen = qClose - qOpen - 1; }
-            std::string tok = s.substr(tokStart, tokLen);
-            while (!tok.empty() && tok.back() == ' ') tok.pop_back();
-            out.emplace_back(tok);
-            if (i < s.size()) ++i;  // step past the delimiter
+            long long len = static_cast<long long>(pos) - static_cast<long long>(start);
+            size_t from = start;
+            if (qOpen >= 0 && qClose >= 0)
+            {
+                from = static_cast<size_t>(qOpen + 1);
+                len = qClose - qOpen - 1;
+            }
+            std::string tok;
+            if (len > 0)
+            {
+                long long counted = 0;
+                do
+                {
+                    if (at(from) == ' ')
+                    {
+                        --len;
+                        ++from;
+                    }
+                    ++counted;
+                } while (counted < len);
+                if (len > 0)
+                {
+                    tok = s.substr(from, static_cast<size_t>(len));
+                    while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+                }
+            }
+            out.emplace_back(std::move(tok));
+            start = pos;
+            if (c != '\0')
+            {
+                ++pos;
+                start = pos;
+            }
         }
         return out;
     }
@@ -115,34 +167,42 @@ namespace
         while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
         return line.substr(i);
     }
-}
 
-std::string Base64Decode(const std::string& in)
-{
-    auto val = [](char c) -> int {
+    // sub_140001C6C: the alphabet value, 0 for any other character.
+    int b64Value(char c)
+    {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
         if (c >= '0' && c <= '9') return c - '0' + 52;
         if (c == '+') return 62;
         if (c == '/') return 63;
         return 0;
-    };
+    }
+}
+
+// sub_140001CA8, without its output size cap. The input is read as a C string. Nothing
+// is decoded below three characters. A group of four is decoded while at least three
+// characters remain, and a short last group reads the terminator as value 0. A '=' in
+// the third or fourth place of a group ends the output after one or two bytes of that
+// group. Characters outside the alphabet count as 0, as in the original.
+std::string Base64Decode(const std::string& input)
+{
+    const std::string in = cstr(input);
     std::string out;
-    size_t i = 0;
-    while (i + 3 < in.size() || (i + 1 < in.size() && in.size() - i >= 2))
+    if (in.size() < 3) return out;
+    const size_t last = in.size() - 3;
+    const auto at = [&in](size_t k) { return k < in.size() ? in[k] : '\0'; };
+    for (size_t pos = 0; pos <= last; pos += 4)
     {
-        if (i + 1 >= in.size()) break;
-        int a = val(in[i]);
-        int b = val(in[i + 1]);
-        int c = (i + 2 < in.size()) ? val(in[i + 2]) : 0;
-        int d = (i + 3 < in.size()) ? val(in[i + 3]) : 0;
-        out.push_back((char)((a << 2) | (b >> 4)));
-        if (i + 2 < in.size() && in[i + 2] == '=') break;
-        out.push_back((char)((b << 4) | (c >> 2)));
-        if (i + 3 < in.size() && in[i + 3] == '=') break;
-        out.push_back((char)((c << 6) | d));
-        i += 4;
-        if (i + 3 >= in.size() && (i >= in.size() || in[i] == 0)) break;
+        const int a = b64Value(at(pos));
+        const int b = b64Value(at(pos + 1));
+        const int c = b64Value(at(pos + 2));
+        const int d = b64Value(at(pos + 3));
+        out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+        if (at(pos + 2) == '=') break;
+        out.push_back(static_cast<char>(((b << 4) | (c >> 2)) & 0xFF));
+        if (at(pos + 3) == '=') break;
+        out.push_back(static_cast<char>(((c << 6) | d) & 0xFF));
     }
     return out;
 }
@@ -150,10 +210,10 @@ std::string Base64Decode(const std::string& in)
 void ParseConnection(const Connection& conn, std::vector<Credential>& out)
 {
     std::string user, pass, imapTag;
-    int waitState = 0;        // v88: 1 SMTP after AUTH LOGIN, 2 POP3 marker, 3 IMAP after LOGIN
-    int userSeg = -1;         // v58
-    int authSeg = -1;         // v62
-    int smtpPrompts = 0;      // v47
+    int state = 0;            // local_res20: 1 SMTP after AUTH LOGIN, 2 POP3, 3 IMAP after LOGIN, 4 FTP
+    int userSeg = -1;         // local_aec
+    int authSeg = -1;         // local_adc
+    int smtpPrompts = 0;      // local_b28
 
     auto emit = [&](int proto, bool swap) {
         Credential c;
@@ -165,19 +225,19 @@ void ParseConnection(const Connection& conn, std::vector<Credential>& out)
         out.push_back(std::move(c));
     };
 
-    for (int seg = 0; seg < (int)conn.segments.size(); ++seg)
+    for (int seg = 0; seg < static_cast<int>(conn.segments.size()); ++seg)
     {
-        bool httpFlag = false;    // v48, reset per segment
-        int lineIdx = 0;          // v57
+        bool httpFlag = false;    // bVar3, reset per segment
+        int lineIdx = 0;          // local_af0
 
         for (const std::string& raw : splitLines(conn.segments[seg]))
         {
-            std::string i = lstripWs(raw);
+            const std::string i = lstripWs(raw);
 
-            int userPos = findCI(i, "user ");
-            int passPos = findCI(i, "pass ");
-            int getPos  = findCI(i, "get ");
-            int loginPos = findCI(i, "login ");
+            const int userPos = findCI(i, "user ");
+            const int passPos = findCI(i, "pass ");
+            const int getPos  = findCI(i, "get ");
+            const int loginPos = findCI(i, "login ");
 
             // HTTP basic auth: an Authorization header on a GET connection.
             if (httpFlag && findCI(i, "authorization") == 0)
@@ -185,8 +245,8 @@ void ParseConnection(const Connection& conn, std::vector<Credential>& out)
                 auto toks = splitSpace(i);
                 if (toks.size() >= 3 && ieq(toks[toks.size() - 2], "basic"))
                 {
-                    std::string dec = Base64Decode(toks.back());
-                    size_t colon = dec.find(':');
+                    const std::string dec = cstr(Base64Decode(toks.back()));
+                    const size_t colon = dec.find(':');
                     if (colon != std::string::npos)
                     {
                         user = dec.substr(0, colon);
@@ -199,13 +259,12 @@ void ParseConnection(const Connection& conn, std::vector<Credential>& out)
             }
             if (getPos == 0 && lineIdx == 0) httpFlag = true;
 
-            int proto26 = waitState;   // v26 mirrors v88 each line
-
-            // IMAP tagged response after a LOGIN closes the record.
-            if (waitState == 3 && !imapTag.empty() && startsWithCI(i, imapTag.c_str()))
+            // IMAP tagged response after a LOGIN closes the record. The original compares
+            // strlen(tag) characters, so an empty tag matches any line.
+            if (state == 3 && startsWithCI(i, imapTag))
             {
                 emit(PROTO_IMAP, true);
-                user.clear(); pass.clear(); waitState = 0;
+                user.clear(); pass.clear(); state = 0;
                 break;
             }
 
@@ -215,57 +274,65 @@ void ParseConnection(const Connection& conn, std::vector<Credential>& out)
                 auto toks = splitQuoted(i);
                 if (toks.size() == 4 && ieq(toks[1], "login"))
                 {
-                    proto26 = PROTO_IMAP; waitState = 3;
+                    state = 3;
                     user = toks[2]; pass = toks[3]; imapTag = toks[0];
                 }
             }
 
             // POP3 / FTP username line.
-            int userSegLocal = userSeg;
             if (userPos == 0 && user.empty())
             {
                 user = i.substr(5);
-                userSeg = seg; userSegLocal = seg;
+                userSeg = seg;
             }
 
-            // POP3 / FTP password line closes the record.
-            bool skipToSmtp = false;
+            // POP3 / FTP password line. It closes the record only when both values are
+            // non-empty. Without a user the line goes straight to the SMTP check.
+            bool replyCheck = true;
             if (passPos == 0 && pass.empty())
             {
-                if (user.empty()) skipToSmtp = true;
+                if (user.empty())
+                {
+                    replyCheck = false;
+                }
                 else
                 {
                     pass = i.substr(5);
-                    emit(proto26, true);
-                    user.clear(); pass.clear(); waitState = 0; proto26 = 0;
+                    if (!pass.empty())
+                    {
+                        emit(state, true);
+                        user.clear(); pass.clear(); state = 0;
+                    }
                 }
             }
 
-            // POP3 vs FTP: look at the server reply right after the username segment.
-            if (!skipToSmtp && !user.empty() && userSegLocal + 1 == seg)
+            // POP3 vs FTP: the server reply in the segment right after the username. A
+            // '+' marks POP3 and skips the SMTP check for this line, as the original does.
+            bool smtpCheck = true;
+            if (replyCheck && !user.empty() && userSeg + 1 == seg)
             {
-                if (!i.empty() && i[0] == '+') { waitState = 2; }
-                else
+                if (!i.empty() && i[0] == '+')
                 {
-                    if (!i.empty() && std::isdigit((unsigned char)i[0])) proto26 = PROTO_FTP;
-                    waitState = proto26;
+                    state = 2;
+                    smtpCheck = false;
+                }
+                else if (!i.empty() && std::isdigit(static_cast<unsigned char>(i[0])))
+                {
+                    state = 4;
                 }
             }
 
-            // SMTP AUTH LOGIN base64 handshake, gated on the SMTP state.
-            if (proto26 == PROTO_SMTP && authSeg >= 0)
+            // SMTP AUTH LOGIN base64 handshake, keyed off the segment distance from AUTH.
+            if (smtpCheck && state == 1)
             {
-                int d = seg - authSeg;
-                if (d == 1 || d == 3)
-                {
-                    if (startsWithCI(i, "334 ")) ++smtpPrompts;
-                }
+                const int d = seg - authSeg;
+                if ((d == 1 || d == 3) && startsWithCI(i, "334 ")) ++smtpPrompts;
                 if (d == 2 || d == 4)
                 {
                     auto toks = splitSpace(i);
                     if (toks.size() == 1)
                     {
-                        std::string dec = Base64Decode(toks[0]);
+                        const std::string dec = cstr(Base64Decode(toks[0]));
                         if (d == 2) user = dec;
                         if (d == 4)
                         {
@@ -273,7 +340,7 @@ void ParseConnection(const Connection& conn, std::vector<Credential>& out)
                             if (smtpPrompts == 2)
                             {
                                 emit(PROTO_SMTP, true);
-                                user.clear(); pass.clear(); waitState = 0;
+                                user.clear(); pass.clear(); state = 0;
                             }
                         }
                     }
@@ -286,7 +353,7 @@ void ParseConnection(const Connection& conn, std::vector<Credential>& out)
                 auto toks = splitSpace(i);
                 if (toks.size() == 2 && ieq(toks[0], "auth") && ieq(toks[1], "login"))
                 {
-                    waitState = 1; authSeg = seg; smtpPrompts = 0;
+                    state = 1; authSeg = seg; smtpPrompts = 0;
                 }
             }
 

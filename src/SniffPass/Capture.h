@@ -30,5 +30,10 @@ std::vector<Adapter> EnumerateAdapters();
 // the driver is absent.
 bool IsBackendAvailable(int method);
 
+// %ProgramFiles%\Microsoft Network Monitor 3\NmApi.dll, the default Network Monitor 3.x
+// install, tried by full path when NmApi.dll is not on the hardened search path. Empty
+// when the Program Files folder cannot be read.
+std::wstring NetMon3DefaultPath();
+
 // A short human name for a method, for status and message text.
 const wchar_t* CaptureMethodName(int method);

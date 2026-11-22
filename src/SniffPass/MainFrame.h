@@ -16,8 +16,12 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/LightToolbarFrame.h"
 #include "Records.h"
 #include "Columns.h"
 #include "Config.h"
@@ -27,7 +31,9 @@
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
 public:
     DECLARE_FRAME_WND_CLASS(L"SniffPass", IDR_MAIN_MENU)
@@ -39,8 +45,9 @@ public:
     std::vector<PasswordRecord> m_records;
 
     HACCEL m_hAccel = nullptr;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr;   // owned by the dialog, which deletes itself
     UINT m_uFindMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
+    rews::TempReportList m_reports;          // HTML reports, deleted at exit (S-M20)
 
     BOOL PreTranslateMessage(MSG* pMsg) override
     {
@@ -50,7 +57,7 @@ public:
     }
 
     BEGIN_MSG_MAP(CMainFrame)
-        MSG_WM_ERASEBKGND(OnEraseBkgnd)
+        CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
         if (uMsg == m_uFindMsg) { OnFindReplaceMsg(lParam); lResult = 0; return TRUE; }
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
@@ -83,7 +90,6 @@ public:
         COMMAND_ID_HANDLER(ID_SP_EXIT, OnExit)
         CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-    LRESULT OnEraseBkgnd(CDCHandle dc) { return FillFrameBtnFace(m_hWnd, dc); }
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT)
@@ -336,8 +342,22 @@ public:
             r.rowCount = (int)rows.size();
             r.cell = [base, rows](int row, int col) { return base.cell(rows[row], col); };
         }
-        WriteReport(dlg.m_szFileName, r, fmt);
+        // The original reports a failed save with its error box (sub_14000AC4C).
+        if (!WriteReport(dlg.m_szFileName, r, fmt)) ShowError(::GetLastError());
         return 0;
+    }
+
+    // sub_140004CE0: "Error %d: %s" with the system text, caption "Error", MB_ICONWARNING.
+    void ShowError(DWORD code)
+    {
+        wchar_t* sys = nullptr;
+        const DWORD n = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                             FORMAT_MESSAGE_IGNORE_INSERTS,
+                                         nullptr, code, 0, reinterpret_cast<LPWSTR>(&sys), 0, nullptr);
+        std::wstring msg = L"Error " + std::to_wstring(static_cast<int>(code)) + L": ";
+        msg += (n != 0 && sys != nullptr) ? sys : L"Unknown Error";
+        if (sys != nullptr) ::LocalFree(sys);
+        MessageBoxW(msg.c_str(), L"Error", MB_OK | MB_ICONWARNING);
     }
 
     LRESULT OnCopy(WORD, WORD, HWND, BOOL&)
@@ -349,7 +369,8 @@ public:
         r.addHeaderLine = false;
         r.rowCount = (int)rows.size();
         r.cell = [&](int row, int col) { return base.cell(rows[row], col); };
-        CopyToClipboard(BuildReport(r, ExportFormat::Tab));
+        // Passwords stay out of clipboard history and cloud sync (S-L34).
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, Widen(BuildReport(r, ExportFormat::Tab)), rews::Privacy::Secret));
         return 0;
     }
 
@@ -376,12 +397,14 @@ public:
                 r.cell = [base, rows](int row, int col) { return base.cell(rows[row], col); };
             }
         }
-        wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        ::GetTempFileNameW(dir, L"spw", 0, tmp);
-        std::wstring html = tmp; html += L".html";
-        WriteReport(html, r, ExportFormat::HtmlHorizontal);
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        // Created link-safe in %TEMP% (S-M7), written through its handle, and deleted
+        // when the tool exits, because it holds passwords (S-M20).
+        auto report = rews::CreateTempReport(L"spw", L".html");
+        if (!report) { ShowError(::GetLastError()); return; }
+        m_reports.Add(report->path);
+        if (!WriteReport(report->file.get(), r, ExportFormat::HtmlHorizontal)) { ShowError(::GetLastError()); return; }
+        report->file.reset();
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     LRESULT OnHtmlAll(WORD, WORD, HWND, BOOL&) { ShowHtml(false); return 0; }
     LRESULT OnHtmlSel(WORD, WORD, HWND, BOOL&) { ShowHtml(true); return 0; }
@@ -432,8 +455,11 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
-        m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        // The dialog deletes itself once its window exists, so it is handed over only
+        // after Create succeeded (B-L12).
+        auto dlg = std::make_unique<CFindReplaceDialog>();
+        if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr) return 0;
+        m_pFind = dlg.release();
         return 0;
     }
     void OnFindReplaceMsg(LPARAM lParam)
@@ -467,21 +493,6 @@ public:
         }
     }
 
-    void CopyToClipboard(const std::string& ansi)
-    {
-        std::wstring text = Widen(ansi);
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
-    }
-
     void OnDestroy()
     {
         if (!m_noSaveLoad)
@@ -492,6 +503,9 @@ public:
             if (GetWindowPlacement(&m_cfg.placement)) m_cfg.havePlacement = true;
             m_cfg.save();
         }
+        // A report a browser still holds open cannot be deleted. Nothing more can be done
+        // about it at exit, so the count is not shown.
+        static_cast<void>(m_reports.DeleteAll());
         PostQuitMessage(0);
     }
 };
