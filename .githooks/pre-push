@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs the sensitive-data guard again, then the local-only differential against
+# the original binaries when REWS_TARGETS points at them and tests/regress.ps1
+# exists. That lane stays local because the originals are not redistributable
+# and no self-hosted runner may reach this machine while the repo is public.
+top="$(git rev-parse --show-toplevel)"
+if command -v pwsh >/dev/null 2>&1; then ps=pwsh; else ps=powershell.exe; fi
+"$ps" -NoProfile -ExecutionPolicy Bypass -File "$top/tests/check-sensitive.ps1" || exit 1
+if [ -n "$REWS_TARGETS" ] && [ -f "$top/tests/regress.ps1" ]; then
+    exec "$ps" -NoProfile -ExecutionPolicy Bypass -File "$top/tests/regress.ps1"
+fi
+exit 0

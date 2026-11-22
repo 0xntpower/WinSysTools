@@ -1,0 +1,56 @@
+# Text files are stored with LF in the index and checked out per platform,
+# except where a rule below pins the working-tree bytes.
+* text=auto
+
+# Visual Studio and MSBuild files are CRLF in every checkout.
+*.sln               text eol=crlf
+*.vcxproj           text eol=crlf
+*.vcxproj.filters   text eol=crlf
+*.props             text eol=crlf
+*.targets           text eol=crlf
+
+# Manifests are embedded verbatim through the .rc files, so their bytes must not
+# depend on core.autocrlf. CRLF is what every build so far has embedded.
+*.manifest          text eol=crlf
+src/*/res/*.txt     text eol=crlf
+
+# Raw resource data that only happens to carry a .txt name. Never converted.
+src/*/res/BIN*.txt  -text
+
+# Resource scripts. The ASCII and UTF-8 ones are text with CRLF. Git detects
+# the UTF-16 ones as binary under text=auto, and the list below pins that, so a
+# UTF-16 script is never converted.
+*.rc                text=auto eol=crlf
+src/Autologon/res/Autologon.rc                           -text
+src/Autoruns/res/Autoruns.rc                             -text
+src/CredentialsFileView/res/CredentialsFileView.rc       -text
+src/DebugView/res/DebugView.rc                           -text
+src/FileTypesMan/res/FileTypesMan.rc                     -text
+src/HeapMemView/res/HeapMemView.rc                       -text
+src/MIMEView/res/MIMEView.rc                             -text
+src/OfficeIns/res/OfficeIns.rc                           -text
+src/PreviousFilesRecovery/res/PreviousFilesRecovery.rc   -text
+src/ProductKeyScanner/res/ProductKeyScanner.rc           -text
+src/RamMap/res/RamMap.rc                                 -text
+src/ShadowCopyView/res/ShadowCopyView.rc                 -text
+src/SimpleProgramDebugger/res/SimpleProgramDebugger.rc   -text
+src/SniffPass/res/SniffPass.rc                           -text
+src/TaskSchedulerView/res/TaskSchedulerView.rc           -text
+src/VMMap/res/VMMap.rc                                   -text
+src/VNCPassView/res/VNCPassView.rc                       -text
+src/WinObj/res/WinObj.rc                                 -text
+src/WinUpdatesView/res/WinUpdatesView.rc                 -text
+src/iconsext/res/iconsext.rc                             -text
+src/rdpv/res/rdpv.rc                                     -text
+src/smsniff/res/smsniff.rc                               -text
+
+# Vendored headers stay byte-identical to the upstream drop (CRLF).
+third_party/**      -text
+
+# Hook scripts run under sh and need LF.
+.githooks/*         text eol=lf
+
+# Binary resources.
+*.ico               binary
+*.bmp               binary
+*.cur               binary

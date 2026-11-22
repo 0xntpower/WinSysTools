@@ -1,0 +1,26 @@
+<Project>
+  <!--
+    Imported early, from Microsoft.Cpp.Default.props, after each project's
+    Globals group and before its configuration groups. It can therefore pin
+    values that Microsoft.Cpp.props reads (the SDK, the host tools, the Spectre
+    libraries), but any compiler or linker setting placed here loses to the
+    project's own ItemDefinitionGroup. Those live in Directory.Build.targets.
+
+    WtlIncludeDir defaults to the vendored WTL 10.0.10320 headers. Override it
+    with /p:WtlIncludeDir=... or a WtlIncludeDir environment variable.
+
+    RewsBuildRoot, when set (tests\build-matrix.ps1 sets it), moves every
+    project's output and intermediate folders under one root, one folder per
+    project and configuration. Unset, the default in-tree folders stay.
+  -->
+  <PropertyGroup>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <PreferredToolArchitecture>x64</PreferredToolArchitecture>
+    <WtlIncludeDir Condition="'$(WtlIncludeDir)'==''">$(MSBuildThisFileDirectory)third_party\wtl\include\</WtlIncludeDir>
+    <SpectreMitigation Condition="'$(Configuration)'=='Release'">Spectre</SpectreMitigation>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(RewsBuildRoot)'!=''">
+    <OutDir>$(RewsBuildRoot)\out\$(MSBuildProjectName)_$(Platform)_$(Configuration)\</OutDir>
+    <IntDir>$(RewsBuildRoot)\obj\$(MSBuildProjectName)_$(Platform)_$(Configuration)\</IntDir>
+  </PropertyGroup>
+</Project>
