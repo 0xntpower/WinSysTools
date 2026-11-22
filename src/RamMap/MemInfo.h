@@ -26,10 +26,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <array>
+#include "../common/NtDefs.h"
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -173,14 +176,25 @@ namespace ram
             ULONG ResidentSystemDriverPage;
         };
 
-        using NtQSI = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+        // These two records are not in common\NtDefs.h, so they carry their own
+        // checks against the documented layout (A-M8).
+#if defined(_WIN64)
+        static_assert(sizeof(SYSTEM_MEMORY_LIST_INFORMATION) == 176);
+#elif defined(_M_IX86)
+        static_assert(sizeof(SYSTEM_MEMORY_LIST_INFORMATION) == 88);
+#endif
+        static_assert(sizeof(SYSTEM_PERFORMANCE_INFORMATION) == 0xB0);
+        static_assert(offsetof(SYSTEM_PERFORMANCE_INFORMATION, AvailablePages) == 0x2C);
+        static_assert(offsetof(SYSTEM_PERFORMANCE_INFORMATION, PagedPoolPages) == 0x70);
+        static_assert(offsetof(SYSTEM_PERFORMANCE_INFORMATION, TotalSystemDriverPages) == 0x90);
+        static_assert(offsetof(SYSTEM_PERFORMANCE_INFORMATION, ResidentSystemCachePage) == 0xA4);
+
+        using NtQSI = rews::nt::NtQuerySystemInformationFn;
         using NtSSI = LONG(NTAPI*)(ULONG, PVOID, ULONG);
 
         [[nodiscard]] inline NtQSI QuerySysInfo()
         {
-            static NtQSI fn = reinterpret_cast<NtQSI>(::GetProcAddress(
-                ::GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
-            return fn;
+            return rews::nt::QuerySystemInformationEntry();
         }
         [[nodiscard]] inline NtSSI SetSysInfo()
         {
@@ -265,6 +279,52 @@ namespace ram
         constexpr WORD kMemoryLarge48 = 0x0400;
         constexpr WORD kMemoryLarge64 = 0x0800;
 
+#if defined(_WIN64)
+        static_assert(sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR) == 20);
+        static_assert(offsetof(CM_RESOURCE_LIST, List) == 4);
+        static_assert(offsetof(CM_FULL_RESOURCE_DESCRIPTOR, PartialResourceList) == 8);
+#endif
+
+        // Walk a CM_RESOURCE_LIST blob and add its memory ranges. Every read
+        // stays inside [data, data + size), however the counts are set.
+        inline void ParseRanges(const BYTE* data, size_t size, Snapshot& s)
+        {
+            if (size < sizeof(CM_RESOURCE_LIST))
+            {
+                return;
+            }
+            const auto* list = reinterpret_cast<const CM_RESOURCE_LIST*>(data);
+            const BYTE* end = data + size;
+            const BYTE* p = reinterpret_cast<const BYTE*>(&list->List[0]);
+            for (DWORD f = 0; f < list->Count && static_cast<size_t>(end - p) >= sizeof(CM_FULL_RESOURCE_DESCRIPTOR); ++f)
+            {
+                const auto* full = reinterpret_cast<const CM_FULL_RESOURCE_DESCRIPTOR*>(p);
+                const DWORD count = full->PartialResourceList.Count;
+                const auto* d = &full->PartialResourceList.PartialDescriptors[0];
+                for (DWORD i = 0; i < count && static_cast<size_t>(end - reinterpret_cast<const BYTE*>(d)) >=
+                                                   sizeof(CM_PARTIAL_RESOURCE_DESCRIPTOR);
+                     ++i, ++d)
+                {
+                    if (d->Type == kCmResourceTypeMemory || d->Type == kCmResourceTypeMemoryLarge)
+                    {
+                        uint64_t len = d->u.Memory.Length;
+                        if (d->Type == kCmResourceTypeMemoryLarge)
+                        {
+                            if (d->Flags & kMemoryLarge40) { len <<= 8; }
+                            else if (d->Flags & kMemoryLarge48) { len <<= 16; }
+                            else if (d->Flags & kMemoryLarge64) { len <<= 32; }
+                        }
+                        Range r;
+                        r.start = static_cast<uint64_t>(d->u.Memory.Start.QuadPart);
+                        r.size = len;
+                        s.rangesTotal += len;
+                        s.ranges.push_back(r);
+                    }
+                }
+                p = reinterpret_cast<const BYTE*>(d);
+            }
+        }
+
         inline void ReadPhysicalRanges(Snapshot& s)
         {
             HKEY key = nullptr;
@@ -289,36 +349,7 @@ namespace ram
                 return;
             }
             ::RegCloseKey(key);
-
-            const auto* list = reinterpret_cast<const CM_RESOURCE_LIST*>(buf.data());
-            const BYTE* end = buf.data() + buf.size();
-            const BYTE* p = reinterpret_cast<const BYTE*>(&list->List[0]);
-            for (DWORD f = 0; f < list->Count && p + sizeof(CM_FULL_RESOURCE_DESCRIPTOR) <= end; ++f)
-            {
-                const auto* full = reinterpret_cast<const CM_FULL_RESOURCE_DESCRIPTOR*>(p);
-                const DWORD count = full->PartialResourceList.Count;
-                const auto* d = &full->PartialResourceList.PartialDescriptors[0];
-                for (DWORD i = 0; i < count
-                     && reinterpret_cast<const BYTE*>(d + 1) <= end; ++i, ++d)
-                {
-                    if (d->Type == kCmResourceTypeMemory || d->Type == kCmResourceTypeMemoryLarge)
-                    {
-                        uint64_t len = d->u.Memory.Length;
-                        if (d->Type == kCmResourceTypeMemoryLarge)
-                        {
-                            if (d->Flags & kMemoryLarge40) { len <<= 8; }
-                            else if (d->Flags & kMemoryLarge48) { len <<= 16; }
-                            else if (d->Flags & kMemoryLarge64) { len <<= 32; }
-                        }
-                        Range r;
-                        r.start = static_cast<uint64_t>(d->u.Memory.Start.QuadPart);
-                        r.size = len;
-                        s.rangesTotal += len;
-                        s.ranges.push_back(r);
-                    }
-                }
-                p = reinterpret_cast<const BYTE*>(d);
-            }
+            ParseRanges(buf.data(), std::min<size_t>(buf.size(), cb), s);
         }
     }
 

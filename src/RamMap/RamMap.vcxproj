@@ -66,7 +66,7 @@
     <ClInclude Include="MainFrame.h" />
     <ClInclude Include="Dialogs.h" />
     <ClInclude Include="MemInfo.h" />
-    <ClInclude Include="Eula.h" />
+    <ClInclude Include="Settings.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
