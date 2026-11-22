@@ -4,13 +4,14 @@
 // bodies are unchanged: the connect flow that seeds the tree from the naming
 // contexts, the lazy child enumeration on expand, the attribute read and list
 // fill, the draggable splitter, the config load and save, and the toolbar-light
-// fix (PinToolbarLight after the toolbar is made, OnEraseBkgnd filling the frame
-// with button-face).
+// fix (PinToolbarLight after the toolbar is made, the LightToolbarFrame mixin
+// filling the frame with button-face).
 #include "MainFrame.h"
 
 #include "AdClient.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "Settings.h"
 
 #include <algorithm>
 #include <string>
@@ -23,11 +24,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
         return TRUE;
     }
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
-}
-
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
 }
 
 // ---- creation -------------------------------------------------------
@@ -601,45 +597,32 @@ void CMainFrame::OnLButtonUp(UINT, CPoint)
 }
 
 // ---- config ---------------------------------------------------------
-std::wstring CMainFrame::IniPath()
-{
-    wchar_t exe[MAX_PATH]{};
-    ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring p = exe;
-    const size_t slash = p.rfind(L'\\');
-    if (slash != std::wstring::npos)
-    {
-        p.resize(slash + 1);
-    }
-    return p + L"ADExplorer.ini";
-}
-
+// HKCU\Software\MSDART\Active Directory Explorer, ExplorerPos and ExplorerSplit,
+// as the original (A-M2, see Settings.h).
 void CMainFrame::LoadConfig()
 {
-    const std::wstring ini = IniPath();
-    const wchar_t* f = ini.c_str();
-    m_treeW = static_cast<int>(::GetPrivateProfileIntW(L"Settings", L"TreeWidth", 240, f));
-    WINDOWPLACEMENT wp{};
-    if (::GetPrivateProfileStructW(L"Settings", L"WinPos", &wp, sizeof(wp), f) && wp.length == sizeof(wp))
+    const adexplorer::Settings s = adexplorer::LoadSettings(HKEY_CURRENT_USER, adexplorer::kSettingsKey);
+    if (s.haveSplit)
     {
-        m_placement = wp;
+        m_treeW = s.split;
+    }
+    if (s.havePlacement)
+    {
+        m_placement = s.placement;
         m_havePlacement = true;
     }
 }
 
 void CMainFrame::SaveConfig()
 {
-    const std::wstring ini = IniPath();
-    const wchar_t* f = ini.c_str();
-    wchar_t b[16] = {};
-    _snwprintf_s(b, _TRUNCATE, L"%d", m_treeW);
-    ::WritePrivateProfileStringW(L"Settings", L"TreeWidth", b, f);
-    WINDOWPLACEMENT wp{};
-    wp.length = sizeof(wp);
-    if (GetWindowPlacement(&wp))
-    {
-        ::WritePrivateProfileStructW(L"Settings", L"WinPos", &wp, sizeof(wp), f);
-    }
+    adexplorer::Settings s;
+    s.placement.length = sizeof(s.placement);
+    s.havePlacement = GetWindowPlacement(&s.placement) != FALSE;
+    s.split = m_treeW;
+    s.haveSplit = true;
+    // The window is closing, so a failed write has nowhere to be shown. HKCU is
+    // writable for the user, unlike the exe folder the INI used to sit in.
+    static_cast<void>(adexplorer::SaveSettings(HKEY_CURRENT_USER, adexplorer::kSettingsKey, s));
 }
 
 void CMainFrame::OnDestroy()

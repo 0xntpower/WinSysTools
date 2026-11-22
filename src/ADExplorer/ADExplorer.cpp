@@ -6,8 +6,8 @@
 // HKCU\Software\Sysinternals\Active Directory Explorer, value EulaAccepted
 // (REG_DWORD), recovered from sub_140001F90 in ADExplorer64.exe. A set flag or
 // the -accepteula switch records consent under the per-tool key without prompting.
-// Window placement and settings live under HKCU\Software\MSDART\Active Directory
-// Explorer in the original, stored in an .ini beside the exe here.
+// Window placement and the splitter position live under HKCU\Software\MSDART\
+// Active Directory Explorer, as in the original (Settings.h).
 //
 // Command line (original usage string):
 //   adexplorer [-snapshot <connection-string> <snapshot-file>] [-noconnectprompt]
@@ -24,14 +24,30 @@
 #include "resource.h"
 #include "AdClient.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
+#include "../common/Eula.h"
 
 CAppModule _Module;
 
 namespace
 {
-    constexpr wchar_t kSuiteKey[] = L"Software\\Sysinternals";
-    constexpr wchar_t kAppKey[] = L"Software\\Sysinternals\\Active Directory Explorer";
-    constexpr wchar_t kEulaValue[] = L"EulaAccepted";
+    // sub_140001F90 reads HKLM and HKCU Software\Sysinternals, then the per-tool
+    // key, with KEY_WOW64_64KEY. The per-tool flag is written on every accepted run.
+    constexpr rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\Active Directory Explorer",
+        L"Active Directory Explorer License Agreement",
+        L"Active Directory Explorer license terms.\r\n\r\n"
+        L"This is an independent, source-accurate recreation of the Sysinternals "
+        L"Active Directory Explorer utility. It browses and reads an Active "
+        L"Directory or LDAP directory.\r\n\r\n"
+        L"You can also use the /accepteula command-line switch to accept the terms.\r\n\r\n"
+        L"Do you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
 
     std::vector<std::wstring> Args()
     {
@@ -56,60 +72,6 @@ namespace
             {
                 return true;
             }
-        }
-        return false;
-    }
-
-    bool EulaFlagSet(HKEY root, const wchar_t* sub)
-    {
-        HKEY key = nullptr;
-        if (::RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0, cb = sizeof(data);
-        const LSTATUS st = ::RegQueryValueExW(key, kEulaValue, nullptr, nullptr, reinterpret_cast<LPBYTE>(&data), &cb);
-        ::RegCloseKey(key);
-        return st == ERROR_SUCCESS && data != 0;
-    }
-
-    bool EulaAccepted()
-    {
-        return EulaFlagSet(HKEY_LOCAL_MACHINE, kSuiteKey) || EulaFlagSet(HKEY_CURRENT_USER, kSuiteKey) ||
-               EulaFlagSet(HKEY_CURRENT_USER, kAppKey);
-    }
-
-    void WriteEulaAccepted()
-    {
-        HKEY key = nullptr;
-        if (::RegCreateKeyExW(HKEY_CURRENT_USER, kAppKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) ==
-            ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            ::RegSetValueExW(key, kEulaValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            ::RegCloseKey(key);
-        }
-    }
-
-    bool AcceptEula(bool acceptFlag)
-    {
-        if (acceptFlag || EulaAccepted())
-        {
-            WriteEulaAccepted();
-            return true;
-        }
-        const int r = ::MessageBoxW(nullptr,
-                                    L"Active Directory Explorer license terms.\r\n\r\n"
-                                    L"This is an independent, source-accurate recreation of the Sysinternals "
-                                    L"Active Directory Explorer utility. It browses and reads an Active "
-                                    L"Directory or LDAP directory.\r\n\r\n"
-                                    L"You can also use the /accepteula command-line switch to accept the terms.\r\n\r\n"
-                                    L"Do you accept the license terms?",
-                                    L"Active Directory Explorer License Agreement", MB_YESNO | MB_ICONINFORMATION);
-        if (r == IDYES)
-        {
-            WriteEulaAccepted();
-            return true;
         }
         return false;
     }
@@ -190,12 +152,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     const bool acceptFlag = HasFlag(a, L"-accepteula") || HasFlag(a, L"/accepteula");
     const bool noConnectPrompt = HasFlag(a, L"-noconnectprompt") || HasFlag(a, L"/noconnectprompt");
 
-    if (!AcceptEula(acceptFlag))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, acceptFlag))
     {
         return 0;
     }
 
-    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // The original calls CoInitialize (an STA). ADSI needs it, so a failure ends the run.
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
+    if (!com.ok())
+    {
+        return 1;
+    }
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES | ICC_COOL_CLASSES | ICC_BAR_CLASSES |
                                               ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_LINK_CLASS};
@@ -204,13 +171,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     {
         ::MessageBoxW(nullptr, L"Error: Cannot load the common control classes.", L"Active Directory Explorer",
                       MB_ICONERROR);
-        ::CoUninitialize();
         return 1;
     }
 
-    _Module.Init(nullptr, hInstance);
+    if (FAILED(_Module.Init(nullptr, hInstance)))
+    {
+        return 1;
+    }
     const int ret = RunGui(nCmdShow, !noConnectPrompt);
     _Module.Term();
-    ::CoUninitialize();
     return ret;
 }

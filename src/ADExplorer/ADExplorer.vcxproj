@@ -41,7 +41,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>comctl32.lib;shell32.lib;advapi32.lib;comdlg32.lib;ole32.lib;oleaut32.lib;gdi32.lib;user32.lib;uxtheme.lib;activeds.lib;adsiid.lib;wldap32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>comctl32.lib;shell32.lib;advapi32.lib;comdlg32.lib;ole32.lib;oleaut32.lib;gdi32.lib;user32.lib;uxtheme.lib;activeds.lib;adsiid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -67,6 +67,7 @@
     <ClInclude Include="MainFrame.h" />
     <ClInclude Include="Dialogs.h" />
     <ClInclude Include="AdClient.h" />
+    <ClInclude Include="Settings.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
