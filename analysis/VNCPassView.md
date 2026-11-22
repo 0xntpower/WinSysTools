@@ -47,7 +47,13 @@ That is the fixed, well-known VNC obfuscation key (decimal 23, 82, 107, 6, 35, 7
 - `sub_40229A` is the d3des `des` block function (scrunch, `sub_402315` = desfunc, unscrun).
 - Per block it DES-decrypts the ciphertext under the fixed key and writes plaintext. The result is NUL-terminated at `len/8`. VNC passwords are ASCII and capped at 8 characters.
 
-VNC stores a password by DES-**encrypting** the plaintext with this key, so recovery is a straight DES-**decrypt**. The reconstruction implements a clean standard DES rather than transliterating the d3des tables, which is behaviourally identical for ECB.
+VNC stores a password by DES-**encrypting** the plaintext with this key, so recovery is a straight DES-**decrypt**. The reconstruction implements a clean standard DES rather than transliterating the d3des tables.
+
+**Key bit order (fixed 2026-11-22).** VNC's d3des reads each key byte least significant bit first, because its `bytebit` table is reversed against textbook DES. A textbook DES therefore needs the constant above with every byte bit-mirrored, `E8 4A D6 60 C4 72 1A E0`. The first recreation used the raw bytes and decoded every real blob to garbage. Its self-test only round-tripped through the same key, and the `/s` validation ran on a machine with no VNC installed, so neither caught it. `selfTest()` now also decrypts the published VNC ciphertext `D7 A5 14 D8 C5 56 AA DE` and expects `Secure!`.
+
+Validation of the fix: the same synthetic blob was written to `HKCU\Software\TightVNC\Server\Password` and both binaries were run with the save switches. The original and the rebuild both report `Secure!`, and `/stab` (24 bytes) and `/sxml` (195 bytes) are byte-identical. The test key was deleted afterwards.
+
+Open fidelity gaps found during that run, not yet fixed: `/stext` lacks the original's leading `=====` separator line, and `/shtml` uses a different page template from the original's HTML 3.2 report.
 
 ## Record struct (276 bytes, 0x114) — built by `sub_4018A7`
 The raw 264-byte struct from `sub_4088EF` is copied into a record object (vtable `off_40944C`):

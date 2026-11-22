@@ -7,8 +7,10 @@
 // at a time in sub_4088EF -- exactly the constant below.
 //
 // This is a clean, standard DES rather than a transliteration of the d3des tables.
-// It is behaviourally identical for ECB because d3des is standard DES. selfTest()
-// proves the core against the FIPS DES test vector and proves the VNC round trip.
+// VNC's d3des reads each key byte least significant bit first (its bytebit table is
+// reversed), so in textbook-DES terms the key is the sub_4088EF constant with every
+// byte bit-mirrored. selfTest() proves the core against the FIPS DES test vector and
+// proves the VNC decrypt against a published VNC ciphertext.
 #pragma once
 #include <cstdint>
 #include <array>
@@ -16,9 +18,10 @@
 
 namespace des
 {
-    // Recovered from VNCPassView sub_4088EF -- the fixed VNC DES key.
+    // The fixed VNC DES key. sub_4088EF writes 17 52 6B 06 23 4E 58 07, which d3des
+    // consumes low bit first. This is the same key in textbook-DES bit order.
     inline constexpr std::array<uint8_t, 8> kVncKey = {
-        0x17, 0x52, 0x6B, 0x06, 0x23, 0x4E, 0x58, 0x07
+        0xE8, 0x4A, 0xD6, 0x60, 0xC4, 0x72, 0x1A, 0xE0
     };
 
     void encryptBlock(const uint8_t key[8], const uint8_t in[8], uint8_t out[8]);

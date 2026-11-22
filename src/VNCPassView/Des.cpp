@@ -178,6 +178,11 @@ bool selfTest()
     if (std::memcmp(recovered, pw, 8) != 0) return false;
     if (vncDecrypt(stored, 8) != "test1234") return false;
 
+    // 3) Known answer from outside this code: a real VNC server stores "Secure!" as
+    // this ciphertext. A round trip through the same key cannot catch a wrong key.
+    const uint8_t vncSecure[8] = {0xD7,0xA5,0x14,0xD8,0xC5,0x56,0xAA,0xDE};
+    if (vncDecrypt(vncSecure, 8) != "Secure!") return false;
+
     return true;
 }
 }
