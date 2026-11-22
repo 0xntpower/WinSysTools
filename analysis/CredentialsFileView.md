@@ -122,7 +122,8 @@ Seven formats through the older NirSoft engine: Text (/stext), Tab Delimited (/s
 (/scomma). Other switches: /nosaveload, /deleteregkey, /savelangfile, /cfg, /StartDecrypt. The
 recreation also adds /selftest for the decoder self-check. The HTML report title is the list
 caption "Items List" (string id 8), with the "Created by using CredentialsFileView" nirsoft
-link. The XML declaration is `<?xml version="1.0" encoding="ISO-8859-1" ?>`.
+link. The XML declaration is `<?xml version="1.0" encoding="ISO-8859-1" ?>` in ANSI mode and
+`<?xml version="1.0" ?>` otherwise (corrected 2026-11-22, see the F3a section).
 
 ## Manifest
 
@@ -186,7 +187,8 @@ thirteen columns in the correct order for /scomma and /stabular, and the HTML an
 matches the extracted templates: the HTML 3.2 DOCTYPE, the meta content-type, the "Items List"
 title, the nirsoft "Created by using" link, the `<th nowrap>` header cells, and the XML
 declaration with ISO-8859-1. No real credential data was exported, since the scan folder was
-empty.
+empty. (Superseded 2026-11-22 by the F3a section: the meta tag, the closed cells, the tabular
+title line and the fixed ISO-8859-1 declaration were not what the original writes.)
 
 ### Build
 
@@ -300,6 +302,10 @@ Collected 2026-11-22. Each entry is a deliberate difference from the original.
   deleted when the tool exits (S-M7, S-M20).
 - Copy keeps the text out of clipboard history and cloud clipboard (S-L34).
 - The HTML credit line links to this project (see "Recreation credit").
+- XML values (recorded 2026-11-22, F3a). The original runs XML values through its HTML
+  escaper (`sub_140001ABC`), which writes LF as a `br` tag and U+FFB0 as the `deg` entity.
+  Neither is allowed in XML, so the file would not parse. The recreation escapes XML values
+  with the shared XML escaper, which keeps LF and leaves U+FFB0 alone.
 
 ## Recreation credit (2026-11-18)
 
@@ -344,7 +350,7 @@ rule line around each text block, headerless fixed-width tabular columns and unc
 cells with that engine, where this recreation writes a different layout. The same is likely
 here, but CredentialsFileView's own output was never captured, and running the original
 here would decrypt this machine's real credentials. It needs the WinLab VM with a synthetic
-`cmdkey /generic` credential.
+`cmdkey /generic` credential. (Closed from IDA by F3a, see below.)
 
 Other changes: the three combo boxes in the Decryption Options dialog are
 direct-initialised (B-M1) and the unused `bottom` local is gone (B-M2), so the project drops
@@ -371,3 +377,53 @@ Validation:
   and one dropped 01 byte.
 - Build: Debug and Release x64, no warnings, no opt-out left, hardening clean, `/selftest`
   exit 0 in both.
+
+## Export layouts from the original's engine (F3a, 2026-11-22)
+
+The original was not run. Its exports need a decrypted list, its decrypt modes either take
+the login password or need elevation, and nothing showed that it could be held to a folder
+holding only a synthetic credential. So, as the brief allows, the layouts were rebuilt from
+IDA. The engine is the one the VNCPassView original uses, whose output G4 compared byte for
+byte, in its newer Unicode form:
+
+- Save loop `sub_14000E754`: BOM (FF FE, or EF BB BF in UTF-8), then a title line before the
+  tab and comma rows. The engine constructor `sub_14000BE84` sets that flag (`+0x36C`) to 1
+  and nothing clears it.
+- Text `sub_14000D2E4`: a rule of 50 `=`, `%-18s: %s` per column, the rule, an empty line.
+- Tab `sub_14000D414`: every field, the last one too, followed by a tab, titles first.
+- Tabular `sub_14000D204`: `%-20.20s ` per column, no title line. The column table at
+  `0x1400250C0` (48-byte records: index, mask 6, format 0, width, title id, three zeros, the
+  nowrap flag 1, tabular width 20) gives 20 for all thirteen columns.
+- Comma `sub_14000DDF4`: quoted only for a comma, a quote, CR or LF, quotes doubled, titles
+  first. Unchanged.
+- HTML framing `sub_14000E594` and `sub_14000CB04`: DOCTYPE, `<html><head><title>`, ` <h3>`,
+  the credit line built from string 6 (`Created by using`). The charset meta tag and the
+  right-to-left table come only from a language file (`sub_14000F574`), so none is written.
+- `/shtml`: `<table border="1" cellpadding="5"><tr bgcolor="E0E0E0">` (`sub_14000AE24`
+  returns E0E0E0), one `<th>title` line per column with no width and no font, rows of
+  `<td bgcolor=#FFFFFF nowrap>value` (`sub_14000D4D4` takes a one-stop gradient of FFFFFF),
+  `</table>` and `</body></html>` at the end (`sub_14000DAA4`).
+- `/sverhtml` (`sub_14000CCE4`): per item `<table border="1" cellpadding="5">`, one
+  `<tr><td bgcolor="E0E0E0" nowrap><b>title</b><td bgcolor=#FFFFFF nowrap>value` line per
+  column, then `</table><p>`.
+- HTML values (`sub_140001ABC`): ampersand, less-than, greater-than and double quote become
+  entities, LF a `br` tag, U+FFB0 the `deg` entity, and a value that is empty or starts with a
+  space gets a trailing `&nbsp;`.
+- XML (`sub_14000C7F4`, `sub_14000CBB4`): the ISO-8859-1 declaration only in ANSI mode, the
+  root `items_list` (`sub_14000B514`: space, slash, backslash and parentheses to underscore,
+  then lowercase).
+
+Changed against the earlier build: the `=` rules in `/stext`, the title line in `/stab` and
+the trailing tab on every field, the fixed 20-character `/stabular` with no title line, no
+meta tag, no `nowrap` or closing tags on the `th` cells, unclosed `td` cells, the vertical
+title cell colour, the `&nbsp;` rule, the LF `br` tag, and the plain XML declaration outside
+ANSI mode. The comma report is unchanged.
+
+Evidence: `CredentialsFileViewTests` adds `EngineLayouts`, every format in ANSI mode on a
+synthetic record (escapes, a leading space, an LF), the tabular cut at 20, the empty vertical
+framing, the U+FFB0 case, the three XML declarations and the comma quoting, and updates the
+tab cases. The HTML framing it expects is the one the VNCPassView original wrote with this
+engine. The pre-pass and new Release builds were also run through `/nosaveload /cfg` with
+every credential folder pointed at one fresh folder holding only a garbage file: the comma
+file is identical, the others differ only as listed. Debug and Release x64 build clean,
+hardening clean, 4 of 4 test configurations.

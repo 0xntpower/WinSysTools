@@ -293,15 +293,19 @@ namespace
             const std::string html = EncodeReport({r}, cols, ExportFormat::HtmlHorizontal, ExportOptions{1});
             CHECK(!rews::exports::HasRawMarkup(html));
             CHECK(html.find("&lt;x-inj&gt;") != std::string::npos);
-            CHECK(EncodeReport({r}, {6, 8}, ExportFormat::Tab, ExportOptions{1}) == "<x-inj>\t\xE9?\r\n");
+            CHECK(EncodeReport({r}, {6, 8}, ExportFormat::Tab, ExportOptions{1}) ==
+                  "Entry Name\tPassword\t\r\n<x-inj>\t\xE9?\t\r\n");
         }
 
-        // Encodings and BOMs as before the pass.
+        // Encodings and BOMs as before the pass. The tab report starts with the
+        // title line and ends every field with a tab (F3a).
         CredRecord one;
         one.cells[0] = L"a";
-        CHECK(EncodeReport({one}, {0}, ExportFormat::Tab, ExportOptions{0}) == std::string("\xFF\xFE" "a\0\r\0\n\0", 8));
+        const std::wstring tab16 = L"\xFEFF" L"Filename\t\r\na\t\r\n";
+        CHECK(EncodeReport({one}, {0}, ExportFormat::Tab, ExportOptions{0}) ==
+              std::string(reinterpret_cast<const char*>(tab16.data()), tab16.size() * sizeof(wchar_t)));
         CHECK(EncodeReport({one}, {0}, ExportFormat::Csv, ExportOptions{0}) == "\xEF\xBB\xBF" "Filename\r\na\r\n");
-        CHECK(EncodeReport({one}, {0}, ExportFormat::Tab, ExportOptions{1}) == "a\r\n");
+        CHECK(EncodeReport({one}, {0}, ExportFormat::Tab, ExportOptions{1}) == "Filename\t\r\na\t\r\n");
 
         // WriteReport writes those bytes and reports a path it cannot open.
         const rews::test::TempDir dir;
@@ -310,6 +314,77 @@ namespace
         const std::vector<unsigned char> written = rews::test::ReadAll(p);
         CHECK(std::string(written.begin(), written.end()) == "\xEF\xBB\xBF" "Filename\r\na\r\n");
         CHECK(!WriteReport(dir.path().wstring(), {one}, {0}, ExportFormat::Tab, ExportOptions{0}));
+    }
+
+    // Every layout as the original's engine writes it (F3a): the writers and the
+    // framing read in IDA, the same engine whose HTML framing the VNCPassView
+    // original wrote byte for byte. ANSI mode, so the bytes read as text.
+    void EngineLayouts()
+    {
+        CredRecord r;
+        r.cells[0] = L"f1";
+        r.cells[6] = L" lead";         // a leading space gets a trailing nbsp in HTML
+        r.cells[8] = L"a<b>\n\"&";     // escapes, and LF as a br tag in HTML
+        const std::vector<int> cols = {0, 6, 8};
+        const ExportOptions ansi{1};
+        const std::string rule(50, '=');
+        const std::string head =
+            "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\r\n"
+            "<html><head><title>Items List</title></head>\r\n<body>\r\n <h3>Items List</h3>\r\n"
+            "<br><h4>Created by using <a href=\"https://github.com/0xntpower/WinSysTools\" target=\"newwin\">"
+            "CredentialsFileView</a></h4><p>";
+
+        CHECK(EncodeReport({r}, cols, ExportFormat::Text, ansi) ==
+              rule + "\r\n" + "Filename          : f1\r\n" + "Entry Name        :  lead\r\n" +
+                  "Password          : a<b>\n\"&\r\n" + rule + "\r\n" + "\r\n");
+
+        auto cell20 = [](std::string s)
+        {
+            s.resize(20, ' ');
+            return s + " ";
+        };
+        CHECK(EncodeReport({r}, cols, ExportFormat::Tabular, ansi) ==
+              cell20("f1") + cell20(" lead") + cell20("a<b>\n\"&") + "\r\n");
+        CredRecord longer;
+        longer.cells[0] = std::wstring(25, L'x');
+        CHECK(EncodeReport({longer}, {0}, ExportFormat::Tabular, ansi) == std::string(20, 'x') + " \r\n");
+
+        CHECK(EncodeReport({r}, cols, ExportFormat::HtmlHorizontal, ansi) ==
+              head + "<table border=\"1\" cellpadding=\"5\"><tr bgcolor=\"E0E0E0\">\r\n"
+                     "<th>Filename\r\n<th>Entry Name\r\n<th>Password\r\n"
+                     "<tr><td bgcolor=#FFFFFF nowrap>f1<td bgcolor=#FFFFFF nowrap> lead&nbsp;"
+                     "<td bgcolor=#FFFFFF nowrap>a&lt;b&gt;<br>&quot;&amp;\r\n"
+                     "</table>\r\n\r\n</body></html>");
+        CHECK(EncodeReport({r}, cols, ExportFormat::HtmlVertical, ansi) ==
+              head + "<table border=\"1\" cellpadding=\"5\">\r\n"
+                     "<tr><td bgcolor=\"E0E0E0\" nowrap><b>Filename</b><td bgcolor=#FFFFFF nowrap>f1\r\n"
+                     "<tr><td bgcolor=\"E0E0E0\" nowrap><b>Entry Name</b><td bgcolor=#FFFFFF nowrap> lead&nbsp;\r\n"
+                     "<tr><td bgcolor=\"E0E0E0\" nowrap><b>Password</b><td bgcolor=#FFFFFF nowrap>"
+                     "a&lt;b&gt;<br>&quot;&amp;\r\n"
+                     "</table><p>\r\n\r\n</body></html>");
+        CHECK(EncodeReport({}, cols, ExportFormat::HtmlVertical, ansi) == head + "\r\n</body></html>");
+
+        // An empty cell is a lone nbsp, the degree sign passes and U+FFB0 does
+        // not (the original's sign-extended test).
+        CredRecord e;
+        e.cells[0] = L"ﾰ";
+        e.cells[6] = L"";
+        const std::string h16 = EncodeReport({e}, {0, 6}, ExportFormat::HtmlHorizontal, ExportOptions{2});
+        CHECK(Utf16Body(h16).find(L"nowrap>&deg;<td bgcolor=#FFFFFF nowrap>&nbsp;\r\n") != std::wstring::npos);
+
+        // The XML declaration names ISO-8859-1 only in ANSI mode.
+        CHECK(EncodeReport({r}, cols, ExportFormat::Xml, ansi) ==
+              "<?xml version=\"1.0\" encoding=\"ISO-8859-1\" ?>\r\n<items_list>\r\n<item>\r\n"
+              "<filename>f1</filename>\r\n<entry_name> lead</entry_name>\r\n"
+              "<password>a&lt;b&gt;\n&quot;&amp;</password>\r\n</item>\r\n</items_list>\r\n");
+        CHECK(Utf16Body(EncodeReport({r}, cols, ExportFormat::Xml, ExportOptions{0}))
+                  .starts_with(L"<?xml version=\"1.0\" ?>\r\n<items_list>\r\n"));
+        CHECK(EncodeReport({r}, cols, ExportFormat::Xml, ExportOptions{3})
+                  .starts_with("\xEF\xBB\xBF<?xml version=\"1.0\" ?>\r\n<items_list>\r\n"));
+
+        // Comma: the title line and the copies' quoting rule.
+        CHECK(EncodeReport({r}, cols, ExportFormat::Csv, ansi) ==
+              "Filename,Entry Name,Password\r\nf1, lead,\"a<b>\n\"\"&\"\r\n");
     }
 
     void ConfigRoundTrip()
@@ -366,6 +441,7 @@ int main()
     Parser();
     DecodeAndScan();
     Exports();
+    EngineLayouts();
     ConfigRoundTrip();
     return rews::test::Report("CredentialsFileViewTests");
 }
