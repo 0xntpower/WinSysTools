@@ -82,7 +82,7 @@ namespace detail
         ::SetDlgItemTextW(dlg, id, buf);
     }
 
-    inline INT_PTR CALLBACK DetailsProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam)
+    inline INT_PTR CALLBACK DetailsProc(HWND dlg, UINT msg, WPARAM, LPARAM lParam)
     {
         if (msg == WM_INITDIALOG)
         {
@@ -152,15 +152,17 @@ inline void ShowObjectProperties(HWND parent, const std::wstring& path, const st
         ++count;
     }
 
-    CObjectSecurity* sec = new CObjectSecurity(path, type);
+    // The object starts with one reference, which the CComPtr adopts. The
+    // security page takes its own, so the object lives as long as the page.
+    CComPtr<CObjectSecurity> sec;
+    sec.Attach(new CObjectSecurity(path, type));
     if (sec->HasHandle())
     {
-        if (HPROPSHEETPAGE sp = ::CreateSecurityPage(sec))
+        if (HPROPSHEETPAGE sp = ::CreateSecurityPage(sec.p))
         {
             pages[count++] = sp;
         }
     }
-    sec->Release(); // the security page holds its own reference
 
     std::wstring caption = path;
     size_t slash = caption.rfind(L'\\');

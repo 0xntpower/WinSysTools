@@ -20,6 +20,9 @@
 #include <string>
 #include <vector>
 
+#include "../common/ScanResult.h"
+#include "../common/UniqueHandle.h"
+
 namespace nt
 {
     // One row in a directory listing: the child's name, its object type, and
@@ -30,6 +33,8 @@ namespace nt
         std::wstring type;
         std::wstring symlink; // target, only for SymbolicLink entries
         bool isDirectory = false;
+
+        [[nodiscard]] bool operator==(const ObjEntry&) const = default;
     };
 
     // The Basic Information shown on the Properties Details page. Filled only
@@ -53,33 +58,42 @@ namespace nt
     // Enumerate one object directory. path is an absolute Object Manager path
     // such as L"\\" or L"\\BaseNamedObjects". When resolveSymlinks is set, each
     // SymbolicLink child is opened and its target filled in (the list view wants
-    // the target column, the tree build does not). Returns the children, or an
-    // empty vector when the directory cannot be opened.
-    std::vector<ObjEntry> EnumerateDirectory(const std::wstring& path, bool resolveSymlinks);
+    // the target column, the tree build does not). Returns the children and, when
+    // the directory cannot be opened or read, the failing call and its status.
+    // Rows read before a failure are kept.
+    [[nodiscard]] rews::ScanResult<ObjEntry> EnumerateDirectory(const std::wstring& path, bool resolveSymlinks);
+
+    // True when the directory holds at least one child directory. Used to give
+    // a tree node its expand button before its children are inserted.
+    [[nodiscard]] bool HasSubdirectory(const std::wstring& path);
 
     // Resolve a SymbolicLink object to its target string. Returns false when the
     // link cannot be opened or queried.
-    bool ResolveSymlink(const std::wstring& path, std::wstring& target);
+    [[nodiscard]] bool ResolveSymlink(const std::wstring& path, std::wstring& target);
 
     // Open a handle to the named object using the open routine for its type,
     // requesting access. Returns a valid handle or nullptr. The caller closes it
     // with CloseHandle. Only the common, cleanly single-call types are handled.
-    HANDLE OpenForQuery(const std::wstring& path, const std::wstring& type, ACCESS_MASK access);
+    [[nodiscard]] HANDLE OpenForQuery(const std::wstring& path, const std::wstring& type, ACCESS_MASK access);
 
     // Fill the Details struct for one object. Always returns a struct with the
     // symlink target when type is SymbolicLink. The Basic Information is present
     // only when a handle could be opened.
-    ObjDetails QueryDetails(const std::wstring& path, const std::wstring& type);
+    [[nodiscard]] ObjDetails QueryDetails(const std::wstring& path, const std::wstring& type);
 
     // Query an opened object's security descriptor (self-relative) for the given
-    // SECURITY_INFORMATION. Returns a LocalAlloc'd buffer the caller frees with
-    // LocalFree, or nullptr. Used by the Security property page.
-    PSECURITY_DESCRIPTOR QuerySecurity(HANDLE object, SECURITY_INFORMATION si);
+    // SECURITY_INFORMATION. Returns the LocalAlloc'd buffer, empty on failure.
+    // Used by the Security property page, which hands it to ACLUI with release().
+    [[nodiscard]] rews::UniqueLocal QuerySecurity(HANDLE object, SECURITY_INFORMATION si);
 
     // Apply a security descriptor to an opened object. Returns true on success.
-    bool ApplySecurity(HANDLE object, SECURITY_INFORMATION si, PSECURITY_DESCRIPTOR sd);
+    [[nodiscard]] bool ApplySecurity(HANDLE object, SECURITY_INFORMATION si, PSECURITY_DESCRIPTOR sd);
 
     // True when the current process token is elevated (used for the window title
     // suffix and to decide whether the Run As Administrator command is offered).
-    bool IsElevated();
+    [[nodiscard]] bool IsElevated();
+
+    // Object Manager names are counted in a USHORT of bytes, so a path longer
+    // than this many characters cannot be passed and is refused.
+    inline constexpr size_t kMaxPathChars = 0xFFFE / sizeof(wchar_t);
 } // namespace nt

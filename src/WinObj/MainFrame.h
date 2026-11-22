@@ -24,8 +24,10 @@
 #include <algorithm>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "NtObjMgr.h"
 #include "Dialogs.h"
+#include "Settings.h"
 
 extern CAppModule _Module;
 
@@ -43,7 +45,9 @@ struct ScopedWait
     }
 };
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"WinObj", IDR_MAIN_MENU)
@@ -53,6 +57,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CEdit m_find;
 
     std::vector<std::wstring> m_treePaths; // tree item lParam -> full path
+    std::vector<bool> m_treeFilled;        // tree item lParam -> children inserted
     std::vector<nt::ObjEntry> m_listEntries;
     std::wstring m_curPath = L"\\";
 
@@ -67,7 +72,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     bool m_sortAsc = true;
 
     bool m_paused = true; // auto-refresh starts paused in this recreation
-    UINT m_interval = 5;  // seconds
+    UINT m_interval = 2;  // seconds, the original's default UpdateInterval of 2000 ms
     bool m_alwaysOnTop = false;
     static const UINT_PTR kRefreshTimer = 1;
 
@@ -77,6 +82,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CFont m_font;
     LOGFONTW m_logFont{};
     bool m_haveFont = false;
+    std::wstring m_theme; // the original's Theme value, written back unchanged
 
     bool m_noSaveLoad = false;
     bool m_havePlacement = false;
@@ -86,7 +92,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MSG_WM_SIZE(OnSize)
@@ -97,6 +103,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     MSG_WM_TIMER(OnTimer)
     COMMAND_CODE_HANDLER(EN_CHANGE, OnFindChange)
     NOTIFY_CODE_HANDLER(TVN_SELCHANGEDW, OnTreeSelChanged)
+    NOTIFY_CODE_HANDLER(TVN_ITEMEXPANDINGW, OnTreeExpanding)
     NOTIFY_CODE_HANDLER(NM_RCLICK, OnRClick)
     NOTIFY_CODE_HANDLER(LVN_GETDISPINFOW, OnGetDispInfo)
     NOTIFY_CODE_HANDLER(LVN_COLUMNCLICK, OnColumnClick)
@@ -130,8 +137,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
 
-    LRESULT OnEraseBkgnd(CDCHandle dc);
-
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
     void CreateToolbar();
@@ -152,12 +157,14 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     // ---- tree build -----------------------------------------------------
     void BuildTree();
     HTREEITEM InsertNode(HTREEITEM parent, const std::wstring& label, const std::wstring& path);
-    void AddChildren(HTREEITEM parent, const std::wstring& path, int depth);
+    void FillChildren(HTREEITEM parent);
+    LRESULT OnTreeExpanding(int, LPNMHDR p, BOOL&);
     std::wstring pathOf(HTREEITEM h);
 
     // ---- list load ------------------------------------------------------
     void LoadList(const std::wstring& path);
-    void SortList();
+    void RefreshList();
+    void SortEntries(std::vector<nt::ObjEntry>& entries) const;
     LRESULT OnTreeSelChanged(int, LPNMHDR p, BOOL&);
     LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL&);
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&);
@@ -168,6 +175,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     // ---- status ---------------------------------------------------------
     void UpdateStatus();
+    std::wstring m_scanError; // why the current directory listed nothing, empty when it read
 
     // ---- selection helpers ----------------------------------------------
     const nt::ObjEntry* selectedEntry();
@@ -208,7 +216,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void SyncMenu();
 
     // ---- config ---------------------------------------------------------
-    static std::wstring IniPath();
     void LoadConfig();
     void SaveConfig();
     void OnDestroy();

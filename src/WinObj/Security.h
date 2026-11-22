@@ -92,12 +92,12 @@ class CObjectSecurity : public ISecurityInformation
         {
             return E_POINTER;
         }
-        PSECURITY_DESCRIPTOR sd = nt::QuerySecurity(m_handle, si);
+        rews::UniqueLocal sd = nt::QuerySecurity(m_handle, si);
         if (!sd)
         {
             return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
         }
-        *ppSD = sd; // ACLUI frees this with LocalFree
+        *ppSD = sd.release(); // ACLUI frees this with LocalFree
         return S_OK;
     }
 

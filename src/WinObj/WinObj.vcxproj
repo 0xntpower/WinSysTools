@@ -11,7 +11,6 @@
     <RootNamespace>WinObj</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>WinObj</ProjectName>
-    <RewsDisableWarnings>4100</RewsDisableWarnings>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
@@ -31,7 +30,7 @@
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
     <IncludePath>$(WtlIncludeDir);$(IncludePath)</IncludePath>
-    <!-- The .rc carries the requireAdministrator manifest, so suppress the linker's own. -->
+    <!-- The .rc carries the asInvoker manifest (res\WinObj.manifest), so suppress the linker's own. -->
     <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
   <ItemDefinitionGroup>
@@ -71,6 +70,7 @@
     <ClInclude Include="Dialogs.h" />
     <ClInclude Include="Security.h" />
     <ClInclude Include="NtObjMgr.h" />
+    <ClInclude Include="Settings.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

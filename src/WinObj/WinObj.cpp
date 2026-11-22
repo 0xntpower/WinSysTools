@@ -4,7 +4,9 @@
 // The command line carries only -accepteula (both -accepteula and /accepteula
 // spellings), which records acceptance without prompting. Acceptance is stored
 // under HKCU\Software\Sysinternals\WinObj, value EulaAccepted (REG_DWORD 1),
-// exactly as the original does.
+// exactly as the original does. The original's gate (sub_1400032D0 and
+// sub_140002A30) reads HKLM\Software\Sysinternals, HKCU\Software\Sysinternals
+// and then the per-app key, and writes the per-app flag on every accepted run.
 #include <atlbase.h>
 #include <atlapp.h>
 #include <windows.h>
@@ -16,14 +18,27 @@
 #include "resource.h"
 #include "NtObjMgr.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
+#include "../common/Eula.h"
 
 CAppModule _Module;
 
 namespace
 {
-    constexpr wchar_t kAppKey[] = L"Software\\Sysinternals\\WinObj";
-    constexpr wchar_t kSuiteKey[] = L"Software\\Sysinternals";
-    constexpr wchar_t kEulaValue[] = L"EulaAccepted";
+    constexpr rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\WinObj",
+        L"WinObj License Agreement",
+        L"WinObj license terms.\r\n\r\n"
+        L"This is an independent, source-accurate recreation of the Sysinternals "
+        L"WinObj utility. It browses the Windows Object Manager namespace.\r\n\r\n"
+        L"You can also use the /accepteula command-line switch to accept the terms.\r\n\r\n"
+        L"Do you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
 
     std::vector<std::wstring> args()
     {
@@ -48,63 +63,6 @@ namespace
             {
                 return true;
             }
-        }
-        return false;
-    }
-
-    bool eulaFlagSet(HKEY root, const wchar_t* sub)
-    {
-        HKEY key = nullptr;
-        if (::RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0, cb = sizeof(data), type = 0;
-        LSTATUS st = ::RegQueryValueExW(key, kEulaValue, nullptr, &type, reinterpret_cast<LPBYTE>(&data), &cb);
-        ::RegCloseKey(key);
-        return st == ERROR_SUCCESS && data != 0;
-    }
-
-    bool eulaAccepted()
-    {
-        return eulaFlagSet(HKEY_CURRENT_USER, kAppKey) || eulaFlagSet(HKEY_CURRENT_USER, kSuiteKey) ||
-               eulaFlagSet(HKEY_LOCAL_MACHINE, kSuiteKey);
-    }
-
-    void writeEulaAccepted()
-    {
-        HKEY key = nullptr;
-        if (::RegCreateKeyExW(HKEY_CURRENT_USER, kAppKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) ==
-            ERROR_SUCCESS)
-        {
-            DWORD one = 1;
-            ::RegSetValueExW(key, kEulaValue, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            ::RegCloseKey(key);
-        }
-    }
-
-    // Gate the run on the EULA. When -accepteula was passed or the flag is
-    // already stored, acceptance is recorded and the run proceeds. Otherwise a
-    // prompt offers to accept, mirroring the original's License Agreement
-    // dialog in a plain message box.
-    bool acceptEula(bool acceptFlag)
-    {
-        if (acceptFlag || eulaAccepted())
-        {
-            writeEulaAccepted();
-            return true;
-        }
-        int r = ::MessageBoxW(nullptr,
-                              L"WinObj license terms.\r\n\r\n"
-                              L"This is an independent, source-accurate recreation of the Sysinternals "
-                              L"WinObj utility. It browses the Windows Object Manager namespace.\r\n\r\n"
-                              L"You can also use the /accepteula command-line switch to accept the terms.\r\n\r\n"
-                              L"Do you accept the license terms?",
-                              L"WinObj License Agreement", MB_YESNO | MB_ICONINFORMATION);
-        if (r == IDYES)
-        {
-            writeEulaAccepted();
-            return true;
         }
         return false;
     }
@@ -135,12 +93,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     const auto a = args();
     const bool acceptFlag = hasFlag(a, L"-accepteula") || hasFlag(a, L"/accepteula");
 
-    if (!acceptEula(acceptFlag))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, acceptFlag))
     {
         return 0;
     }
 
-    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // Only the ACLUI Security page uses COM. A failed init leaves it without
+    // that page, as when the object cannot be opened, so the run goes ahead.
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
 
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_WIN95_CLASSES | ICC_COOL_CLASSES | ICC_BAR_CLASSES |
                                               ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_LINK_CLASS};
@@ -148,13 +108,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     if (!::InitCommonControlsEx(&icc))
     {
         ::MessageBoxW(nullptr, L"Error: Cannot load the common control classes.", L"WinObj", MB_ICONERROR);
-        ::CoUninitialize();
         return 1;
     }
 
-    _Module.Init(nullptr, hInstance);
-    int ret = runGui(nCmdShow);
+    if (FAILED(_Module.Init(nullptr, hInstance)))
+    {
+        return 1;
+    }
+    const int ret = runGui(nCmdShow);
     _Module.Term();
-    ::CoUninitialize();
     return ret;
 }
