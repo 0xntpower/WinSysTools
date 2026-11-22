@@ -7,6 +7,8 @@
 #include "CommandLine.h"
 #include "ServiceCommands.h"
 
+#include "../common/Wipe.h"
+
 #include <clocale>
 
 namespace
@@ -29,10 +31,10 @@ int wmain(int argc, wchar_t** argv)
 
     std::setlocale(LC_ALL, "");
 
-    const bool noBanner = StripFlagW(argc, argv, L"-nobanner", L"/nobanner");
+    const bool noBanner = pstools::StripFlag(argc, argv, L"-nobanner", L"/nobanner");
     pstools::PrintBanner(kBanner, noBanner);
 
-    const bool acceptFlag = StripFlagW(argc, argv, L"-accepteula", L"/accepteula");
+    const bool acceptFlag = pstools::StripFlag(argc, argv, L"-accepteula", L"/accepteula");
     if (!pstools::AcceptEula(kApp, acceptFlag))
     {
         std::fprintf(stderr, "Eula declined.\n\n");
@@ -44,6 +46,7 @@ int wmain(int argc, wchar_t** argv)
         reinterpret_cast<void*>(::GetProcAddress(advapi, "QueryServiceConfig2W")));
 
     CommandLine cmd;
+    const rews::WipeOnExit<std::wstring> wipePassword(cmd.password); // S-M22
     if (!ParseCommandLine(argc, argv, cmd))
     {
         PrintUsage(argv[0], 0);
@@ -52,11 +55,11 @@ int wmain(int argc, wchar_t** argv)
 
     if (cmd.haveUser && !cmd.havePassword)
     {
-        cmd.password = PromptHiddenPasswordW();
+        cmd.password = pstools::PromptHiddenPasswordW();
         cmd.havePassword = true;
     }
 
-    const std::wstring local = LocalComputerNameW();
+    const std::wstring local = pstools::LocalComputerNameW();
     bool remote = false;
     if (cmd.haveMachine && cmd.machine.size() > 2)
     {
@@ -73,14 +76,13 @@ int wmain(int argc, wchar_t** argv)
             return -1;
         }
         g_machine = L"\\\\" + local;
-        Dispatch(scm.Get(), cmd.code, cmd.args, argv[0]);
-        return 0;
+        return Dispatch(scm.get(), cmd.code, cmd.args, argv[0]) ? 0 : 1;
     }
 
     const std::wstring bareName = cmd.machine.substr(2);
     if (cmd.haveUser)
     {
-        if (!RemoteConnectW(bareName, cmd.user, cmd.password))
+        if (!pstools::RemoteConnect(bareName.c_str(), cmd.user.c_str(), cmd.password.c_str()))
         {
             std::wprintf(L"Unable to connect to %s:\n", cmd.machine.c_str());
             pstools::PrintSystemError(::GetLastError());
@@ -92,19 +94,19 @@ int wmain(int argc, wchar_t** argv)
     ScHandle scm(::OpenSCManagerW(cmd.machine.c_str(), L"ServicesActive", kScmAccess));
     if (scm)
     {
-        Dispatch(scm.Get(), cmd.code, cmd.args, argv[0]);
+        const bool ok = Dispatch(scm.get(), cmd.code, cmd.args, argv[0]);
         if (cmd.haveUser)
         {
-            RemoteDisconnectW(bareName);
+            pstools::RemoteDisconnect(bareName.c_str());
         }
-        return 0;
+        return ok ? 0 : 1;
     }
 
     std::wprintf(L"Unable to access Service Control Manager on %s:\n", g_machine.c_str());
     pstools::PrintSystemError(::GetLastError());
     if (cmd.haveUser)
     {
-        RemoteDisconnectW(bareName);
+        pstools::RemoteDisconnect(bareName.c_str());
     }
     return -1;
 }
