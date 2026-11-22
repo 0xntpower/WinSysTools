@@ -152,9 +152,8 @@ and both then run with no prompt.
 
 ## Build
 
-VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
-`Directory.Build.targets` applies the Release hardening and speed flags. The only
-diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
+VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
+clean at the repo policy (`/W4 /WX /permissive-`).
 
 ```
 MSBuild src\PsLoggedOn\PsLoggedOn.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -200,5 +199,59 @@ from the header. Nothing in the shared header was changed.
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are consolidated
-separately. No commit was made.
+Built from `sysinternals.sln`.
+
+## Elevation
+
+The rebuild and the original both run asInvoker. Every validation run in this
+note, the 2026-11-22 ones included, ran at medium integrity, not elevated.
+Listing the local HKEY_USERS hives and local sessions works for a standard user.
+A remote listing needs remote registry and session-enumeration rights on the
+target.
+
+## Review fix pass (2026-11-22)
+
+Changes, each with its review row:
+
+- **Endless session loop (S-L13).** A server that answers `NetSessionEnum` with
+  `ERROR_MORE_DATA` and no buffer made the walk `continue` into the same call
+  forever. It now stops. The domain search over `NetServerEnum` got the same
+  guard, since it indexed a null buffer by the entry count.
+- **Lookups only for printed sessions (C-M6).** The session's account was
+  resolved with `LookupAccountNameW` before the user filter, so a search for one
+  user resolved every session of every other. The filter now runs first, and the
+  result is cached per client and user, so many sessions of one user from one
+  client cost one lookup. The printed lines are the same.
+- **Registry calls (B-L4).** `RegOpenKeyW` and `RegOpenKeyA` became
+  `RegOpenKeyExW` and `RegOpenKeyExA` with `KEY_READ`.
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`. An argument the ANSI code page cannot hold exactly is
+  refused with one line on stderr and exit 1, a deliberate deviation (the
+  original is a Unicode program).
+- **Banner comment (D-M9).** Now says the last two banner slots carry the
+  recreation credit.
+
+### Validation (2026-11-22)
+
+- `tests\build-matrix.ps1 -Only PsLoggedOn`: 4 of 4 clean, `check-hardening` 4
+  binaries clean.
+- `tests\run-tests.ps1 -Only PsLoggedOnTests`: Debug and Release for Win32 and
+  x64 and Asan x64 pass, Analyze x64 builds clean. The test compiles
+  `PsLoggedOn.cpp` with `NetSessionEnum` and `LookupAccountNameW` pointed at
+  scripted fakes: `ERROR_MORE_DATA` with no buffer ends after one call, a search
+  for another user makes no lookup, and 50 sessions of one user from one client
+  make one lookup.
+- `tests\regress.ps1 -Tool PsLoggedOn` against `PsLoggedon64.exe`: 3 usage cases
+  for Release x64 and Win32, 6 of 6 identical.
+- By hand against `PsLoggedon64.exe` through quietrun: the default listing,
+  `-l`, `-x`, `-l -x` and an unknown switch, stdout, stderr and exit identical,
+  and `-?` identical apart from the exe path in the usage line. These print the
+  accounts logged on to this machine, so they stay out of the regress lane and
+  their output is not reproduced here. A user search for an invented name was
+  started once against each binary in the baseline and stopped at the
+  60-second timeout while it walked the workgroup, so it was not compared.
+- Before and after on the rebuild (6 cases, x64 and Win32): identical.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds.
