@@ -240,6 +240,16 @@ namespace pstools
         return pw;
     }
 
+    // --- Helper service pipes ------------------------------------------------
+
+    // CreateFile flags for the \\computer\pipe\<helper> clients in PsKill, PsSuspend,
+    // PsShutdown and PsGetSid. The recreations never install those helpers, so any
+    // process that creates the pipe first is the server. Identification level lets
+    // that server learn who connected but never act as the caller, so a squatter
+    // cannot steal an admin's token. A helper that tried to impersonate its caller
+    // would now fail its access checks, which is the safe direction.
+    inline constexpr DWORD kHelperPipeFlags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+
     // --- Alternate credentials over the IPC$ share -------------------------
 
     namespace detail

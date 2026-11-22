@@ -172,3 +172,7 @@ MSBuild src\PsGetSid\PsGetSid.vcxproj /p:Configuration=Release /p:Platform=x64
 
 Not added to any `.sln` by request. The Sysinternals projects are consolidated
 separately. No commit was made.
+
+## Helper pipe opened at identification level (2026-11-22)
+
+The client for the helper pipe, which the recreation never installs, now opens it with `pstools::kHelperPipeFlags` (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`). Before, whoever created the pipe first received an impersonation token for the caller, usually an elevated admin. The error path when no helper is present is unchanged. Checked with a squatter on `\\.\pipe\pskllsvc`: flags 0 hand it an Impersonation token, the new flags and the rebuilt `pskill \\. ...` hand it Identification only. A squatter can still forge the reply, which is review item S-M24.

@@ -214,7 +214,8 @@ namespace pssuspend
 
         char pipe[MAX_PATH] = {};
         std::snprintf(pipe, std::size(pipe), "\\\\%s\\pipe\\psspndsvc", o.computer.c_str());
-        const HANDLE h = ::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        const HANDLE h = ::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                       pstools::kHelperPipeFlags, nullptr);
         if (h == INVALID_HANDLE_VALUE)
         {
             const DWORD err = ::GetLastError();
