@@ -15,16 +15,18 @@
 // call live in the bundled PSSDNSVC.EXE helper service, out of scope the same way
 // PsSuspend leaves PSSPNDSVC. See analysis/PsShutdown.md for the safety warning.
 
+#include "../common/AnsiArgs.h"
 #include "../common/DllSearch.h"
+#include "../common/Wipe.h"
 #include "CommandLine.h"
 #include "ShutdownActions.h"
 #include "Usage.h"
 
 namespace
 {
-    // Version-resource fields of psshutdown64.exe v2.6, used for the banner and
-    // the EULA registry key. The original reads these from its own version
-    // resource at run time. Here they are fixed, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsShutdown",
         "2.6",
@@ -39,9 +41,10 @@ namespace
     constexpr char kApp[] = "PsShutdown";
 } // namespace
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
-    HardenDllSearch();
     using namespace psshutdown;
 
     const bool noBanner = pstools::StripFlag(argc, argv, "-nobanner", "/nobanner");
@@ -60,6 +63,7 @@ int main(int argc, char** argv)
     // PsSuspend makes.
 
     Options o;
+    const rews::WipeOnExit<std::string> wipePassword{o.password};
     if (!Parse(argc, argv, o))
     {
         PrintUsage();
@@ -86,4 +90,10 @@ int main(int argc, char** argv)
                                                  return Worker(o, localName, computer) == 0;
                                              });
     return ok ? 0 : 1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    HardenDllSearch();
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

@@ -38,6 +38,10 @@ namespace psshutdown
             return ::ExitWindowsEx(((flags & kForce) | 0x10) >> 4, reason) != 0;
         }
         const HMODULE powrprof = ::LoadLibraryA("Powrprof.dll");
+        if (powrprof == nullptr)
+        {
+            return false;
+        }
         const auto setSuspendState =
             reinterpret_cast<SetSuspendStateFn>(reinterpret_cast<void*>(::GetProcAddress(powrprof, "SetSuspendState")));
         if (setSuspendState != nullptr)

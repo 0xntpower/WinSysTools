@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../common/PsTools.h"
+#include "../common/UniqueHandle.h"
 
 #include <windows.h>
 
@@ -45,50 +46,47 @@ namespace psshutdown
 
     // Blank the current console line so a \r-prefixed message overwrites the
     // progress output. Mirrors sub_140003100: the width is queried once and cached,
-    // the padding goes to stderr, and a redirected run leaves the width at zero.
-    // The query also overwrites GetLastError, which the service-connect paths read.
+    // the padding goes to stderr in one write (C-L8), and a redirected run leaves
+    // the width at zero. The original's query overwrites GetLastError, which the
+    // service-connect paths read next, so a redirected run printed "The handle is
+    // invalid." for every connect error. The caller's last error is kept here.
     inline void ClearLine()
     {
+        const DWORD saved = ::GetLastError();
         static CONSOLE_SCREEN_BUFFER_INFO info = {};
         if (info.dwSize.X == 0)
         {
-            ::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info);
+            static_cast<void>(::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info));
         }
-        std::fputc('\r', stderr);
-        for (int i = 0; i < info.dwSize.X - 1; ++i)
-        {
-            std::fputc(' ', stderr);
-        }
-        std::fputc('\r', stderr);
+        std::fprintf(stderr, "\r%*s\r", info.dwSize.X > 1 ? info.dwSize.X - 1 : 0, "");
+        ::SetLastError(saved);
     }
 
     // Enable one privilege on the current process token. Mirrors sub_140003180.
     [[nodiscard]] inline bool EnablePrivilege(const char* name)
     {
-        HANDLE token = nullptr;
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        rews::UniqueHandle token;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, token.put()))
         {
             return false;
         }
         LUID luid = {};
-        bool ok = false;
-        if (::LookupPrivilegeValueA(nullptr, name, &luid))
+        if (!::LookupPrivilegeValueA(nullptr, name, &luid))
         {
-            TOKEN_PRIVILEGES tp = {};
-            tp.PrivilegeCount = 1;
-            tp.Privileges[0].Luid = luid;
-            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            ok = ::AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr) != 0 &&
-                 ::GetLastError() == ERROR_SUCCESS;
+            return false;
         }
-        ::CloseHandle(token);
-        return ok;
+        TOKEN_PRIVILEGES tp = {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        return ::AdjustTokenPrivileges(token.get(), FALSE, &tp, sizeof(tp), nullptr, nullptr) != 0 &&
+               ::GetLastError() == ERROR_SUCCESS;
     }
 
     [[nodiscard]] inline std::string Upper(const std::string& s)
     {
         std::string out = s;
-        ::_strupr(out.data());
+        static_cast<void>(::_strupr_s(out.data(), out.size() + 1));
         return out;
     }
 } // namespace psshutdown
