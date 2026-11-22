@@ -38,6 +38,8 @@ Win32/
 
 # ---- Original vendor binaries (NirSoft freeware, not redistributed) ----
 targets/
+# Blobs extracted from the originals' resources stay out of the tree too.
+src/*/res/*.bin
 
 # ---- Reverse-engineering working artifacts (regenerable) ----
 analysis/snapshots/
