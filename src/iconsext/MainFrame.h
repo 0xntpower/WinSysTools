@@ -12,10 +12,16 @@
 #include <atldlgs.h>
 #include <atlmisc.h>
 #include <shellapi.h>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <type_traits>
 #include <vector>
 #include <string>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/Format.h"
+#include "../common/WorkerPost.h"
 #include "IconEntry.h"
 #include "Columns.h"
 #include "ResourceScan.h"
@@ -26,6 +32,24 @@
 extern CAppModule _Module;
 
 constexpr UINT WM_APP_STARTUP = WM_USER + 4;   // original PostMessage(0x404)
+constexpr UINT WM_APP_FOUND = WM_APP + 1;      // the scan worker queued found icons
+constexpr UINT WM_APP_SCANDONE = WM_APP + 2;   // the scan worker finished
+constexpr WORD ID_SCAN_STOP = 0xFFFF;          // "Stop", the only item of menu 106
+
+struct IconDeleter
+{
+    void operator()(HICON h) const noexcept { ::DestroyIcon(h); }
+};
+using UniqueIcon = std::unique_ptr<std::remove_pointer_t<HICON>, IconDeleter>;
+
+// One found group and its two previews, handed from the scan worker to the UI
+// thread, which owns the image lists.
+struct FoundIcon
+{
+    IconEntry  entry;
+    UniqueIcon largeIcon;
+    UniqueIcon smallIcon;
+};
 
 class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 {
@@ -43,11 +67,15 @@ public:
     bool          m_showSearchOnStartup = true;
     bool          m_noLoadSettings = false;
     std::wstring  m_scanPathOverride;         // -scanpath value, applied after config load
-    volatile bool m_stop = false;
+    std::optional<rews::PostBatch<FoundIcon>> m_found;
+    HMENU         m_mainMenu = nullptr;       // detached while menu 106 is shown
+    HMENU         m_stopMenu = nullptr;
+    std::jthread  m_scan;                     // last member, so it stops and joins first
 
     BOOL PreTranslateMessage(MSG* pMsg) override
     {
-        if (m_hAccel && ::TranslateAcceleratorW(m_hWnd, m_hAccel, pMsg)) return TRUE;
+        // No accelerators while a scan runs: only Stop is offered then.
+        if (!m_scan.joinable() && m_hAccel && ::TranslateAcceleratorW(m_hWnd, m_hAccel, pMsg)) return TRUE;
         return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
     }
 
@@ -56,10 +84,15 @@ public:
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
         MESSAGE_HANDLER(WM_APP_STARTUP, OnStartup)
+        MESSAGE_HANDLER(WM_APP_FOUND, OnFound)
+        MESSAGE_HANDLER(WM_APP_SCANDONE, OnScanDone)
         MESSAGE_HANDLER(WM_DROPFILES, OnDropFiles)
+        NOTIFY_HANDLER(IDC_LISTVIEW, LVN_GETDISPINFO, OnGetDispInfo)
         NOTIFY_HANDLER(IDC_LISTVIEW, LVN_ITEMCHANGED, OnItemChanged)
+        NOTIFY_HANDLER(IDC_LISTVIEW, LVN_ODSTATECHANGED, OnItemChanged)
         NOTIFY_HANDLER(IDC_LISTVIEW, NM_DBLCLK, OnDblClk)
         NOTIFY_HANDLER(IDC_LISTVIEW, NM_RCLICK, OnRClick)
+        COMMAND_ID_HANDLER(ID_SCAN_STOP, OnStop)
         COMMAND_ID_HANDLER(ID_FILE_SEARCH, OnSearch)
         COMMAND_ID_HANDLER(ID_FILE_SAVE, OnSave)
         COMMAND_ID_HANDLER(ID_EDIT_COPY, OnCopy)
@@ -85,15 +118,18 @@ public:
         m_hWndStatusBar = ::CreateStatusWindowW(WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
                                                 L"", m_hWnd, IDC_STATUSBAR);
 
+        // Owner data: rows are drawn from m_items through LVN_GETDISPINFO (N-H3).
         m_hWndClient = m_list.Create(m_hWnd, rcDefault, nullptr,
-            WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
+            WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_OWNERDATA,
             WS_EX_CLIENTEDGE, IDC_LISTVIEW);
         m_list.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT);
 
-        m_large.Create(32, 32, ILC_COLOR32 | ILC_MASK, 1, 16);
-        m_small.Create(16, 16, ILC_COLOR32 | ILC_MASK, 1, 16);
+        // Each growth step copies the whole list, so grow in large steps (N-H3).
+        m_large.Create(32, 32, ILC_COLOR32 | ILC_MASK, 0, kPreviewListGrow);
+        m_small.Create(16, 16, ILC_COLOR32 | ILC_MASK, 0, kPreviewListGrow);
         m_list.SetImageList(m_large, LVSIL_NORMAL);
         m_list.SetImageList(m_small, LVSIL_SMALL);
+        m_found.emplace(m_hWnd, WM_APP_FOUND);
 
         if (HICON hi = ::LoadIconW(ModuleHelper::GetResourceInstance(), MAKEINTRESOURCEW(IDI_APP)))
         {
@@ -119,7 +155,7 @@ public:
         {
             // No saved placement: the CreateEx rect already set the original's 640 x 480
             // outer window, so only center it, as the original does on first launch.
-            CenterWindow();
+            CenterOnScreen();
         }
 
         if (CMessageLoop* pLoop = _Module.GetMessageLoop())
@@ -128,6 +164,25 @@ public:
         SetWindowTextW(L"IconsExtract");
         PostMessage(WM_APP_STARTUP);
         return 0;
+    }
+
+    // sub_402798 with no flags: center on the whole screen (GetDeviceCaps HORZRES
+    // and VERTRES, not the work area) and grow the window by one pixel each way,
+    // which makes the original's first window 641 x 481.
+    void CenterOnScreen()
+    {
+        int cx = 0;
+        int cy = 0;
+        if (HDC dc = ::GetDC(nullptr))
+        {
+            cx = ::GetDeviceCaps(dc, HORZRES);
+            cy = ::GetDeviceCaps(dc, VERTRES);
+            ::ReleaseDC(nullptr, dc);
+        }
+        RECT rc{};
+        if (!GetWindowRect(&rc)) return;
+        MoveWindow((rc.left - rc.right + cx - 1) / 2, (rc.top - rc.bottom + cy - 1) / 2,
+                   rc.right - rc.left + 1, rc.bottom - rc.top + 1, TRUE);
     }
 
     void CreateToolbar()
@@ -197,67 +252,116 @@ public:
         RunScan();
     }
 
+    // The scan runs on a worker (N-H3). The worker loads each module and both
+    // previews, and hands them over in batches. The UI thread adds the previews
+    // to its image lists and grows the owner-data list. Stop (menu 106) ends it.
     void RunScan()
     {
-        HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-        m_stop = false;
-        m_list.DeleteAllItems();
+        if (m_scan.joinable()) return;
+        m_list.SetItemCount(0);
         m_large.RemoveAll();
         m_small.RemoveAll();
         m_items.clear();
-
-        IconScanner scanner;
-        scanner.options = m_cfg.search;
-        scanner.cancel = &m_stop;
-        scanner.visit = [this](HMODULE hModule, IconEntry& e) {
-            int idx = -1;
-            if (HICON hl = ExtractGroupIcon(hModule, e.resourceId(), e.isCursor, 32, 32))
-            {
-                idx = m_large.AddIcon(hl);
-                ::DestroyIcon(hl);
-            }
-            if (HICON hs = ExtractGroupIcon(hModule, e.resourceId(), e.isCursor, 16, 16))
-            {
-                int s = m_small.AddIcon(hs);
-                if (idx < 0) idx = s;
-                ::DestroyIcon(hs);
-            }
-            e.largeImage = e.smallImage = idx;
-        };
-
-        if (m_cfg.scanMode == 2 && m_pid)
-            scanner.scanProcess(m_pid);
-        else
-            scanner.scanPath(m_cfg.wildcard);
-
-        m_items = std::move(scanner.results);
-        PopulateList();
-
-        wchar_t title[1200];
-        wsprintfW(title, L"IconsExtract:   %s", m_cfg.wildcard.c_str());
-        SetWindowTextW(title);
         UpdateStatus();
-        ::SetCursor(prev);
+        SetBusy(true);
+
+        const ScanOptions options = m_cfg.search;
+        const std::wstring wildcard = m_cfg.wildcard;
+        const bool byProcess = m_cfg.scanMode == 2 && m_pid;
+        const DWORD pid = m_pid;
+        const HWND hwnd = m_hWnd;
+        rews::PostBatch<FoundIcon>* found = &*m_found;
+        m_scan = std::jthread([=](std::stop_token stop) {
+            IconScanner scanner;
+            scanner.options = options;
+            scanner.stop = stop;
+            scanner.visit = [found](HMODULE hModule, IconEntry& e) {
+                // The original lists a group only when both previews load
+                // (sub_404A01), which also keeps the two image lists in step.
+                UniqueIcon largeIcon(ExtractGroupIcon(hModule, e.resourceId(), e.isCursor, 32, 32));
+                UniqueIcon smallIcon(ExtractGroupIcon(hModule, e.resourceId(), e.isCursor, 16, 16));
+                if (largeIcon && smallIcon)
+                    found->Push(FoundIcon{ e, std::move(largeIcon), std::move(smallIcon) });
+                return false;   // handed to the UI thread, not kept in results
+            };
+            if (byProcess)
+                scanner.scanProcess(pid);
+            else
+                scanner.scanPath(wildcard);
+            ::PostMessageW(hwnd, WM_APP_SCANDONE, 0, 0);
+        });
     }
 
-    void PopulateList()
+    LRESULT OnFound(UINT, WPARAM, LPARAM, BOOL&)
     {
-        m_list.SetRedraw(FALSE);
-        for (int i = 0; i < (int)m_items.size(); ++i)
+        AddFound(m_found->TakeAll());
+        return 0;
+    }
+
+    void AddFound(std::vector<FoundIcon> batch)
+    {
+        if (batch.empty()) return;
+        for (FoundIcon& f : batch)
         {
-            const IconEntry& e = m_items[i];
-            LVITEMW it{};
-            it.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_PARAM;
-            it.iItem = i;
-            std::wstring col0 = e.column(0);
-            it.pszText = const_cast<LPWSTR>(col0.c_str());
-            it.iImage = e.largeImage;
-            it.lParam = i;
-            m_list.InsertItem(&it);
-            for (int c = 1; c < kColumnCount; ++c)
-                m_list.SetItemText(i, c, e.column(c).c_str());
+            const int idx = m_large.AddIcon(f.largeIcon.get());
+            m_small.AddIcon(f.smallIcon.get());
+            f.entry.largeImage = f.entry.smallImage = idx;
+            m_items.push_back(std::move(f.entry));
         }
-        m_list.SetRedraw(TRUE);
+        m_list.SetItemCountEx(static_cast<int>(m_items.size()), LVSICF_NOSCROLL);
+        UpdateStatus();
+    }
+
+    LRESULT OnScanDone(UINT, WPARAM, LPARAM, BOOL&)
+    {
+        if (m_scan.joinable()) m_scan.join();
+        AddFound(m_found->TakeAll());
+        SetBusy(false);
+        SetWindowTextW(rews::FormatW(L"IconsExtract:   %s", m_cfg.wildcard.c_str()).c_str());
+        UpdateStatus();
+        return 0;
+    }
+
+    LRESULT OnStop(WORD, WORD, HWND, BOOL&)
+    {
+        m_scan.request_stop();
+        return 0;
+    }
+
+    // sub_40450B: while a scan runs the toolbar and the list are disabled, drops
+    // are refused and menu 106 ("Stop") replaces the main menu.
+    void SetBusy(bool busy)
+    {
+        ::EnableWindow(m_hWndToolBar, !busy);
+        m_list.EnableWindow(!busy);
+        ::DragAcceptFiles(m_hWnd, !busy);
+        if (busy && !m_stopMenu)
+        {
+            m_stopMenu = ::LoadMenuW(ModuleHelper::GetResourceInstance(), MAKEINTRESOURCEW(IDR_STOP_MENU));
+            if (m_stopMenu)
+            {
+                m_mainMenu = GetMenu();
+                SetMenu(m_stopMenu);
+            }
+        }
+        else if (!busy && m_stopMenu)
+        {
+            SetMenu(m_mainMenu);
+            ::DestroyMenu(m_stopMenu);
+            m_stopMenu = nullptr;
+        }
+    }
+
+    LRESULT OnGetDispInfo(int, LPNMHDR pnmh, BOOL&)
+    {
+        LVITEMW& it = reinterpret_cast<NMLVDISPINFOW*>(pnmh)->item;
+        if (it.iItem < 0 || it.iItem >= static_cast<int>(m_items.size())) return 0;
+        const IconEntry& e = m_items[static_cast<size_t>(it.iItem)];
+        if ((it.mask & LVIF_TEXT) && it.pszText && it.cchTextMax > 0)
+            wcsncpy_s(it.pszText, static_cast<size_t>(it.cchTextMax), e.column(it.iSubItem).c_str(), _TRUNCATE);
+        if (it.mask & LVIF_IMAGE)
+            it.iImage = e.largeImage;
+        return 0;
     }
 
     // ---- drag-drop ------------------------------------------------------
@@ -308,9 +412,7 @@ public:
             ::CreateDirectoryW(m_cfg.saveFolder.c_str(), nullptr);
         }
         SaveStats st = SaveEntries(m_cfg.saveFolder, sel, m_cfg.saveCursorsAsIco);
-        wchar_t msg[128];
-        wsprintfW(msg, L"%d icon(s) saved.", st.saved);
-        MessageBox(msg, L"IconsExtract", MB_OK | MB_ICONINFORMATION);
+        MessageBox(rews::FormatW(L"%d icon(s) saved.", st.saved).c_str(), L"IconsExtract", MB_OK | MB_ICONINFORMATION);
         return 0;
     }
 
@@ -379,11 +481,11 @@ public:
     // ---- status ---------------------------------------------------------
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-        else         wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-        ::SetWindowTextW(m_hWndStatusBar, buf);
+        const int sel = m_list.GetSelectedCount();
+        const int count = static_cast<int>(m_items.size());
+        const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                          : rews::FormatW(L"%d item(s)", count);
+        ::SetWindowTextW(m_hWndStatusBar, text.c_str());
     }
 
     // ---- config / teardown ---------------------------------------------
@@ -402,6 +504,13 @@ public:
 
     void OnDestroy()
     {
+        if (m_scan.joinable())
+        {
+            m_scan.request_stop();
+            m_scan.join();
+        }
+        // Menu 106 is attached and goes with the window, the detached main menu does not.
+        if (m_stopMenu) ::DestroyMenu(m_mainMenu);
         SaveConfig();
         PostQuitMessage(0);
     }

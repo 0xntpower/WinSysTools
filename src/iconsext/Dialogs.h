@@ -15,6 +15,9 @@
 #include "resource.h"
 #include "IconEntry.h"
 #include "ResourceScan.h"
+#include "GroupDir.h"
+#include "../common/Format.h"
+#include "../common/UniqueHandle.h"
 
 // ------------------------------------------------------- Search For Icons (105)
 class CSearchDlg : public CDialogImpl<CSearchDlg>
@@ -95,9 +98,7 @@ public:
         if (Process32FirstW(snap, &pe))
             do
             {
-                wchar_t line[320];
-                wsprintfW(line, L"%u  -  %s", pe.th32ProcessID, pe.szExeFile);
-                lb.AddString(line);
+                lb.AddString(rews::FormatW(L"%u  -  %s", pe.th32ProcessID, pe.szExeFile).c_str());
                 m_pids.push_back(pe.th32ProcessID);
             } while (Process32NextW(snap, &pe));
         CloseHandle(snap);
@@ -250,8 +251,6 @@ public:
         COMMAND_ID_HANDLER(IDC_PROP_COPYIMAGE, OnCopyImage)
     END_MSG_MAP()
 
-    template <class T> static T rd(const BYTE* p) { T v; memcpy(&v, p, sizeof(T)); return v; }
-
     BOOL OnInitDialog(HWND, LPARAM)
     {
         SetWindowTextW((m_item.resourceField() + L" Properties").c_str());
@@ -276,8 +275,8 @@ public:
             RECT rc{};
             ::GetWindowRect(GetDlgItem(IDC_PROP_PREVIEW), &rc);
             ::MapWindowPoints(nullptr, m_hWnd, reinterpret_cast<LPPOINT>(&rc), 2);
-            m_preview.Create(m_hWnd, CRect(rc.left + 40, rc.top + 30, rc.left + 72, rc.top + 62),
-                             nullptr, WS_CHILD | WS_VISIBLE | SS_ICON);
+            CRect previewRect(rc.left + 40, rc.top + 30, rc.left + 72, rc.top + 62);
+            m_preview.Create(m_hWnd, previewRect, nullptr, WS_CHILD | WS_VISIBLE | SS_ICON);
             m_preview.SetIcon(m_previewIcon);
         }
         CenterWindow(GetParent());
@@ -286,34 +285,24 @@ public:
 
     void FillImages()
     {
-        HMODULE hModule = LoadLibraryExW(m_item.filename.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+        const rews::UniqueModule hModule(LoadLibraryExW(m_item.filename.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE));
         if (!hModule) return;
         const wchar_t* grpType = m_item.isCursor ? RT_GROUP_CURSOR : RT_GROUP_ICON;
-        if (HRSRC hGrp = FindResourceW(hModule, m_item.resourceId(), grpType))
+        const GroupDir grp(LockResourceBytes(hModule.get(), m_item.resourceId(), grpType));
+        const WORD count = grp.count();
+        for (WORD i = 0; i < count; ++i)
         {
-            const BYTE* grp = static_cast<const BYTE*>(LockResource(LoadResource(hModule, hGrp)));
-            if (grp)
-            {
-                WORD count = rd<WORD>(grp + 4);
-                const BYTE* e = grp + 6;
-                for (WORD i = 0; i < count; ++i, e += 14)
-                {
-                    int w = e[0] ? e[0] : 256;
-                    int h = m_item.isCursor ? (rd<WORD>(e + 2)) : (e[1] ? e[1] : 256);
-                    int bits = rd<WORD>(e + 6);
-                    DWORD size = rd<DWORD>(e + 8);
-                    WORD id = rd<WORD>(e + 12);
-                    int row = m_images.InsertItem(i, std::to_wstring(id).c_str());
-                    wchar_t dim[32]; wsprintfW(dim, L"%d X %d", w, h);
-                    m_images.SetItemText(row, 1, dim);
-                    wchar_t col[32]; wsprintfW(col, L"%d Bits", bits);
-                    m_images.SetItemText(row, 2, col);
-                    m_images.SetItemText(row, 3, IconEntry::groupedNumber(size).c_str());
-                }
-                if (count) m_images.SetItemState(0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-            }
+            const BYTE ew = grp.Field<BYTE>(i, 0);
+            const BYTE eh = grp.Field<BYTE>(i, 1);
+            const int w = ew ? ew : 256;
+            const int h = m_item.isCursor ? grp.Field<WORD>(i, 2) : (eh ? eh : 256);
+            const int bits = grp.Field<WORD>(i, 6);
+            const int row = m_images.InsertItem(i, std::to_wstring(grp.MemberId(i)).c_str());
+            m_images.SetItemText(row, 1, rews::FormatW(L"%d X %d", w, h).c_str());
+            m_images.SetItemText(row, 2, rews::FormatW(L"%d Bits", bits).c_str());
+            m_images.SetItemText(row, 3, IconEntry::groupedNumber(grp.BytesInRes(i)).c_str());
         }
-        FreeLibrary(hModule);
+        if (count) m_images.SetItemState(0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
 
     LRESULT OnCopyImage(WORD, WORD, HWND, BOOL&)

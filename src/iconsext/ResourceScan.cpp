@@ -1,11 +1,13 @@
 // ResourceScan.cpp -- see ResourceScan.h.
 #include "ResourceScan.h"
+#include "GroupDir.h"
+#include "../common/UniqueHandle.h"
 #include <tlhelp32.h>
-#include <cstring>
+#include <iterator>
 
 namespace
 {
-    template <class T> T rd(const BYTE* p) { T v; memcpy(&v, p, sizeof(T)); return v; }
+    constexpr DWORD kIconFormatVersion = 0x00030000;   // the only version CreateIconFromResourceEx takes
 
     // Context threaded through EnumResourceNames as its LONG_PTR parameter.
     struct EnumCtx
@@ -16,30 +18,13 @@ namespace
         bool         cursor;
     };
 
-    // sub_401610: does the group contain an image matching (w, h, bits)? 0 = "any".
-    bool groupMatches(const BYTE* grp, int w, int h, int bits)
-    {
-        WORD count = rd<WORD>(grp + 4);
-        const BYTE* e = grp + 6;
-        for (WORD i = 0; i < count; ++i, e += 14)
-        {
-            int ew = e[0], eh = e[1], eb = rd<WORD>(e + 6);
-            if ((w == 0 || ew == w) && (h == 0 || eh == h) && (bits == 0 || eb == bits))
-                return true;
-        }
-        return false;
-    }
-
     BOOL CALLBACK enumProc(HMODULE, LPCWSTR type, LPWSTR name, LONG_PTR param)
     {
         auto* ctx = reinterpret_cast<EnumCtx*>(param);
         IconScanner& s = *ctx->scanner;
 
-        const BYTE* grp = nullptr;
-        if (HRSRC hRes = FindResourceW(ctx->hModule, name, type))
-            if (HGLOBAL hData = LoadResource(ctx->hModule, hRes))
-                grp = static_cast<const BYTE*>(LockResource(hData));
-        if (!grp) return TRUE;
+        const GroupDir grp(LockResourceBytes(ctx->hModule, name, type));
+        if (!grp.valid()) return TRUE;
 
         const ScanOptions& o = s.options;
         if (o.filterSize || o.filterColor)
@@ -47,7 +32,7 @@ namespace
             int w = o.filterSize ? o.width : 0;
             int h = o.filterSize ? o.height : 0;
             int b = o.filterColor ? o.colorBits : 0;
-            if (!groupMatches(grp, w, h, b)) return TRUE;
+            if (!grp.Matches(w, h, b)) return TRUE;   // sub_401610
         }
 
         IconEntry e;
@@ -58,13 +43,10 @@ namespace
         else
             e.resName = name;
 
-        WORD count = rd<WORD>(grp + 4);
-        e.images = count;
-        const BYTE* entry = grp + 6;
-        for (WORD i = 0; i < count; ++i, entry += 14)
-            e.totalSize += rd<DWORD>(entry + 8);
+        e.images = grp.count();
+        e.totalSize = grp.TotalSize();
 
-        if (s.visit) s.visit(ctx->hModule, e);
+        if (s.visit && !s.visit(ctx->hModule, e)) return TRUE;
         s.results.push_back(std::move(e));
         return TRUE;
     }
@@ -82,10 +64,9 @@ void IconScanner::enumModule(HMODULE hModule, const std::wstring& file)
 
 void IconScanner::scanFile(const std::wstring& file)
 {
-    HMODULE hModule = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+    const rews::UniqueModule hModule(LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE));
     if (!hModule) return;
-    enumModule(hModule, file);
-    FreeLibrary(hModule);
+    enumModule(hModule.get(), file);
 }
 
 void IconScanner::scanPath(const std::wstring& path)
@@ -94,8 +75,10 @@ void IconScanner::scanPath(const std::wstring& path)
     // A '%' means the path still holds environment strings (sub_405015).
     if (p.find(L'%') != std::wstring::npos)
     {
-        wchar_t buf[1024];
-        if (ExpandEnvironmentStringsW(p.c_str(), buf, 1024)) p = buf;
+        // The result is used only when it fits, terminator included (S-L17).
+        wchar_t buf[1024] = {};
+        const DWORD n = ExpandEnvironmentStringsW(p.c_str(), buf, static_cast<DWORD>(std::size(buf)));
+        if (n != 0 && n <= std::size(buf)) p = buf;
     }
     // A bare directory is expanded to "\\*.*" (sub_4051F2 tail).
     DWORD attr = GetFileAttributesW(p.c_str());
@@ -162,19 +145,19 @@ HICON ExtractGroupIcon(HMODULE hModule, const wchar_t* name, bool cursor, int cx
     const wchar_t* grpType = cursor ? RT_GROUP_CURSOR : RT_GROUP_ICON;
     const wchar_t* memType = cursor ? RT_CURSOR : RT_ICON;
 
-    HRSRC hGrp = FindResourceW(hModule, name, grpType);
-    if (!hGrp) return nullptr;
-    const BYTE* grp = static_cast<const BYTE*>(LockResource(LoadResource(hModule, hGrp)));
-    if (!grp) return nullptr;
+    const GroupDir grp(LockResourceBytes(hModule, name, grpType));
+    if (grp.count() == 0) return nullptr;
 
-    // fIcon is TRUE for the directory lookup even for cursors (sub_401599).
-    int id = LookupIconIdFromDirectoryEx(const_cast<PBYTE>(grp), TRUE, cx, cy, LR_DEFAULTCOLOR);
-    HRSRC hMem = FindResourceW(hModule, MAKEINTRESOURCEW(id), memType);
-    if (!hMem) return nullptr;
-    DWORD size = SizeofResource(hModule, hMem);
-    const BYTE* mem = static_cast<const BYTE*>(LockResource(LoadResource(hModule, hMem)));
-    if (!mem) return nullptr;
+    // LookupIconIdFromDirectoryEx takes no size, so it gets a copy holding only
+    // the entries that fit. fIcon is TRUE even for cursors (sub_401599).
+    std::vector<BYTE> dir = grp.BoundedCopy();
+    const int id = LookupIconIdFromDirectoryEx(dir.data(), TRUE, cx, cy, LR_DEFAULTCOLOR);
+    const auto mem = LockResourceBytes(hModule, MAKEINTRESOURCEW(id), memType);
+    if (!mem || mem->Size() == 0) return nullptr;
 
-    return CreateIconFromResourceEx(const_cast<PBYTE>(mem), size, cursor ? FALSE : TRUE,
-                                    0x00030000, cx, cy, LR_DEFAULTCOLOR);
+    // CreateIconFromResourceEx takes the size and checks the image against it.
+    const auto bytes = mem->Bytes();
+    return CreateIconFromResourceEx(reinterpret_cast<PBYTE>(const_cast<std::byte*>(bytes.data())),
+                                    static_cast<DWORD>(bytes.size()), cursor ? FALSE : TRUE,
+                                    kIconFormatVersion, cx, cy, LR_DEFAULTCOLOR);
 }

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  iconsext tests. The tool is Win32 only, so the test is too. It compiles the
+  group-directory reader, the scanner and the icon writer unchanged, builds
+  hostile resource fixtures at run time with UpdateResourceW on a copy of
+  itself, and runs the save path in child processes (see iconsextTests.cpp).
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Asan|Win32"><Configuration>Asan</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Analyze|Win32"><Configuration>Analyze</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{3B6E0F52-91C4-4D7A-8E25-6A1C2F4B9D03}</ProjectGuid>
+    <RootNamespace>iconsextTests</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- The tool's own defines, so its files compile as they do in the tool. -->
+      <PreprocessorDefinitions>STRICT;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>comctl32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="iconsextTests.cpp" />
+    <!-- The tool's files, compiled unchanged. -->
+    <ClCompile Include="$(RewsSrcDir)iconsext\ResourceScan.cpp" />
+    <ClCompile Include="$(RewsSrcDir)iconsext\IconSave.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
