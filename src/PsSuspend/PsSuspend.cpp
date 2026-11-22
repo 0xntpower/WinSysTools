@@ -5,14 +5,17 @@
 // The shared banner, EULA gate, error printer, and remote connect come from
 // ../common/PsTools.h, reused read only. See analysis/PsSuspend.md for the sub_ map.
 
+#include "../common/AnsiArgs.h"
+#include "../common/Wipe.h"
 #include "CommandLine.h"
 #include "Report.h"
 #include "SuspendEngine.h"
 
 namespace
 {
-    // Version-resource fields of pssuspend64.exe v1.08, used for the banner and the
-    // EULA registry key. Fixed here, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsSuspend",
         "1.08",
@@ -26,7 +29,9 @@ namespace
     constexpr char kApp[] = "PsSuspend";
 } // namespace
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     using namespace pssuspend;
 
@@ -41,6 +46,7 @@ int main(int argc, char** argv)
     }
 
     Options o;
+    const rews::WipeOnExit<std::string> wipePassword{o.password};
     if (!Parse(argc, argv, o))
     {
         PrintUsage();
@@ -78,4 +84,9 @@ int main(int argc, char** argv)
         return 0;
     }
     return ReportLocalFailure(o, err);
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

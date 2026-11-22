@@ -13,7 +13,6 @@
     <RootNamespace>PsSuspend</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>PsSuspend</ProjectName>
-    <RewsCrtDeprecated>true</RewsCrtDeprecated>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
