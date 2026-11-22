@@ -8,6 +8,11 @@
 // totals. Thread stacks come from each thread's TEB, heaps from the PEB heap
 // list. This is the snapshot path only. The original's launch-and-trace
 // timeline feature is out of scope.
+//
+// One capture builds the drive-letter map once and names each mapped or image
+// allocation once (V-M1), and reads the working set with one QueryWorkingSet
+// call plus one QueryWorkingSetEx call over the resident pages, bucketed into
+// the regions afterwards (V-L1).
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,9 +27,13 @@
 #include <psapi.h>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include <array>
 #include <algorithm>
+#include "../common/NtDefs.h"
+#include "../common/UniqueHandle.h"
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
@@ -125,76 +134,32 @@ namespace vm
         std::wstring error;
     };
 
-    // RAII handle wrapper.
-    class Handle
-    {
-      public:
-        Handle() = default;
-        explicit Handle(HANDLE h)
-            : h_(h)
-        {
-        }
-        ~Handle()
-        {
-            close();
-        }
-        Handle(const Handle&) = delete;
-        Handle& operator=(const Handle&) = delete;
-        Handle(Handle&& o) noexcept
-            : h_(o.h_)
-        {
-            o.h_ = nullptr;
-        }
-        Handle& operator=(Handle&& o) noexcept
-        {
-            if (this != &o)
-            {
-                close();
-                h_ = o.h_;
-                o.h_ = nullptr;
-            }
-            return *this;
-        }
-        [[nodiscard]] HANDLE get() const
-        {
-            return h_;
-        }
-        [[nodiscard]] bool valid() const
-        {
-            return h_ != nullptr && h_ != INVALID_HANDLE_VALUE;
-        }
-        void reset(HANDLE h)
-        {
-            close();
-            h_ = h;
-        }
-
-      private:
-        void close()
-        {
-            if (h_ != nullptr && h_ != INVALID_HANDLE_VALUE)
-            {
-                ::CloseHandle(h_);
-            }
-            h_ = nullptr;
-        }
-        HANDLE h_ = nullptr;
-    };
+    // Process, thread and token handles are null when empty, Toolhelp snapshot
+    // and file handles INVALID_HANDLE_VALUE (B-L3).
+    using Handle = rews::UniqueHandle;
+    using FileHandle = rews::UniqueFile;
 
     namespace detail
     {
         using NtQIPFn = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
         using NtQITFn = NTSTATUS(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
 
+        // THREAD_BASIC_INFORMATION, which winternl.h does not declare (A-M8).
         struct ThreadBasicInformation
         {
             NTSTATUS ExitStatus;
             PVOID TebBaseAddress;
-            CLIENT_ID ClientId;
+            rews::nt::ClientId ClientId;
             ULONG_PTR AffinityMask;
             LONG Priority;
             LONG BasePriority;
         };
+#if defined(_WIN64)
+        static_assert(sizeof(ThreadBasicInformation) == 48);
+#elif defined(_M_IX86)
+        static_assert(sizeof(ThreadBasicInformation) == 28);
+#endif
+        static_assert(sizeof(PROCESS_BASIC_INFORMATION) == sizeof(rews::nt::ProcessBasicInformation));
 
         [[nodiscard]] inline NtQIPFn NtQIP()
         {
@@ -213,53 +178,95 @@ namespace vm
         // an elevation prompt. A plain failure is fine for same-user targets.
         inline void EnableDebugPrivilege()
         {
-            HANDLE raw = nullptr;
-            if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &raw))
+            Handle token;
+            if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, token.put()))
             {
                 return;
             }
-            Handle token(raw);
             TOKEN_PRIVILEGES tp{};
             tp.PrivilegeCount = 1;
             if (::LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid))
             {
                 tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-                ::AdjustTokenPrivileges(token.get(), FALSE, &tp, 0, nullptr, nullptr);
+                // Without the privilege only same-user processes open, as before.
+                static_cast<void>(::AdjustTokenPrivileges(token.get(), FALSE, &tp, 0, nullptr, nullptr));
             }
+        }
+
+        // Kernel device names and their drive letters, read once per capture (V-M1).
+        using DeviceMap = std::vector<std::pair<std::wstring, std::wstring>>;
+
+        [[nodiscard]] inline DeviceMap BuildDeviceMap()
+        {
+            DeviceMap map;
+            wchar_t drives[256] = {};
+            const DWORD len = ::GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)) - 1, drives);
+            if (len == 0 || len >= std::size(drives))
+            {
+                return map;
+            }
+            for (const wchar_t* d = drives; d < drives + len && *d; d += wcslen(d) + 1)
+            {
+                const wchar_t letter[3] = {d[0], L':', 0};
+                wchar_t target[MAX_PATH] = {};
+                if (::QueryDosDeviceW(letter, target, static_cast<DWORD>(std::size(target))) != 0)
+                {
+                    map.emplace_back(target, letter);
+                }
+            }
+            return map;
         }
 
         // Map a kernel device path (\Device\HarddiskVolumeN\...) to a drive
         // letter path for display.
-        [[nodiscard]] inline std::wstring DeviceToDrive(const std::wstring& devicePath)
+        [[nodiscard]] inline std::wstring DeviceToDrive(const std::wstring& devicePath, const DeviceMap& map)
         {
-            wchar_t drives[256] = {};
-            DWORD len = ::GetLogicalDriveStringsW(static_cast<DWORD>(std::size(drives)) - 1, drives);
-            for (const wchar_t* d = drives; d < drives + len && *d; d += wcslen(d) + 1)
+            for (const auto& [target, letter] : map)
             {
-                wchar_t letter[3] = {d[0], L':', 0};
-                wchar_t target[MAX_PATH] = {};
-                if (::QueryDosDeviceW(letter, target, static_cast<DWORD>(std::size(target))) != 0)
+                const size_t tl = target.size();
+                if (devicePath.size() > tl && _wcsnicmp(devicePath.c_str(), target.c_str(), tl) == 0 &&
+                    devicePath[tl] == L'\\')
                 {
-                    const size_t tl = wcslen(target);
-                    if (devicePath.size() > tl && _wcsnicmp(devicePath.c_str(), target, tl) == 0 &&
-                        devicePath[tl] == L'\\')
-                    {
-                        return std::wstring(letter) + devicePath.substr(tl);
-                    }
+                    return letter + devicePath.substr(tl);
                 }
             }
             return devicePath;
         }
 
-        [[nodiscard]] inline std::wstring MappedName(HANDLE proc, LPVOID addr)
+        [[nodiscard]] inline std::wstring DeviceToDrive(const std::wstring& devicePath)
         {
-            wchar_t buf[MAX_PATH] = {};
-            if (::GetMappedFileNameW(proc, addr, buf, static_cast<DWORD>(std::size(buf))) != 0)
-            {
-                return DeviceToDrive(buf);
-            }
-            return std::wstring();
+            return DeviceToDrive(devicePath, BuildDeviceMap());
         }
+
+        // The file mapped at an allocation, named once per allocation base (V-M1).
+        class MappedNames
+        {
+          public:
+            explicit MappedNames(HANDLE proc)
+                : proc_(proc)
+                , devices_(BuildDeviceMap())
+            {
+            }
+
+            [[nodiscard]] const std::wstring& Get(LPVOID allocBase)
+            {
+                auto [it, fresh] = names_.try_emplace(reinterpret_cast<uint64_t>(allocBase));
+                if (fresh)
+                {
+                    wchar_t buf[MAX_PATH] = {};
+                    if (::GetMappedFileNameW(proc_, allocBase, buf, static_cast<DWORD>(std::size(buf))) != 0)
+                    {
+                        it->second = DeviceToDrive(buf, devices_);
+                    }
+                }
+                return it->second;
+            }
+
+          private:
+            HANDLE proc_;
+            DeviceMap devices_;
+            std::unordered_map<uint64_t, std::wstring> names_;
+        };
 
         // Thread-stack allocation bases, keyed so a region's AllocationBase
         // marks the whole stack reservation (guard pages included) as Stack.
@@ -272,7 +279,7 @@ namespace vm
             {
                 return;
             }
-            Handle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+            FileHandle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
             if (!snap.valid())
             {
                 return;
@@ -328,7 +335,7 @@ namespace vm
             {
                 return;
             }
-            PROCESS_BASIC_INFORMATION pbi{};
+            rews::nt::ProcessBasicInformation pbi{};
             if (q(proc, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr) != 0 || !pbi.PebBaseAddress)
             {
                 return;
@@ -367,51 +374,103 @@ namespace vm
             heapBases.erase(std::unique(heapBases.begin(), heapBases.end()), heapBases.end());
         }
 
-        inline void QueryWorkingSet(HANDLE proc, Region& r, DWORD pageSize)
+        // One resident page of the working set.
+        struct ResidentPage
         {
-            if (r.state != MEM_COMMIT || pageSize == 0)
+            uint64_t va = 0;
+            bool shared = false;
+            unsigned shareCount = 0;
+            bool locked = false;
+        };
+
+        // Every resident page, from one QueryWorkingSet call for the list and one
+        // QueryWorkingSetEx call over just those pages for the Locked bit, which
+        // QueryWorkingSet does not report (V-L1). Sorted by address.
+        [[nodiscard]] inline std::vector<ResidentPage> ResidentPages(HANDLE proc, DWORD pageSize)
+        {
+            std::vector<ResidentPage> pages;
+            std::vector<ULONG_PTR> buf(4096);
+            bool ok = false;
+            for (int attempt = 0; attempt < 8 && !ok; ++attempt)
             {
-                return;
-            }
-            const uint64_t pages = r.size / pageSize;
-            constexpr size_t kBatch = 4096;
-            std::vector<PSAPI_WORKING_SET_EX_INFORMATION> info;
-            for (uint64_t i = 0; i < pages; i += kBatch)
-            {
-                const size_t n = static_cast<size_t>(std::min<uint64_t>(kBatch, pages - i));
-                info.assign(n, PSAPI_WORKING_SET_EX_INFORMATION{});
-                for (size_t j = 0; j < n; ++j)
+                ok = ::QueryWorkingSet(proc, buf.data(), static_cast<DWORD>(buf.size() * sizeof(ULONG_PTR))) != FALSE;
+                if (!ok)
                 {
-                    info[j].VirtualAddress = reinterpret_cast<PVOID>(r.base + (i + j) * pageSize);
+                    if (::GetLastError() != ERROR_BAD_LENGTH)
+                    {
+                        return pages;
+                    }
+                    // The first entry holds the count, plus headroom for pages added meanwhile.
+                    buf.resize(static_cast<size_t>(buf[0]) + buf[0] / 8 + 64);
                 }
-                if (!::QueryWorkingSetEx(proc, info.data(), static_cast<DWORD>(n * sizeof(info[0]))))
+            }
+            if (!ok)
+            {
+                return pages;
+            }
+            const size_t count = std::min(static_cast<size_t>(buf[0]), buf.size() - 1);
+            const auto* blocks = reinterpret_cast<const PSAPI_WORKING_SET_BLOCK*>(buf.data() + 1);
+            pages.reserve(count);
+            for (size_t i = 0; i < count; ++i)
+            {
+                ResidentPage p;
+                p.va = static_cast<uint64_t>(blocks[i].VirtualPage) * pageSize;
+                p.shared = blocks[i].Shared != 0;
+                p.shareCount = static_cast<unsigned>(blocks[i].ShareCount);
+                pages.push_back(p);
+            }
+            std::sort(pages.begin(), pages.end(),
+                      [](const ResidentPage& a, const ResidentPage& b) { return a.va < b.va; });
+
+            std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ex(pages.size());
+            for (size_t i = 0; i < pages.size(); ++i)
+            {
+                ex[i].VirtualAddress = reinterpret_cast<PVOID>(pages[i].va);
+            }
+            if (!ex.empty() && ::QueryWorkingSetEx(proc, ex.data(), static_cast<DWORD>(ex.size() * sizeof(ex[0]))))
+            {
+                for (size_t i = 0; i < pages.size(); ++i)
+                {
+                    pages[i].locked = ex[i].VirtualAttributes.Valid && ex[i].VirtualAttributes.Locked;
+                }
+            }
+            return pages;
+        }
+
+        // Add the resident pages to the committed regions that hold them. The
+        // regions are in address order, as VirtualQueryEx returns them.
+        inline void BucketWorkingSet(const std::vector<ResidentPage>& pages, std::vector<Region>& regions,
+                                     DWORD pageSize)
+        {
+            for (const ResidentPage& p : pages)
+            {
+                auto it = std::upper_bound(regions.begin(), regions.end(), p.va,
+                                           [](uint64_t va, const Region& r) { return va < r.base; });
+                if (it == regions.begin())
                 {
                     continue;
                 }
-                for (size_t j = 0; j < n; ++j)
+                Region& r = *(it - 1);
+                if (p.va >= r.base + r.size || r.state != MEM_COMMIT)
                 {
-                    const auto& b = info[j].VirtualAttributes;
-                    if (!b.Valid)
+                    continue;
+                }
+                r.totalWs += pageSize;
+                if (p.shared)
+                {
+                    r.shareableWs += pageSize;
+                    if (p.shareCount > 1)
                     {
-                        continue;
+                        r.sharedWs += pageSize;
                     }
-                    r.totalWs += pageSize;
-                    if (b.Shared)
-                    {
-                        r.shareableWs += pageSize;
-                        if (b.ShareCount > 1)
-                        {
-                            r.sharedWs += pageSize;
-                        }
-                    }
-                    else
-                    {
-                        r.privateWs += pageSize;
-                    }
-                    if (b.Locked)
-                    {
-                        r.lockedWs += pageSize;
-                    }
+                }
+                else
+                {
+                    r.privateWs += pageSize;
+                }
+                if (p.locked)
+                {
+                    r.lockedWs += pageSize;
                 }
             }
         }
@@ -493,6 +552,7 @@ namespace vm
             snap.error = L"Unable to open the process. It may require higher privileges.";
             return snap;
         }
+        detail::MappedNames mapped(proc.get());
 
         SYSTEM_INFO si{};
         ::GetSystemInfo(&si);
@@ -546,12 +606,12 @@ namespace vm
             else if (mbi.Type == MEM_IMAGE)
             {
                 r.category = Category::Image;
-                r.details = detail::MappedName(proc.get(), mbi.AllocationBase);
+                r.details = mapped.Get(mbi.AllocationBase);
             }
             else if (mbi.Type == MEM_MAPPED)
             {
                 r.category = Category::MappedFile;
-                r.details = detail::MappedName(proc.get(), mbi.AllocationBase);
+                r.details = mapped.Get(mbi.AllocationBase);
                 if (r.details.empty())
                 {
                     r.category = Category::Shareable;
@@ -569,7 +629,7 @@ namespace vm
                 {
                     r.category = Category::Heap;
                     wchar_t buf[32] = {};
-                    swprintf(buf, 32, L"Heap ID %d", heapIdx);
+                    swprintf_s(buf, L"Heap ID %d", heapIdx);
                     r.details = buf;
                 }
                 else
@@ -591,17 +651,16 @@ namespace vm
                 r.privateBytes = r.committed;
             }
 
-            detail::QueryWorkingSet(proc.get(), r, pageSize);
-
-            snap.regions.push_back(std::move(r));
-
             const uint64_t next = r.base + r.size;
+            snap.regions.push_back(std::move(r));
             if (next <= addr)
             {
                 break;
             }
             addr = next;
         }
+
+        detail::BucketWorkingSet(detail::ResidentPages(proc.get(), pageSize), snap.regions, pageSize);
 
         // Aggregate into per-category totals. Free address space is split into a
         // usable Free part and a granularity-locked Unusable part.

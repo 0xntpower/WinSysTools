@@ -3,17 +3,20 @@
 // Split out of MainFrame.h so the header carries only the class shape. The
 // bodies are unchanged: the snapshot capture that fills the header, summary and
 // detail panes, the draggable horizontal splitter, the find dialog, the
-// clipboard and CSV export, the registry config load and save, and the
-// light-mode pinning that the whole tool relies on.
+// clipboard and CSV export, the settings load and save through Settings.h, and
+// the light-mode pinning that the whole tool relies on.
 #include "MainFrame.h"
 
 #include "MemSnapshot.h"
 #include "Export.h"
 #include "Dialogs.h"
+#include "Settings.h"
+#include "../common/Clipboard.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -491,10 +494,9 @@ LRESULT CMainFrame::OnEmptyWs(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    vm::Handle proc(::OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, FALSE, m_snap.pid));
-    if (proc.valid())
+    // A trim that did not go through leaves the snapshot as it is (A-M1).
+    if (vm::EmptyWorkingSet(m_snap.pid) == ERROR_SUCCESS)
     {
-        ::SetProcessWorkingSetSize(proc.get(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         TakeSnapshot(m_snap.pid, m_snap.processName);
     }
     return 0;
@@ -615,22 +617,7 @@ std::wstring CMainFrame::BuildExport(wchar_t sep)
 
 void CMainFrame::CopyText(const std::wstring& text)
 {
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        if (void* dst = ::GlobalLock(h))
-        {
-            memcpy(dst, text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-    }
-    ::CloseClipboard();
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, text)); // the shared, checked copy (1A-L4)
 }
 
 // ---- find ---------------------------------------------------------------
@@ -641,8 +628,12 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_findDlg->SetActiveWindow();
         return 0;
     }
-    m_findDlg = new CFindReplaceDialog();
-    m_findDlg->Create(TRUE, m_lastFind.c_str(), nullptr, FR_DOWN, m_hWnd);
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, m_lastFind.c_str(), nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0; // never shown, so freed here (B-L12)
+    }
+    m_findDlg = dlg.release(); // the dialog deletes itself in OnFinalMessage
     return 0;
 }
 
@@ -743,57 +734,43 @@ void CMainFrame::SyncMenu()
     menu.CheckMenuItem(ID_OPT_SHOWFREE, MF_BYCOMMAND | (m_showFree ? MF_CHECKED : MF_UNCHECKED));
 }
 
-// ---- config (registry) --------------------------------------------------
+// ---- config (registry, see Settings.h) ---------------------------------
 void CMainFrame::LoadConfig()
 {
-    HKEY k = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+    const vm::Settings st = vm::LoadSettings();
+    m_showFree = st.showFree;
+    if (st.placement)
     {
-        return;
-    }
-    DWORD dw = 0, cb = sizeof(dw), type = 0;
-    if (::RegQueryValueExW(k, L"ShowFreeRegions", nullptr, &type, reinterpret_cast<LPBYTE>(&dw), &cb) == ERROR_SUCCESS)
-    {
-        m_showFree = dw != 0;
-    }
-    WINDOWPLACEMENT wp{};
-    cb = sizeof(wp);
-    if (::RegQueryValueExW(k, L"WindowPlacement", nullptr, &type, reinterpret_cast<LPBYTE>(&wp), &cb) ==
-            ERROR_SUCCESS &&
-        cb == sizeof(wp) && wp.length == sizeof(wp))
-    {
-        m_placement = wp;
+        m_placement = *st.placement;
         m_havePlacement = true;
     }
-    if (::RegQueryValueExW(k, L"Font", nullptr, &type, reinterpret_cast<LPBYTE>(&m_logFont),
-                           (cb = sizeof(m_logFont), &cb)) == ERROR_SUCCESS &&
-        cb == sizeof(m_logFont) && m_logFont.lfFaceName[0])
+    if (st.font)
     {
+        m_logFont = *st.font;
         m_haveFont = true;
     }
-    ::RegCloseKey(k);
 }
 
 void CMainFrame::SaveConfig()
 {
-    HKEY k = nullptr;
-    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-    {
-        return;
-    }
-    DWORD dw = m_showFree ? 1 : 0;
-    ::RegSetValueExW(k, L"ShowFreeRegions", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
+    vm::Settings st;
+    st.showFree = m_showFree;
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
     if (GetWindowPlacement(&wp))
     {
-        ::RegSetValueExW(k, L"WindowPlacement", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&wp), sizeof(wp));
+        st.placement = wp;
     }
     if (m_haveFont)
     {
-        ::RegSetValueExW(k, L"Font", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&m_logFont), sizeof(m_logFont));
+        st.font = m_logFont;
     }
-    ::RegCloseKey(k);
+    // The window is going away, so a failed write has nowhere to show. The
+    // result is still checked and the next run starts from the defaults.
+    if (!vm::SaveSettings(st))
+    {
+        ::OutputDebugStringW(L"VMMap: the settings could not be saved\n");
+    }
 }
 
 void CMainFrame::OnDestroy()

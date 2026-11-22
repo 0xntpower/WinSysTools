@@ -29,7 +29,7 @@
 #include "MemSnapshot.h"
 #include "Export.h"
 #include "Dialogs.h"
-#include "Eula.h"
+#include "Settings.h"
 
 extern CAppModule _Module;
 
@@ -179,8 +179,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     void SyncMenu();
 
-    // ---- config (registry) ---------------------------------------------
-    static constexpr const wchar_t* kKey = L"Software\\Sysinternals\\VMMap";
+    // ---- config (registry, see Settings.h) ------------------------------
     void LoadConfig();
     void SaveConfig();
     void OnDestroy();

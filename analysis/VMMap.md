@@ -92,7 +92,7 @@ feature, out of scope.
   base, and `NumberOfHeaps` at PEB offset 0xE8 with `ProcessHeaps` at 0xF0 gives
   the heap base array. Regions whose allocation base matches a heap base are
   Heap.
-- Working-set columns come from `QueryWorkingSetEx` per committed page. Valid
+- Working-set columns come from the resident pages (see the fix pass below). Valid
   pages count toward Total WS, the Shared attribute bit splits Shareable WS from
   Private WS, a share count above one gives Shared WS, and the Locked bit gives
   Locked WS.
@@ -117,7 +117,7 @@ injects a tracing DLL (the `TRACEDLL` resource and the Detours `.detourc` and
 
 VS 2022 Community MSBuild, PlatformToolset v143, stdcpp20, Unicode, static CRT,
 x64 Debug and Release. Both configurations build clean. WTL headers from
-`C:\WTL10_10320_Release\Include`. Not added to any solution, per request.
+`C:\WTL10_10320_Release\Include`. Built from `sysinternals.sln`.
 
 ## Validation
 
@@ -148,8 +148,9 @@ Region-level checks on stable regions:
 The recreation displays values in kilobytes in the GUI and in the CSV, matching
 the original. The GUI launch geometry is 580 x 636 px, matching the original's
 376 x 355 dialog-unit footprint. The window background renders light on a
-dark-mode system. Evidence in `analysis/VMMap-gui.png` (the main window over a
-notepad snapshot) and `analysis/VMMap-about.png` (the About credit).
+dark-mode system. The main window over a notepad snapshot and the About credit
+were checked on screen at the time. The screenshots were not kept, and
+`tests\VMMapTests\ui.cases.psd1` now measures the geometry.
 
 ### MainFrame header and source split (2026-11-18)
 
@@ -199,3 +200,24 @@ VMMap reads the memory map, which is addresses, sizes, types and protection,
 never memory contents. Validation used only a benign notepad spawned for the
 test. No view-contents path exists. The tool is pure user mode with no kernel
 driver.
+
+## Review fix pass (G1, 2026-11-22)
+
+Rows from `.full-review\fix-index.md` handled in this pass: V-M1, V-L1, V-L2, Q-M13, A-M1, A-M3, A-M8, B-L3, B-L4, B-L12, D-M5, D-M11, and the shared clipboard copy (1A-L4).
+
+### What changed
+
+- **Capture cost (V-M1, V-L1).** One capture reads the drive letters once and names each image or mapped allocation once, instead of a `QueryDosDeviceW` per drive letter for every region. The working set is read with one `QueryWorkingSet` call for the resident pages and one `QueryWorkingSetEx` call over just those pages for the Locked bit, then bucketed into the regions by address, instead of a `QueryWorkingSetEx` call over every committed page, region by region. The figures are the same: Valid pages give Total WS, the Shared bit splits Shareable from Private, a share count above one gives Shared, Locked gives Locked.
+- **Process picker (V-L2).** Names, private bytes and working sets come from one `SystemProcessInformation` call, and each account name is looked up once per SID. Each process is still opened for its user and architecture, and one that cannot be opened is still listed with blank user and sizes, as before.
+- **Save (Q-M13).** The CSV, with its byte order mark, is written through the shared `WriteAll`, so a short write fails the save. Save As already showed `Unable to write the output file.` on failure, and the `-p <pid> <file>` dump already exits 1.
+- **Settings and actions (A-M1, B-L4).** `Settings.h` reads and writes `ShowFreeRegions`, `WindowPlacement` and `Font` through the shared `RegKey`, every write checked. A stored face name without a terminator is cut at 31 characters. Empty Working Set is `vm::EmptyWorkingSet`, which returns the Win32 error, and the snapshot is retaken only when the trim went through.
+- **Shared units.** The gate is `common\Eula.h` with the descriptor in `VMMap.cpp` (A-M3), the same keys this note's EULA section gives from `sub_140004128`: HKLM `Software\Sysinternals`, HKCU `Software\Sysinternals`, then HKCU `Software\Sysinternals\VMMap`. The local handle class is gone in favour of `rews::UniqueHandle` and `rews::UniqueFile` (B-L3). `THREAD_BASIC_INFORMATION` stays local with size checks and the process basic information comes from `common\NtDefs.h` (A-M8). Copy uses `rews::CopyTextToClipboard`. A Find dialog that fails to create is freed (B-L12).
+
+### Validation
+
+- The `-p <pid> <file>` dump of the snapshot build and of this build, run one after the other on the same seed process through quietrun, are identical, all 205 lines, including every working-set column.
+- `tests\VMMapTests` (Debug, Release, Asan and Analyze x64): the drive map and its separator rule, the new working-set reading against the old per-page reading region by region on a suspended child, the totals, the child's image named, the exact CSV text of a synthetic snapshot, the hostile export strings kept whole in their cells, a save into a missing folder and over a locked file reported, the process list against a direct query of a child, the settings round trip with an unterminated face name, and Empty Working Set on a child and on a missing PID.
+- Build: Debug and Release x64 rebuilt, 0 warnings. `check-hardening.ps1` clean. `tests\gui\ui-loop.ps1 -Case vmmap`: 580 by 636 with the config cleared, as before.
+- The claim in the Validation section above that 580 by 636 matches the original does not hold on this machine: `vmmap64.exe` opens at 584 by 640 with the config cleared, measured on the hidden desktop. Not changed in this pass.
+
+No visible output changed, so there is no deviation entry for this pass.

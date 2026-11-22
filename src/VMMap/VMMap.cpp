@@ -19,12 +19,32 @@
 #include "MainFrame.h"
 #include "ProcessList.h"
 #include "Export.h"
-#include "Eula.h"
+#include "../common/Eula.h"
 
 CAppModule _Module;
 
 namespace
 {
+    // The gate the original runs (sub_140004128): HKLM and HKCU
+    // Software\Sysinternals, then the per-tool key, a nonzero value of any type,
+    // the 64-bit view, acceptance written on every accepted run, and a Yes/No
+    // box (A-M3).
+    const rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\VMMap",
+        L"VMMap License Agreement",
+        L"VMMap analyzes the virtual and physical memory of a process.\r\n\r\n"
+        L"This is an independent source-accurate recreation of the Sysinternals "
+        L"VMMap utility. The Sysinternals Software License Terms apply to the "
+        L"original.\r\n\r\n"
+        L"You can also use the /accepteula command-line switch to accept the "
+        L"license.\r\n\r\nDo you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
+
     std::vector<std::wstring> Args()
     {
         std::vector<std::wstring> v;
@@ -168,7 +188,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     const std::vector<std::wstring> a = Args();
     const bool acceptFlag = HasFlag(a, L"-accepteula") || HasFlag(a, L"/accepteula");
 
-    if (!Eula::EnsureAccepted(nullptr, acceptFlag))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, acceptFlag))
     {
         return 0;
     }
