@@ -21,21 +21,28 @@
 // format (decimal authority, or a 12-digit 0x form when the top word is set),
 // so the printed SIDs match byte for byte while the code stays idiomatic.
 
+#include "../common/AnsiArgs.h"
 #include "../common/PsTools.h"
+#include "../common/UniqueHandle.h"
+#include "SidPipe.h"
 
 #include <windows.h>
 #include <sddl.h>
 #include <ntsecapi.h>
 
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace
 {
-    // Version-resource fields of PsGetsid64.exe v1.46, used for the banner and
-    // the EULA registry key. The original reads these from its own version
-    // resource at run time. Here they are fixed, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsGetSid",
         "1.46",
@@ -72,17 +79,17 @@ namespace
 
     // Erase the current console line (mirrors sub_140003110). Progress text is
     // written to stderr, so on a redirected stream this is a harmless carriage
-    // return that leaves stdout untouched.
+    // return that leaves stdout untouched. One write per call (C-L8). The
+    // caller's last error is kept, because the console query fails with
+    // ERROR_INVALID_HANDLE when stdout is not a console and the callers print
+    // GetLastError() right after this.
     void ClearLine()
     {
+        const DWORD saved = ::GetLastError();
         CONSOLE_SCREEN_BUFFER_INFO info = {};
-        ::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info);
-        std::fputc('\r', stderr);
-        for (int i = 0; i < info.dwSize.X - 1; ++i)
-        {
-            std::fputc(' ', stderr);
-        }
-        std::fputc('\r', stderr);
+        const int width = ::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info) ? info.dwSize.X : 0;
+        std::fprintf(stderr, "\r%*s\r", width > 1 ? width - 1 : 0, "");
+        ::SetLastError(saved);
     }
 
     const char* SidTypeName(SID_NAME_USE use)
@@ -109,9 +116,8 @@ namespace
         {
             return {};
         }
-        std::string out = text;
-        ::LocalFree(text);
-        return out;
+        const rews::UniqueLocal owned{text};
+        return std::string(text);
     }
 
     // Query the local machine SID: the account-domain SID from the LSA policy
@@ -151,32 +157,40 @@ namespace
 
     // Report the SID for an account name on the given computer. Mirrors the
     // account branch of sub_1400053C0.
+    //
+    // The buffers start at the largest SID and a full domain name, so the lookup
+    // is one call instead of a size probe and a fetch (C-L3). A longer answer
+    // than that still gets the size the call reports and a second try.
+    constexpr DWORD kNameChars = 256 + 1;
+
     [[nodiscard]] bool ReportAccountSid(const char* computer, const char* account)
     {
-        DWORD cbSid = 0;
-        DWORD cchDomain = 0;
+        std::vector<BYTE> sid(SECURITY_MAX_SID_SIZE);
+        std::string domain(kNameChars, '\0');
+        DWORD cbSid = static_cast<DWORD>(sid.size());
+        DWORD cchDomain = static_cast<DWORD>(domain.size());
         SID_NAME_USE use = SidTypeUnknown;
-        ::LookupAccountNameA(computer, account, nullptr, &cbSid, nullptr, &cchDomain, &use);
-        if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+        bool found = ::LookupAccountNameA(computer, account, sid.data(), &cbSid, domain.data(), &cchDomain, &use) != FALSE;
+        if (!found && ::GetLastError() == ERROR_INSUFFICIENT_BUFFER)
         {
-            std::vector<BYTE> sid(cbSid);
-            std::string domain(cchDomain, '\0');
-            if (::LookupAccountNameA(computer, account, sid.data(), &cbSid,
-                                     domain.data(), &cchDomain, &use))
+            sid.resize(cbSid);
+            domain.resize(cchDomain);
+            found = ::LookupAccountNameA(computer, account, sid.data(), &cbSid, domain.data(), &cchDomain, &use) != FALSE;
+        }
+        if (found)
+        {
+            domain.resize(cchDomain);
+            const std::string sidText = SidToString(sid.data());
+            if (std::strchr(account, '\\') != nullptr)
             {
-                domain.resize(cchDomain);
-                const std::string sidText = SidToString(sid.data());
-                if (std::strchr(account, '\\') != nullptr)
-                {
-                    std::printf("SID for %s:\n", account);
-                }
-                else
-                {
-                    std::printf("SID for %s\\%s:\n", domain.c_str(), account);
-                }
-                std::printf("%s\n\n", sidText.c_str());
-                return true;
+                std::printf("SID for %s:\n", account);
             }
+            else
+            {
+                std::printf("SID for %s\\%s:\n", domain.c_str(), account);
+            }
+            std::printf("%s\n\n", sidText.c_str());
+            return true;
         }
         std::fprintf(stderr, "Error querying account:\n");
         pstools::PrintSystemError(::GetLastError());
@@ -193,44 +207,45 @@ namespace
             std::fprintf(stderr, "Error: The SID specified is not a valid SID.\n\n");
             return false;
         }
+        const rews::UniqueLocal ownedSid{sid};
 
-        DWORD cchName = 0;
-        DWORD cchDomain = 0;
+        std::string name(kNameChars, '\0');
+        std::string domain(kNameChars, '\0');
+        DWORD cchName = static_cast<DWORD>(name.size());
+        DWORD cchDomain = static_cast<DWORD>(domain.size());
         SID_NAME_USE use = SidTypeUnknown;
-        ::LookupAccountSidA(computer, sid, nullptr, &cchName, nullptr, &cchDomain, &use);
-        if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+        bool found = ::LookupAccountSidA(computer, sid, name.data(), &cchName, domain.data(), &cchDomain, &use) != FALSE;
+        if (!found && ::GetLastError() == ERROR_INSUFFICIENT_BUFFER)
         {
-            std::string name(cchName, '\0');
-            std::string domain(cchDomain, '\0');
-            if (::LookupAccountSidA(computer, sid, name.data(), &cchName,
-                                    domain.data(), &cchDomain, &use))
-            {
-                name.resize(cchName);
-                domain.resize(cchDomain);
-                ::LocalFree(sid);
-                if (::_stricmp(computer, local.c_str()) == 0)
-                {
-                    std::printf("Account for %s:\n", sidArg);
-                }
-                else
-                {
-                    std::printf("Account for %s\\%s:\n", computer, sidArg);
-                }
-                std::printf("%s", SidTypeName(use));
-                std::printf(": ");
-                if (!name.empty())
-                {
-                    std::printf("%s\\%s\n", domain.c_str(), name.c_str());
-                }
-                else
-                {
-                    std::printf("%s\n", domain.c_str());
-                }
-                std::printf("\n");
-                return true;
-            }
+            name.resize(cchName);
+            domain.resize(cchDomain);
+            found = ::LookupAccountSidA(computer, sid, name.data(), &cchName, domain.data(), &cchDomain, &use) != FALSE;
         }
-        ::LocalFree(sid);
+        if (found)
+        {
+            name.resize(cchName);
+            domain.resize(cchDomain);
+            if (::_stricmp(computer, local.c_str()) == 0)
+            {
+                std::printf("Account for %s:\n", sidArg);
+            }
+            else
+            {
+                std::printf("Account for %s\\%s:\n", computer, sidArg);
+            }
+            std::printf("%s", SidTypeName(use));
+            std::printf(": ");
+            if (!name.empty())
+            {
+                std::printf("%s\\%s\n", domain.c_str(), name.c_str());
+            }
+            else
+            {
+                std::printf("%s\n", domain.c_str());
+            }
+            std::printf("\n");
+            return true;
+        }
         std::fprintf(stderr, "Error querying SID:\n");
         pstools::PrintSystemError(::GetLastError());
         return false;
@@ -245,6 +260,10 @@ namespace
         return ReportAccountSid(computer, arg.c_str());
     }
 
+    using psgetsid::ExchangeSid;
+    using psgetsid::kRemoteTimeoutMs;
+    using psgetsid::SidReply;
+
     // Report a remote computer's machine SID through the PsGetSid service.
     // Mirrors the client half of sub_1400059D0.
     //
@@ -254,13 +273,13 @@ namespace
     // so this reproduces the faithful client protocol (a 260-byte request and
     // response, status DWORD then SID text) and the exact error path that runs
     // when the service is not present on the target.
-    [[nodiscard]] bool RemoteMachineSid(const char* computer)
+    [[nodiscard]] bool RemoteMachineSid(const char* computer, DWORD timeoutMs = kRemoteTimeoutMs)
     {
         char pipe[MAX_PATH] = {};
         std::snprintf(pipe, std::size(pipe), "\\\\%s\\pipe\\getsidsv", computer);
-        const HANDLE h = ::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                       OPEN_EXISTING, pstools::kHelperPipeFlags, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        const rews::UniqueFile h(::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                               pstools::kHelperPipeFlags | FILE_FLAG_OVERLAPPED, nullptr));
+        if (!h)
         {
             ClearLine();
             std::fprintf(stderr, "\rError establishing communication with psgetsid service on %s:\n", computer);
@@ -268,31 +287,24 @@ namespace
             return false;
         }
 
-        constexpr DWORD kPacket = 0x104;
-        unsigned char buffer[kPacket] = {};
-        DWORD moved = 0;
-        if (!::WriteFile(h, buffer, kPacket, &moved, nullptr)
-            || !::ReadFile(h, buffer, kPacket, &moved, nullptr))
+        const std::optional<SidReply> reply = ExchangeSid(h.get(), timeoutMs);
+        if (!reply)
         {
             ClearLine();
             std::fprintf(stderr, "\rError communicating with psgetsid service on %s:\n", computer);
             pstools::PrintSystemError(::GetLastError());
-            ::CloseHandle(h);
             return false;
         }
-        ::CloseHandle(h);
 
-        DWORD status = 0;
-        std::memcpy(&status, buffer, sizeof(status));
         ClearLine();
-        if (status != 0)
+        if (reply->status != 0)
         {
             std::printf("\rError getting SID for %s:\n", computer);
-            pstools::PrintSystemError(status);
+            pstools::PrintSystemError(reply->status);
             return false;
         }
         std::printf("\rSID for \\\\%s:\n", computer);
-        std::printf("%s\n\n", reinterpret_cast<const char*>(buffer + sizeof(status)));
+        std::printf("%s\n\n", reply->sid.c_str());
         return true;
     }
 
@@ -341,7 +353,18 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+// The original's exit codes (IDA, sub_140003190 and main): a single target
+// returns the worker's 0 or -1, a list form (@file, \\*, a comma list) returns 1
+// when it ran no target or none succeeded. ForEachComputer folds to one bool, so
+// the list forms map a failure back to 1 here.
+[[nodiscard]] static bool IsTargetList(const std::string& list)
+{
+    return (!list.empty() && list[0] == '@') || list == "*" || list.find(',') != std::string::npos;
+}
+
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     const bool noBanner = pstools::StripFlag(argc, argv, "-nobanner", "/nobanner");
     pstools::PrintBanner(kBanner, noBanner);
@@ -370,5 +393,14 @@ int main(int argc, char** argv)
     const std::string local = pstools::LocalComputerName();
     const bool ok = pstools::ForEachComputer(t.computerList, true,
         [&](const char* computer) { return PerComputer(computer, t, local); });
-    return ok ? 0 : -1;
+    if (ok)
+    {
+        return 0;
+    }
+    return IsTargetList(t.computerList) ? 1 : -1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

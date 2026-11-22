@@ -76,10 +76,24 @@ header-only unit. It owns:
   range, written to stderr.
 - **Local identity** and the **hidden password prompt**.
 
+### Exit codes
+
+0 when every target succeeded. A single target that fails returns -1. A list
+(`@file`, `\\*` or a comma list) returns 1 when no target succeeded, when the
+`@file` cannot be opened, when it names no computer, or when domain enumeration
+fails. A usage error returns -1 and `Eula declined.` returns 1. These are the
+original's codes (IDA on `sub_140003190` and `main`, read by F0b) with one
+exception: a list where some targets failed and some succeeded returns 1, where
+the original returns 0 because one succeeded (1B-L4, the shared fold in
+`PsTools.h` keeps all-succeeded on purpose, a deliberate deviation). An `@file`
+line is read whole whatever its length, where `PsGetsid64` splits a line of 260
+or more characters into two targets.
+
 ### SID logic
 
-The account-to-SID path calls `LookupAccountNameA(computer, name)` with the
-standard size-then-fill pattern, converts the SID to a string, and prints
+The account-to-SID path calls `LookupAccountNameA(computer, name)` (since
+2026-11-22 into buffers already the largest SID and domain size, so one call,
+C-L3), converts the SID to a string, and prints
 `SID for domain\name:` (or `SID for name:` when the typed name already has a
 backslash) followed by the SID. The SID-to-account path parses the SID,
 calls `LookupAccountSidA`, and prints `Account for SID:` followed by the use
@@ -133,9 +147,9 @@ rebuild create `HKCU\Software\Sysinternals\PsGetSid\EulaAccepted` as DWORD 1 on
 
 ## Build
 
-VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
-`Directory.Build.targets` applies the Release hardening and speed flags. The only
-diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
+VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
+clean at the repo policy (`/W4 /WX /permissive-`). `tests\build-matrix.ps1 -Only
+PsGetSid` builds all four.
 
 ```
 MSBuild src\PsGetSid\PsGetSid.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -161,8 +175,8 @@ MSBuild src\PsGetSid\PsGetSid.vcxproj /p:Configuration=Release /p:Platform=x64
    the original falls back to on headless hosts. The GUI RichEdit dialog is not
    reproduced, which a console tool does not need.
 4. **Multi-target aggregate**. The original's return folds to any-succeeded. The
-   rebuild returns all-succeeded, which is saner and identical on the
-   single-target path the local cases exercise.
+   rebuild returns all-succeeded, so a list with a failed target exits 1. See
+   Exit codes above.
 5. **OS version gate**. The original's "Windows XP or higher" check is dropped as
    always true on supported systems.
 6. **Banner source**. The banner fields and version are fixed constants rather
@@ -170,9 +184,80 @@ MSBuild src\PsGetSid\PsGetSid.vcxproj /p:Configuration=Release /p:Platform=x64
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are consolidated
-separately. No commit was made.
+Built from `sysinternals.sln`.
 
 ## Helper pipe opened at identification level (2026-11-22)
 
-The client for the helper pipe, which the recreation never installs, now opens it with `pstools::kHelperPipeFlags` (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`). Before, whoever created the pipe first received an impersonation token for the caller, usually an elevated admin. The error path when no helper is present is unchanged. Checked with a squatter on `\\.\pipe\pskllsvc`: flags 0 hand it an Impersonation token, the new flags and the rebuilt `pskill \\. ...` hand it Identification only. A squatter can still forge the reply, which is review item S-M24.
+The client for the helper pipe, which the recreation never installs, now opens it with `pstools::kHelperPipeFlags` (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`). Before, whoever created the pipe first received an impersonation token for the caller, usually an elevated admin. The error path when no helper is present is unchanged. The constant was checked with the squatter on `\\.\pipe\pskllsvc` against PsKill, which shares it, not against this tool: flags 0 hand it an Impersonation token, the new flags and the rebuilt `pskill \\. ...` hand it Identification only. PsGetSid itself was first run against a squatter on `\\.\pipe\getsidsv` in the 2026-11-22 fix pass below. A squatter can still forge a whole reply, and a short or unterminated one is review item S-M24, fixed below.
+
+## Review fix pass (2026-11-22)
+
+Changes, each with its review row:
+
+- **Helper replies (S-M24, T-M10).** The reply parser and the pipe exchange
+  moved to `SidPipe.h` so PsGetSidTests can compile them. The reply must be
+  exactly 0x104 bytes, read through `ByteReader`, and the SID text ends at the
+  first NUL or at the end of the packet. Before, the tool printed the buffer
+  with `%s` and no terminator check, so a squatter's unterminated reply ran
+  `printf` past the 260-byte stack buffer. A short reply is now `Error
+  communicating with psgetsid service` with `ERROR_INVALID_DATA`.
+- **Pipe timeout (C-L9).** The pipe is opened overlapped, and the write and the
+  read each wait at most 60 seconds, after which the I/O is cancelled and the
+  same error path prints the wait-timeout message.
+- **Lookups (C-L3).** `LookupAccountNameA` and `LookupAccountSidA` get buffers of
+  the largest SID and 257 characters up front, one call instead of a size probe
+  and a fetch, with a second try at the reported size if that is ever short.
+- **List exit codes (S-L45 follow-up).** `ForEachComputer` returns one bool, and
+  F0b's change mapped every failure to -1. `main` now maps a failed list form
+  (`@file`, `\\*`, comma list) to 1, the original's code. A missing `@file` and
+  an `@file` with no computer exit 1 again, as `PsGetsid64` does.
+- **Console line clear (C-L8).** `ClearLine` is one `fprintf` and keeps the
+  caller's last error.
+- **Handles (B-L3 class).** The pipe is a `rews::UniqueFile`, the SID string and
+  the converted SID are owned by `rews::UniqueLocal`.
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`.
+- **Banner comment (D-M9).** Now says the last two banner slots carry the
+  recreation credit.
+
+### Deliberate deviations (2026-11-22)
+
+1. **Short, unterminated or late helper replies.** A reply shorter than the
+   packet, or none within 60 seconds, is a failure, and the SID text is cut at
+   the packet end. The original waits forever, accepts any length and reads to
+   the first NUL wherever it is.
+2. **Last error kept across the line clear.** The original prints
+   `The handle is invalid.` for every connect error when stdout is not a console,
+   because its line clear overwrites the error first. The rebuild prints the real
+   error, for example `The system cannot find the file specified.`.
+3. **Unrepresentable arguments.** An argument the ANSI code page cannot hold
+   exactly is refused with one line on stderr and exit 1 (B-M5).
+
+### Validation (2026-11-22)
+
+- `tests\build-matrix.ps1 -Only PsGetSid`: 4 of 4 clean, `check-hardening` 4
+  binaries clean.
+- `tests\run-tests.ps1 -Only PsGetSidTests`: Debug and Release for Win32 and x64
+  and Asan x64 pass, Analyze x64 builds clean. The reply parser at 0, 2, 4, 0x103,
+  0x104 and 0x105 bytes on `GuardedBuffer`, an unterminated packet flush against
+  a no-access page, and the exchange against an in-process helper (whole,
+  unterminated, two bytes, closed, never answering).
+- `integration.ps1`: the squatter on `getsidsv` with no reply, two bytes, a whole
+  packet with status 5, and a whole packet with status 0 and 256 bytes of `A`
+  with no terminator. Identification in all four, client exit -1, -1, -1 and 0,
+  and the last case prints exactly 256 `A` and nothing past them.
+- `tests\regress.ps1 -Tool PsGetSid` against `PsGetsid64.exe`: 5 cases (help, bad
+  switch, machine SID, `SYSTEM`, `S-1-5-32-544`) for Release x64 and Win32, 10 of
+  10 identical.
+- By hand against `PsGetsid64.exe`, because these print on stderr only and the
+  regress lane needs stdout: `S-1-x`, an unknown account, a missing `@file` and
+  an empty `@file`, x64 and Win32, stdout, stderr and exit identical. The build
+  before this pass exited -1 where the original exits 1 for the two `@file`
+  cases.
+- Before and after on the rebuild through quietrun (11 cases): the same except
+  the exe path in the usage line, the two `@file` exit codes above, and the real
+  error in place of `The handle is invalid.` for `\\.`.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds.
