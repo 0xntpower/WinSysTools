@@ -62,12 +62,12 @@ namespace
     // DLL and places it into the given PID, then exits.
     int RunInject(DWORD pid)
     {
-        const std::wstring dll = adin::ExtractHookDll();
-        if (dll.empty())
+        const adin::HookFile dll = adin::ExtractHookDll(); // stays locked through the injection
+        if (!dll.valid())
         {
             return 2;
         }
-        return adin::InjectIntoPid(pid, dll) ? 0 : 3;
+        return adin::InjectIntoPid(pid, dll.path) ? 0 : 3;
     }
 
     int CountSelfInstances()

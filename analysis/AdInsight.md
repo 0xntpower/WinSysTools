@@ -194,3 +194,9 @@ the GUI. The projects are not added to any solution.
   reproduced.
 - Filtering (process and class), column selection, and the multi-window
   `New Window` are present as menu items and stubbed.
+
+## Hook DLL extraction hardened (2026-11-22)
+
+Deliberate deviation for safety, no visible change. `ExtractHookDll` reused any `%TEMP%\ADInsightDll.dll` whose size matched, and capture starts at launch, so an elevated AdInsight loaded and injected a DLL that any same-user process could plant. It now returns a `HookFile`. The file is reused only when its bytes equal the embedded resource, a freshly written copy is read back and compared, and the file stays open with write and delete sharing denied for the life of the GUI (or of the `-inject` run). Loads and injection use the locked handle's final path, so a link swapped in afterwards cannot redirect them.
+
+Validated with the Release build and `-inject 999999`, where extraction runs and the injection fails harmlessly. A same-size impostor is replaced with the real DLL, an identical copy is reused, and an impostor held open by another process is unlinked and replaced, with the holder left on the old file.

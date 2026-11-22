@@ -204,7 +204,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     PipeServer m_pipe;
     adin::HookDll m_hook;
-    std::wstring m_dllPath;
+    adin::HookFile m_hookFile; // keeps the extracted DLL locked while the GUI runs
 
     HACCEL m_hAccel = nullptr;
     WINDOWPLACEMENT m_placement = {};

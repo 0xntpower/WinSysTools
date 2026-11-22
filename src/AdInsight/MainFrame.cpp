@@ -333,10 +333,10 @@ LRESULT CMainFrame::OnCapture(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::StartCapture()
 {
-    if (m_dllPath.empty())
+    if (!m_hookFile.valid())
     {
-        m_dllPath = adin::ExtractHookDll();
-        if (m_dllPath.empty())
+        m_hookFile = adin::ExtractHookDll();
+        if (!m_hookFile.valid())
         {
             ::MessageBoxW(m_hWnd, L"Cannot write out extracted DLL", L"AdInsight error", MB_ICONERROR);
             return;
@@ -351,7 +351,7 @@ void CMainFrame::StartCapture()
     // LoadLibrary plus AdmonTraceInit plus AdmonMonitorStart sequence.
     if (m_hook.module == nullptr)
     {
-        adin::LoadSelf(m_dllPath, m_hook);
+        adin::LoadSelf(m_hookFile.path, m_hook);
     }
     if (m_hook.traceInit != nullptr)
     {
@@ -410,7 +410,7 @@ LRESULT CMainFrame::OnInject(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    if (!adin::InjectIntoPid(pid, m_dllPath))
+    if (!m_hookFile.valid() || !adin::InjectIntoPid(pid, m_hookFile.path))
     {
         ::MessageBoxW(m_hWnd, L"Injection into the target process failed.", L"AdInsight", MB_ICONWARNING);
     }

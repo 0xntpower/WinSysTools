@@ -6,10 +6,17 @@
 // SetWindowsHookEx to auto-load the DLL into every process. That all-process
 // path is out of scope (see analysis/AdInsight.md). This core uses targeted
 // CreateRemoteThread injection, exercised only against a benign test process.
+//
+// Unlike the original, the file is kept locked and its bytes are checked against
+// the resource before any load, so a same-user process cannot plant or swap the
+// DLL that an elevated AdInsight loads.
 #pragma once
 
 #include <windows.h>
+#include <cstring>
+#include <memory>
 #include <string>
+#include <vector>
 #include "resource.h"
 #include "TraceProtocol.h"
 
@@ -40,14 +47,94 @@ namespace adin
         }
     };
 
-    // Extract the embedded hook DLL to <temp>\ADInsightDll.dll. Returns the
-    // written path, or an empty string on failure.
-    inline std::wstring ExtractHookDll()
+    struct HandleCloser
+    {
+        void operator()(HANDLE h) const noexcept
+        {
+            if (h)
+            {
+                ::CloseHandle(h);
+            }
+        }
+    };
+    using UniqueHandle = std::unique_ptr<void, HandleCloser>;
+
+    // The extracted hook DLL. The file stays open with write and delete sharing
+    // denied for as long as this object lives, so its bytes cannot change between
+    // the content check and any later load or injection. The loader opens images
+    // with read sharing, which this handle allows.
+    struct HookFile
+    {
+        UniqueHandle lock;
+        std::wstring path; // final path of the locked file, links resolved
+
+        [[nodiscard]] bool valid() const
+        {
+            return lock != nullptr && !path.empty();
+        }
+    };
+
+    namespace detail
+    {
+        // Open path read-only with write and delete sharing denied, and keep it only
+        // when it holds exactly the embedded bytes.
+        [[nodiscard]] inline UniqueHandle LockIfIdentical(const std::wstring& path, const BYTE* data, DWORD size)
+        {
+            HANDLE raw = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (raw == INVALID_HANDLE_VALUE)
+            {
+                return UniqueHandle();
+            }
+            UniqueHandle h(raw);
+            LARGE_INTEGER len = {};
+            if (!::GetFileSizeEx(h.get(), &len) || len.QuadPart != static_cast<LONGLONG>(size))
+            {
+                return UniqueHandle();
+            }
+            std::vector<BYTE> onDisk(size);
+            DWORD got = 0;
+            if (!::ReadFile(h.get(), onDisk.data(), size, &got, nullptr) || got != size ||
+                std::memcmp(onDisk.data(), data, size) != 0)
+            {
+                return UniqueHandle();
+            }
+            return h;
+        }
+
+        // The path the open handle really refers to, with any symlink or junction
+        // in the original path resolved, in plain drive-letter form.
+        [[nodiscard]] inline std::wstring FinalPath(HANDLE h)
+        {
+            constexpr DWORD kFlags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+            const DWORD need = ::GetFinalPathNameByHandleW(h, nullptr, 0, kFlags);
+            if (need == 0)
+            {
+                return std::wstring();
+            }
+            std::wstring s(need, L'\0');
+            const DWORD n = ::GetFinalPathNameByHandleW(h, s.data(), need, kFlags);
+            if (n == 0 || n >= need)
+            {
+                return std::wstring();
+            }
+            s.resize(n);
+            if (s.rfind(L"\\\\?\\", 0) == 0 && s.size() > 6 && s[5] == L':')
+            {
+                s.erase(0, 4);
+            }
+            return s;
+        }
+    } // namespace detail
+
+    // Extract the embedded hook DLL to <temp>\ADInsightDll.dll and lock it.
+    // Returns an invalid HookFile on failure.
+    [[nodiscard]] inline HookFile ExtractHookDll()
     {
         wchar_t temp[MAX_PATH] = {};
         if (::GetTempPathW(MAX_PATH, temp) == 0)
         {
-            return std::wstring();
+            return HookFile();
         }
         std::wstring path = temp;
         path += kHookDllName;
@@ -55,43 +142,52 @@ namespace adin
         HRSRC res = ::FindResourceW(nullptr, MAKEINTRESOURCEW(kHookDllResId), kResTypeBinres);
         if (res == nullptr)
         {
-            return std::wstring();
+            return HookFile();
         }
         HGLOBAL loaded = ::LoadResource(nullptr, res);
         const DWORD size = ::SizeofResource(nullptr, res);
-        const void* data = ::LockResource(loaded);
+        const auto* data = static_cast<const BYTE*>(::LockResource(loaded));
         if (data == nullptr || size == 0)
         {
-            return std::wstring();
+            return HookFile();
         }
 
-        // If a prior run (for example the GUI that just loaded the DLL) already
-        // dropped an identical copy, reuse it. The file is held open by that
-        // load, so rewriting it would fail with a sharing violation.
-        WIN32_FILE_ATTRIBUTE_DATA fad = {};
-        if (::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeHigh == 0 &&
-            fad.nFileSizeLow == size)
+        // A prior run (for example another AdInsight that has the DLL loaded, which
+        // blocks a rewrite) may have left a copy. Reuse it only when its bytes match.
+        HookFile out;
+        out.lock = detail::LockIfIdentical(path, data, size);
+        if (!out.lock)
         {
-            return path;
+            ::DeleteFileW(path.c_str());
+            HANDLE raw =
+                ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (raw == INVALID_HANDLE_VALUE)
+            {
+                return HookFile();
+            }
+            {
+                const UniqueHandle f(raw);
+                DWORD written = 0;
+                if (!::WriteFile(f.get(), data, size, &written, nullptr) || written != size)
+                {
+                    return HookFile();
+                }
+            }
+            // Re-read under the lock. This catches a swap between the write and here.
+            out.lock = detail::LockIfIdentical(path, data, size);
+            if (!out.lock)
+            {
+                return HookFile();
+            }
+            // Clean up on reboot, matching the original's MoveFileEx call.
+            ::MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         }
-
-        ::DeleteFileW(path.c_str());
-        HANDLE f =
-            ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE)
+        out.path = detail::FinalPath(out.lock.get());
+        if (out.path.empty())
         {
-            return std::wstring();
+            return HookFile();
         }
-        DWORD written = 0;
-        const BOOL ok = ::WriteFile(f, data, size, &written, nullptr);
-        ::CloseHandle(f);
-        if (!ok || written != size)
-        {
-            return std::wstring();
-        }
-        // Clean up on reboot, matching the original's MoveFileEx call.
-        ::MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        return path;
+        return out;
     }
 
     // Load the hook DLL into the GUI's own process and resolve its exports,
