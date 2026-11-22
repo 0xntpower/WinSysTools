@@ -14,7 +14,11 @@
 #include <intrin.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <vector>
+
+#include "../common/Eula.h"
+#include "../common/NtDefs.h"
 
 #include "FeatureTable.h"
 
@@ -125,34 +129,18 @@ namespace
     // The original stores acceptance in HKCU\Software\Sysinternals\Coreinfo as the
     // REG_DWORD value EulaAccepted. -accepteula sets it and runs headless.
 
-    constexpr const wchar_t* kEulaSubKey = L"Software\\Sysinternals\\Coreinfo";
-    constexpr const wchar_t* kEulaValue  = L"EulaAccepted";
-
-    [[nodiscard]] bool EulaAlreadyAccepted()
+    [[nodiscard]] rews::eula::Descriptor EulaDescriptor()
     {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, kEulaSubKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0;
-        DWORD size = sizeof(data);
-        const LSTATUS status = RegQueryValueExW(key, kEulaValue, nullptr, nullptr,
-                                                reinterpret_cast<LPBYTE>(&data), &size);
-        RegCloseKey(key);
-        return status == ERROR_SUCCESS && data != 0;
-    }
-
-    void WriteEulaAccepted()
-    {
-        HKEY key = nullptr;
-        if (RegCreateKeyW(HKEY_CURRENT_USER, kEulaSubKey, &key) == ERROR_SUCCESS)
-        {
-            DWORD data = 1;
-            RegSetValueExW(key, kEulaValue, 0, REG_DWORD,
-                           reinterpret_cast<const BYTE*>(&data), sizeof(data));
-            RegCloseKey(key);
-        }
+        // Through the shared descriptor (A-M3): HKCU\Software\Sysinternals\Coreinfo only,
+        // any nonzero value, written when -accepteula is given.
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\Coreinfo";
+        d.title = L"Coreinfo";
+        d.checks = rews::eula::Checks::AppOnly;
+        d.view = 0;
+        d.requireDword = false;
+        d.record = rews::eula::Record::WhenNew;
+        return d;
     }
 
     // Remove a matching switch from argv in place and report whether it was present.
@@ -238,7 +226,8 @@ namespace
         {
             BYTE data[520];
             DWORD size = sizeof(data);
-            if (RegQueryValueExW(cpu.Get(), L"ProcessorNameString", nullptr, nullptr, data, &size) == ERROR_SUCCESS)
+            // RegGetValueW terminates the string, which a 520-byte value read raw did not (S-L20).
+            if (RegGetValueW(cpu.Get(), nullptr, L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, data, &size) == ERROR_SUCCESS)
             {
                 const std::vector<char> narrow = Narrow(reinterpret_cast<const wchar_t*>(data));
                 printf("%s\n", narrow.data());
@@ -257,7 +246,7 @@ namespace
                 DWORD cb = sizeof(four);
                 if (RegQueryValueExW(cpu.Get(), name, nullptr, nullptr, four, &cb) == ERROR_SUCCESS && cb == 4)
                 {
-                    micro = *reinterpret_cast<DWORD*>(four);
+                    std::memcpy(&micro, four, sizeof(micro));
                     haveMicro = true;
                 }
                 else
@@ -266,7 +255,7 @@ namespace
                     DWORD cb8 = sizeof(eight);
                     if (RegQueryValueExW(cpu.Get(), name, nullptr, nullptr, eight, &cb8) == ERROR_SUCCESS && cb8 == 8)
                     {
-                        micro = *reinterpret_cast<DWORD*>(eight + 4);
+                        std::memcpy(&micro, eight + 4, sizeof(micro));
                         haveMicro = true;
                     }
                 }
@@ -277,7 +266,8 @@ namespace
             {
                 BYTE idData[520];
                 DWORD idSize = sizeof(idData);
-                if (RegQueryValueExW(env.Get(), L"processor_identifier", nullptr, nullptr, idData, &idSize) == ERROR_SUCCESS)
+                if (RegGetValueW(env.Get(), nullptr, L"processor_identifier", RRF_RT_REG_SZ, nullptr, idData, &idSize) ==
+                    ERROR_SUCCESS)
                 {
                     const std::vector<char> narrow = Narrow(reinterpret_cast<const wchar_t*>(idData));
                     printf("%s\n", narrow.data());
@@ -316,9 +306,6 @@ namespace
         return BitSet(regs->v[e.Reg], e.Bit);
     }
 
-    // Open-coded NtQuerySystemInformation import for the CET query. The return is
-    // an NTSTATUS, declared as LONG to avoid pulling in the native headers.
-    using PFN_NtQuerySystemInformation = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 
     void PrintCetLines()
     {
@@ -327,11 +314,9 @@ namespace
         bool userCet = false;
         bool haveResult = false;
 
-        const HMODULE ntdll = GetModuleHandleW(L"ntdll");
-        if (ntdll != nullptr)
+        // The NtQuerySystemInformation import comes from common\NtDefs.h (A-M8).
         {
-            const auto query = reinterpret_cast<PFN_NtQuerySystemInformation>(
-                GetProcAddress(ntdll, "NtQuerySystemInformation"));
+            const rews::nt::NtQuerySystemInformationFn query = rews::nt::QuerySystemInformationEntry();
             if (query != nullptr)
             {
                 ULONG value = 0;
@@ -888,7 +873,8 @@ int wmain(int argc, wchar_t** argv)
     }
 
     // EULA gate. A stored flag or -accepteula runs headless.
-    if (!EulaAlreadyAccepted())
+    const rews::eula::Descriptor eula = EulaDescriptor();
+    if (!rews::eula::IsAccepted(eula))
     {
         if (!accept)
         {
@@ -898,7 +884,7 @@ int wmain(int argc, wchar_t** argv)
     }
     if (accept)
     {
-        WriteEulaAccepted();
+        static_cast<void>(rews::eula::RecordAccepted(eula)); // the run goes ahead if the write fails, as before
     }
 
     unsigned flags = 0;

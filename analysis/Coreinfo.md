@@ -163,3 +163,46 @@ tools.
   path are reproduced, which is what matters for unattended runs.
 - The `COREINFO100.SYS` helper driver is not bundled, so the driver-only paths degrade the
   same way the original does without admin rather than installing a driver.
+
+## Exit codes
+
+| Code | When |
+|------|------|
+| 0 | the report printed, including usage (`-?`) and an unknown switch, as in the original |
+| 1 | the EULA flag is unset and `-accepteula` was not given |
+| 2 | `GetLogicalProcessorInformationEx` is missing, an OS older than the tool supports |
+
+Every row of the table above exits 0 in both, checked through quietrun on
+2026-11-22.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. Unelevated, the driver-only lines
+(the ones `COREINFO100.SYS` would back) degrade as the original does without
+admin. Every validation run here was unelevated.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. The "banner (no `-nobanner`)" row above predates that
+change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows S-L20, B-L4, A-M8, A-M3, D-H1, D-H4, D-M7 and T-M5 of the review.
+
+- **Registry strings (S-L20).** `ProcessorNameString` and `processor_identifier`
+  come through `RegGetValueW` with `RRF_RT_REG_SZ`, which terminates them. A
+  520-byte value read raw had no terminator. The microcode revision is copied out
+  with `memcpy` instead of a cast through a byte array.
+- **NT import (A-M8).** The local `NtQuerySystemInformation` declaration is gone.
+  The CET query uses `rews::nt::QuerySystemInformationEntry` from `common\NtDefs.h`.
+- **EULA (A-M3, B-L4).** The flag through `common\Eula.h`:
+  `HKCU\Software\Sysinternals\Coreinfo` only, any nonzero value, written when
+  `-accepteula` is given, which also replaces the old `RegCreateKeyW`. The
+  one-line notice is this recreation's own, as before.
+
+Validation: every switch (default, `-c`, `-f`, `-g`, `-l`, `-n`, `-s`, `-v`, `-m`,
+`-?`, an unknown switch) is byte-identical to `Coreinfo64.exe` and to the build of
+the code before this pass, exit codes included. `tests\CoreinfoTests\regress.cases.psd1`
+adds eight cases to the two in the shared file.
