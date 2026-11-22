@@ -224,3 +224,9 @@ rather than by driving an interactive kd session in this batch run. The `-o`
 dump-creation path, which is the safety-critical piece, was exercised live as
 described above. Hyper-V debugging and the legacy driver path are out of scope and
 were not exercised.
+
+## Debugger discovery hardened (2026-11-22)
+
+Deliberate deviation for safety. The original sets each install folder as the current directory and calls `SearchPath(nullptr)`, so it also runs a `kd.exe` from the folder LiveKd was started in and from `C:\debuggers`, which any authenticated user can create. LiveKd runs elevated, so that is a standard-user to admin path. `DiscoverDebugger` now checks absolute candidates only, in the original order: LiveKd's own folder, `%ProgramFiles%\Debugging Tools for Windows (x64)`, the absolute entries of PATH, `%ProgramFiles%\Debugging Tools for Windows 64-bit`, then `WindowsDebuggersRoot\x64`. The current directory, relative PATH entries and `C:\debuggers` are no longer searched. `-k` is unchanged. The registry read now uses `RegGetValueA` with `RRF_RT_REG_SZ`, so the root is always terminated.
+
+Validated with a harness built against the old and new `Debugger.h`, started from a folder holding a planted `kd.exe`. The old code picks the planted file. The new code picks `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\kd.exe` through PATH, also with `.` prepended to PATH. Debug and Release x64 build clean.

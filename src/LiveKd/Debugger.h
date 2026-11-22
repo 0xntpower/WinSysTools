@@ -8,16 +8,99 @@
 
 namespace livekd
 {
-    // Debugger discovery (sub_14000B7D0 / sub_14000B570). Walk the known install
-    // locations, setting each as the current directory, then SearchPath for the
-    // debugger image. The registry root under Windows Kits is the modern location.
-    [[nodiscard]] inline bool SearchDebugger(const std::string& exeName, std::string& fullPath)
+    // Debugger discovery (sub_14000B7D0 / sub_14000B570). The original sets each
+    // known install folder as the current directory and calls SearchPath, so it also
+    // finds the image in the folder LiveKd was started from and in C:\debuggers,
+    // which any authenticated user can create. Elevated, that runs a planted kd.exe
+    // as admin. This checks the same places in the same order except those two. PATH
+    // is still searched, limited to its absolute entries so it cannot reach back into
+    // the current directory. -k remains the override for any other location. A
+    // deliberate deviation, see analysis/LiveKd.md.
+    [[nodiscard]] inline bool FindIn(const std::string& dir, const std::string& exeName, std::string& fullPath)
     {
+        if (dir.empty())
+        {
+            return false;
+        }
+        std::string candidate = dir;
+        if (candidate.back() != '\\')
+        {
+            candidate += '\\';
+        }
+        candidate += exeName;
+        const DWORD attrs = GetFileAttributesA(candidate.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        {
+            return false;
+        }
+        fullPath = std::move(candidate);
+        return true;
+    }
+
+    [[nodiscard]] inline std::string ExpandDir(const char* expand)
+    {
+        char dst[MAX_PATH] = {};
+        const DWORD n = ExpandEnvironmentStringsA(expand, dst, static_cast<DWORD>(std::size(dst)));
+        return (n != 0 && n <= std::size(dst)) ? std::string(dst) : std::string();
+    }
+
+    // The folder holding livekd.exe, which SearchPath checks first in the original.
+    [[nodiscard]] inline std::string OwnDir()
+    {
+        char self[MAX_PATH] = {};
+        const DWORD n = GetModuleFileNameA(nullptr, self, static_cast<DWORD>(std::size(self)));
+        if (n == 0 || n >= std::size(self))
+        {
+            return std::string();
+        }
+        std::string dir(self, n);
+        const std::string::size_type slash = dir.find_last_of('\\');
+        return slash == std::string::npos ? std::string() : dir.substr(0, slash);
+    }
+
+    // SearchPath over the absolute PATH entries only. A relative entry such as "."
+    // would resolve against the current directory, so those are dropped.
+    [[nodiscard]] inline bool FindOnPath(const std::string& exeName, std::string& fullPath)
+    {
+        const DWORD need = GetEnvironmentVariableA("PATH", nullptr, 0);
+        if (need == 0)
+        {
+            return false;
+        }
+        std::string all(need, '\0');
+        const DWORD n = GetEnvironmentVariableA("PATH", all.data(), need);
+        if (n == 0 || n >= need)
+        {
+            return false;
+        }
+        all.resize(n);
+        std::string absolute;
+        std::string::size_type start = 0;
+        while (start <= all.size())
+        {
+            std::string::size_type end = all.find(';', start);
+            if (end == std::string::npos)
+            {
+                end = all.size();
+            }
+            const std::string entry = all.substr(start, end - start);
+            const bool isAbsolute = (entry.size() >= 3 && entry[1] == ':' && (entry[2] == '\\' || entry[2] == '/')) ||
+                                    entry.rfind("\\\\", 0) == 0;
+            if (isAbsolute)
+            {
+                absolute += absolute.empty() ? entry : ";" + entry;
+            }
+            start = end + 1;
+        }
+        if (absolute.empty())
+        {
+            return false;
+        }
         char buffer[MAX_PATH] = {};
         LPSTR filePart = nullptr;
-        const DWORD n =
-            SearchPathA(nullptr, exeName.c_str(), nullptr, static_cast<DWORD>(std::size(buffer)), buffer, &filePart);
-        if (n == 0 || n >= std::size(buffer))
+        const DWORD r = SearchPathA(absolute.c_str(), exeName.c_str(), nullptr, static_cast<DWORD>(std::size(buffer)),
+                                    buffer, &filePart);
+        if (r == 0 || r >= std::size(buffer))
         {
             return false;
         }
@@ -25,56 +108,52 @@ namespace livekd
         return true;
     }
 
-    inline void SetDirFromEnv(const char* expand)
+    // WindowsDebuggersRoot under the Windows Kits installed roots, plus "\x64".
+    [[nodiscard]] inline std::string KitsDebuggerDir()
     {
-        char dst[MAX_PATH] = {};
-        const DWORD n = ExpandEnvironmentStringsA(expand, dst, static_cast<DWORD>(std::size(dst)));
-        if (n != 0 && n <= std::size(dst))
+        char root[MAX_PATH] = {};
+        DWORD cb = sizeof(root);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots",
+                         "WindowsDebuggersRoot", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, root,
+                         &cb) != ERROR_SUCCESS)
         {
-            SetCurrentDirectoryA(dst);
+            return std::string();
         }
+        std::string dir = root;
+        if (!dir.empty() && dir.back() == '\\')
+        {
+            dir.pop_back();
+        }
+        return dir + "\\x64";
     }
 
+    // Same order as the original: its first SearchPath covers the own folder, the
+    // first install folder and PATH, before it moves on to the other folders.
     [[nodiscard]] inline bool DiscoverDebugger(const std::string& exeName, std::string& fullPath)
     {
-        SetDirFromEnv("%ProgramFiles%\\Debugging Tools for Windows (x64)");
-        if (SearchDebugger(exeName, fullPath))
-        {
-            return true;
-        }
-        SetDirFromEnv("%ProgramFiles%\\Debugging Tools for Windows 64-bit");
-        if (SearchDebugger(exeName, fullPath))
-        {
-            return true;
-        }
-        SetCurrentDirectoryA("C:\\debuggers");
-        if (SearchDebugger(exeName, fullPath))
-        {
-            return true;
-        }
-
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", 0,
-                          KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS)
-        {
-            char root[MAX_PATH] = {};
-            DWORD cb = sizeof(root);
-            DWORD type = 0;
-            const LSTATUS st =
-                RegQueryValueExA(key, "WindowsDebuggersRoot", nullptr, &type, reinterpret_cast<LPBYTE>(root), &cb);
-            RegCloseKey(key);
-            if (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ))
+        // The original leaves the debugger's folder as the current directory.
+        const auto foundIn = [&](const std::string& dir) {
+            if (!FindIn(dir, exeName, fullPath))
             {
-                std::string dir = root;
-                dir += "\\x64";
-                SetCurrentDirectoryA(dir.c_str());
-                if (SearchDebugger(exeName, fullPath))
-                {
-                    return true;
-                }
+                return false;
             }
+            SetCurrentDirectoryA(dir.c_str());
+            return true;
+        };
+        if (FindIn(OwnDir(), exeName, fullPath))
+        {
+            return true;
         }
-        return false;
+        if (foundIn(ExpandDir("%ProgramFiles%\\Debugging Tools for Windows (x64)")))
+        {
+            return true;
+        }
+        if (FindOnPath(exeName, fullPath))
+        {
+            return true;
+        }
+        return foundIn(ExpandDir("%ProgramFiles%\\Debugging Tools for Windows 64-bit")) ||
+               foundIn(KitsDebuggerDir());
     }
 
     // Symbol path setup (the symbol-configuration half of sub_14000AAD0). Verify
