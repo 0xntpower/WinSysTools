@@ -12,7 +12,9 @@ APPICON                 ICON                    "APPICON.ico"
 IDI_APPICON             ICON                    "APPICON.ico"
 
 /////////////////////////////////////////////////////////////////////////////
-// Embedded hook DLL, matching the original's BINRES resource id 1170.
+// Embedded hook DLL, matching the original's BINRES resource id 1170. The file
+// is the DLL built for the same configuration, staged by the project into
+// $(IntDir)hook\ and found there through the resource include path.
 IDR_HOOKDLL             BINRES                  "AdInsightDll.dll"
 
 /////////////////////////////////////////////////////////////////////////////

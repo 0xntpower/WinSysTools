@@ -19,13 +19,32 @@
 #include <vector>
 #include "resource.h"
 #include "MainFrame.h"
-#include "Eula.h"
 #include "Injector.h"
+#include "../common/Eula.h"
 
 CAppModule _Module;
 
 namespace
 {
+    // The original's gate (sub_1400036C0): HKLM and HKCU Software\Sysinternals,
+    // then HKCU\Software\Sysinternals\ADInsight with KEY_WOW64_64KEY, any nonzero
+    // value, and the per-tool flag written on every accepted run.
+    constexpr rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\ADInsight",
+        L"AdInsight License Agreement",
+        L"AdInsight captures the LDAP (Active Directory) client API calls that "
+        L"processes make, showing each operation, its parameters, result and duration.\r\n\r\n"
+        L"This is an independent source-accurate recreation of the Sysinternals AdInsight "
+        L"utility. The Sysinternals Software License Terms apply to the original.\r\n\r\n"
+        L"You can also use the /accepteula command-line switch to accept the license.\r\n\r\n"
+        L"Do you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
+
     std::vector<std::wstring> Args()
     {
         std::vector<std::wstring> v;
@@ -59,7 +78,9 @@ namespace
     }
 
     // Headless injection path used by the validation harness. Extracts the hook
-    // DLL and places it into the given PID, then exits.
+    // DLL and places it into the given PID, armed to report to the running
+    // AdInsight window, then exits. With no window running the injected copy
+    // stays unarmed and reports to nobody.
     int RunInject(DWORD pid)
     {
         const adin::HookFile dll = adin::ExtractHookDll(); // stays locked through the injection
@@ -67,7 +88,12 @@ namespace
         {
             return 2;
         }
-        return adin::InjectIntoPid(pid, dll.path) ? 0 : 3;
+        DWORD server = 0;
+        if (const HWND gui = ::FindWindowW(L"ADInsightWClass", nullptr))
+        {
+            static_cast<void>(::GetWindowThreadProcessId(gui, &server));
+        }
+        return adin::InjectIntoPid(pid, dll.path, server) ? 0 : 3;
     }
 
     int CountSelfInstances()
@@ -150,7 +176,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     }
 
     const bool acceptFlag = HasFlag(a, L"accepteula");
-    if (!Eula::EnsureAccepted(nullptr, acceptFlag))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, acceptFlag))
     {
         return 0;
     }
@@ -174,11 +200,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     }
 
     WSADATA wsa = {};
-    ::WSAStartup(0x0202, &wsa); // matches the original
+    static_cast<void>(::WSAStartup(0x0202, &wsa)); // as the original calls it
 
     const bool captureOff = HasFlag(a, L"o"); // -o turns off event capture
 
-    _Module.Init(nullptr, hInstance);
+    if (FAILED(_Module.Init(nullptr, hInstance)))
+    {
+        return 1;
+    }
     const int ret = RunGui(nCmdShow, !captureOff);
     _Module.Term();
     return ret;

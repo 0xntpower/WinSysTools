@@ -26,163 +26,17 @@
 #include <algorithm>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "TraceProtocol.h"
+#include "PipeServer.h"
 #include "Injector.h"
 #include "Dialogs.h"
 
 extern CAppModule _Module;
 
-// Overlapped named-pipe server that receives TraceRecords from the hook DLL
-// and posts each one to the window. One instance at a time, with a reconnect
-// loop, matching the original's single-instance ADInsightPipe.
-class PipeServer
-{
-  public:
-    bool Start(HWND notify)
-    {
-        if (m_thread != nullptr)
-        {
-            return true;
-        }
-        m_notify = notify;
-        m_stop = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        m_io = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (m_stop == nullptr || m_io == nullptr)
-        {
-            return false;
-        }
-        m_thread = ::CreateThread(nullptr, 0, &ThreadThunk, this, 0, nullptr);
-        return m_thread != nullptr;
-    }
-
-    void Stop()
-    {
-        if (m_thread == nullptr)
-        {
-            return;
-        }
-        ::SetEvent(m_stop);
-        ::WaitForSingleObject(m_thread, 3000);
-        ::CloseHandle(m_thread);
-        m_thread = nullptr;
-        if (m_stop != nullptr)
-        {
-            ::CloseHandle(m_stop);
-            m_stop = nullptr;
-        }
-        if (m_io != nullptr)
-        {
-            ::CloseHandle(m_io);
-            m_io = nullptr;
-        }
-    }
-
-    ~PipeServer()
-    {
-        Stop();
-    }
-
-  private:
-    static DWORD WINAPI ThreadThunk(LPVOID p)
-    {
-        return static_cast<PipeServer*>(p)->Run();
-    }
-
-    DWORD Run()
-    {
-        for (;;)
-        {
-            HANDLE pipe = ::CreateNamedPipeW(adin::kPipeName, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
-                                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                             PIPE_UNLIMITED_INSTANCES, 0, sizeof(adin::TraceRecord) * 16, 0, nullptr);
-            if (pipe == INVALID_HANDLE_VALUE)
-            {
-                return 0;
-            }
-            if (!WaitConnect(pipe))
-            {
-                ::CloseHandle(pipe);
-                return 0;
-            }
-            ReadLoop(pipe);
-            ::DisconnectNamedPipe(pipe);
-            ::CloseHandle(pipe);
-            if (::WaitForSingleObject(m_stop, 0) == WAIT_OBJECT_0)
-            {
-                return 0;
-            }
-        }
-    }
-
-    // Wait for a client, cancellable through the stop event. Returns false when
-    // asked to stop.
-    bool WaitConnect(HANDLE pipe)
-    {
-        OVERLAPPED ov = {};
-        ov.hEvent = m_io;
-        ::ResetEvent(m_io);
-        const BOOL pending = ::ConnectNamedPipe(pipe, &ov);
-        if (pending || ::GetLastError() == ERROR_PIPE_CONNECTED)
-        {
-            return true;
-        }
-        if (::GetLastError() != ERROR_IO_PENDING)
-        {
-            return false;
-        }
-        HANDLE waits[2] = {m_stop, m_io};
-        const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-        if (w != WAIT_OBJECT_0 + 1)
-        {
-            ::CancelIo(pipe);
-            return false;
-        }
-        return true;
-    }
-
-    void ReadLoop(HANDLE pipe)
-    {
-        for (;;)
-        {
-            adin::TraceRecord rec = {};
-            OVERLAPPED ov = {};
-            ov.hEvent = m_io;
-            ::ResetEvent(m_io);
-            DWORD got = 0;
-            const BOOL ok = ::ReadFile(pipe, &rec, sizeof(rec), &got, &ov);
-            if (!ok && ::GetLastError() == ERROR_IO_PENDING)
-            {
-                HANDLE waits[2] = {m_stop, m_io};
-                const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (w != WAIT_OBJECT_0 + 1)
-                {
-                    ::CancelIo(pipe);
-                    return;
-                }
-                if (!::GetOverlappedResult(pipe, &ov, &got, FALSE))
-                {
-                    return;
-                }
-            }
-            else if (!ok)
-            {
-                return;
-            }
-            if (got == sizeof(rec) && rec.magic == adin::kRecordMagic)
-            {
-                auto* copy = new adin::TraceRecord(rec);
-                ::PostMessageW(m_notify, adin::kMsgRecord, 0, reinterpret_cast<LPARAM>(copy));
-            }
-        }
-    }
-
-    HWND m_notify = nullptr;
-    HANDLE m_thread = nullptr;
-    HANDLE m_stop = nullptr;
-    HANDLE m_io = nullptr;
-};
-
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"ADInsightWClass", IDR_MAINFRAME)
@@ -190,8 +44,16 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CListViewCtrl m_list;
     CEdit m_detail;
 
-    std::vector<adin::TraceRecord> m_rows;        // one per request, response merged in
-    std::unordered_map<uint32_t, int> m_seqIndex; // request seq to list item
+    // One row per request, the response merged in. The list is owner-data over
+    // these rows (I-L1). m_seqIndex maps a request still waiting for its
+    // response to its row, and the entry goes when the response arrives.
+    struct Row
+    {
+        adin::TraceRecord rec;
+        bool responded = false;
+    };
+    std::vector<Row> m_rows;
+    std::unordered_map<uint32_t, size_t> m_seqIndex;
 
     bool m_capturing = false;
     bool m_startCapture = true; // original captures by default unless -o
@@ -202,7 +64,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     static constexpr int kSplitBar = 5;
     static constexpr int kColCount = 9;
 
-    PipeServer m_pipe;
+    adin::PipeServer m_pipe;
     adin::HookDll m_hook;
     adin::HookFile m_hookFile; // keeps the extracted DLL locked while the GUI runs
 
@@ -215,7 +77,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MSG_WM_SIZE(OnSize)
@@ -227,6 +89,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     MESSAGE_HANDLER(adin::kMsgConnect, OnPipeConnect)
     MESSAGE_HANDLER(adin::kMsgError, OnPipeError)
     NOTIFY_CODE_HANDLER(LVN_ITEMCHANGED, OnListItemChanged)
+    NOTIFY_CODE_HANDLER(LVN_GETDISPINFOW, OnGetDispInfo)
     COMMAND_ID_HANDLER(ID_CAPTURE_EVENTS, OnCapture)
     COMMAND_ID_HANDLER(ID_CAPTURE_AUTOSCROLL, OnAutoscroll)
     COMMAND_ID_HANDLER(ID_EDIT_CLEAR, OnClear)
@@ -245,8 +108,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
 
-    LRESULT OnEraseBkgnd(CDCHandle dc);
-
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
     void CreateToolbar();
@@ -258,6 +119,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     static bool IsConnectOp(const wchar_t* op);
     void AddRequest(const adin::TraceRecord& rec);
     void MergeResponse(const adin::TraceRecord& rec);
+    LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL& handled);
+    std::wstring CellText(const Row& row, int col) const;
     static std::wstring FormatTime(uint64_t ft100ns);
     LRESULT OnPipeConnect(UINT, WPARAM, LPARAM, BOOL&);
     LRESULT OnPipeError(UINT, WPARAM, LPARAM lp, BOOL&);

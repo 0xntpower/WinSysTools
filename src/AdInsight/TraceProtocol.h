@@ -30,13 +30,18 @@ namespace adin
     inline constexpr const char* kExportMonitorStop = "AdmonMonitorStop";
     inline constexpr const char* kExportPingDll = "AdmonPingDLL";
 
-    // Window message the pipe-server thread posts to the main window for each
-    // captured call. The original posts WM_USER+2 (0x402) with the record as
-    // lParam. The lParam here is a heap TraceRecord* the window takes ownership
-    // of and frees.
+    // Added by the recreation (S-M2): the GUI tells an injected copy of the DLL
+    // its process id, and the DLL only sends records to a pipe served by that
+    // process. The argument is the pid, passed as the remote thread's parameter.
+    inline constexpr const char* kExportSetServer = "AdmonSetServer";
+
+    // Window message the pipe-server thread posts to the main window when
+    // captured calls are waiting. The original posts WM_USER+2 (0x402) with the
+    // record as lParam. Here wParam and lParam are zero and the window takes the
+    // whole batch from the server (I-L1).
     inline constexpr unsigned int kMsgRecord = 0x0402;  // WM_USER + 2
     inline constexpr unsigned int kMsgConnect = 0x040C; // client attached
-    inline constexpr unsigned int kMsgError = 0x040D;   // error text in lParam
+    inline constexpr unsigned int kMsgError = 0x040D;   // static error text in lParam
 
     inline constexpr uint32_t kRecordMagic = 0x4E494441; // 'ADIN'
 
@@ -73,4 +78,14 @@ namespace adin
         wchar_t detail[kDetailLen];       // formatted parameters
     };
 #pragma pack(pop)
+
+    // Terminate every text field, since a record comes from another process and
+    // its last character may not be a NUL (S-L1).
+    inline void TerminateFields(TraceRecord& r) noexcept
+    {
+        r.process[kProcNameLen - 1] = L'\0';
+        r.operation[kOperationLen - 1] = L'\0';
+        r.dn[kDnLen - 1] = L'\0';
+        r.detail[kDetailLen - 1] = L'\0';
+    }
 } // namespace adin
