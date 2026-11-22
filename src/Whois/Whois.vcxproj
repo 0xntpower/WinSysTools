@@ -13,7 +13,6 @@
     <RootNamespace>Whois</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>Whois</ProjectName>
-    <RewsCrtDeprecated>true</RewsCrtDeprecated>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">

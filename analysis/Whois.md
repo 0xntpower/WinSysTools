@@ -144,3 +144,86 @@ The original uses fixed 112-byte name and server buffers. The rebuild uses
 `std::string` throughout, so an over-long input keeps full fidelity instead of
 truncating. The referral extraction keeps the original's fixed plus-14 offset so
 chain behavior matches.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. Whois needs no rights beyond an
+outbound TCP connection, and every validation run here was unelevated.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows S-M11, T-M6, B-L6, B-M2, S-L8, A-M3, B-M5, B-L3, T-H6 and F0a-7 of the review.
+
+### What changed
+
+- **Limits on what a server can make the tool do (S-M11).** A chain follows at
+  most eight referrals after the first query and never revisits a server
+  (compared case-insensitively), a read gives up after 15 s of silence with the
+  Winsock timeout message on stderr, and one reply keeps at most 1 MiB. A chain
+  that hits a limit ends the way a server that refers to itself ends: the last
+  reply is printed (without `-v`) and the exit code is 0.
+- **Name resolution (B-L6, B-M2).** `getaddrinfo` with `AF_UNSPEC` replaces
+  `gethostbyname`, and each address is tried in turn. The reverse lookup of a
+  dotted quad uses `getnameinfo` with `NI_NAMEREQD`, the address parsed by
+  `RtlIpv4StringToAddressA` in its loose mode so the octal and hex forms
+  `inet_addr` took still work. `sscanf_s` replaces `sscanf`. The
+  `RewsCrtDeprecated` opt-out, which also carried the Winsock deprecation define,
+  is gone. The ANSI `getaddrinfo` is used rather than `GetAddrInfoW` because the
+  names come from ANSI `argv` and ANSI replies.
+- **Error text.** A failed `connect` reports its own error (the failed socket's
+  close used to overwrite it with "The operation completed successfully."), and
+  an address with no name reports `WSANO_DATA` as `gethostbyaddr` did.
+  `PrintWsaError` drops the CRs of the system text, so stderr carries CRLF as the
+  original's does instead of CR CR LF, which the old rebuild wrote.
+- **Handles (B-L3).** The socket is a `rews::UniqueResource` with a local
+  `closesocket` trait. `WinsockScope` stays a class, it owns no handle.
+- **EULA (A-M3).** `common\Eula.h` with the original's data:
+  `HKCU\Software\Sysinternals\Whois` only, a nonzero REG_DWORD, written on every
+  accepted run, the console notice on stderr.
+- **Entry (B-M5).** `main` is `AnsiMain`, entered through `wmain`.
+
+### Deliberate deviations
+
+1. **Referral and size limits (S-M11).** Against an A to B to A referral loop the
+   original never stops (4,311 queries in 12 s on loopback), and against a reply
+   that keeps asking to single out one record it re-queries forever. Against a
+   server that accepts and never answers it waits forever. The rebuild stops
+   after two queries, after nine, and after 15 s. A reply over 1 MiB is cut there.
+   No real chain comes near these limits: `-v example.com` against the live
+   servers printed the same 3,873 bytes as the original, timestamps aside.
+2. **C0 controls (S-L8).** Reply text, and the server names and queries echoed
+   from it, print a C0 control other than tab, CR and LF as `.`. The original
+   writes them raw, checked 2026-11-22 against a fake server that sent ESC and BEL.
+3. **Unrepresentable arguments (B-M5).** An argument the ANSI code page cannot hold
+   exactly is refused with one line on stderr and exit 1.
+
+### Validation
+
+Fake WHOIS servers on 127.0.0.x port 43 (`tests\WhoisTests\WhoisFake.ps1`,
+invented replies, registry replies in upper case):
+
+| Case | Original | After |
+|------|----------|-------|
+| registry to registrar chain, with and without `-v` | exit 0 | identical stdout and stderr |
+| `No match` reply | exit 0 | identical |
+| connection refused (127.0.0.250) | exit 0 | identical (the old rebuild printed "The operation completed successfully.") |
+| unknown host | exit 0 | identical (the old rebuild ended the message in CR CR LF) |
+| reverse lookup of 192.0.2.1 and 10.254.254.254 | exit 0 | identical |
+| usage, `/?`, three positionals, no dot, `-x` | exit 1 | identical |
+| A to B to A loop | never exits | two queries, exit 0 |
+| "To single out one record" forever | never exits | nine queries, exit 0 |
+| silent server | never exits | the timeout message after 15 s, exit 0 |
+| 2 MiB reply | never exits (the server then stalls) | 1 MiB kept, exit 0 |
+| ESC and BEL in a reply | raw | `.` |
+| live `-v example.com` | 3,873 bytes | 3,873 bytes, same lines but the registry timestamp, same stderr |
+
+`tests\WhoisTests\integration.ps1` runs the fake-server cases above, against the
+original too when `REWS_TARGETS` is set. `regress.cases.psd1` holds the usage
+cases. The perf probe times the loop (0.3 s), the single-out loop (0.3 s) and the
+silent server (15.2 s).

@@ -21,14 +21,30 @@
 // so long inputs keep full fidelity instead of truncating. The referral marker
 // extraction keeps the original's fixed plus-fourteen offset, which is what
 // lands on the value in the "domain:" and "Whois Server: " layouts.
+//
+// Server replies are untrusted (S-M11, S-L8). A chain follows at most
+// kMaxReferrals hops and never revisits a server, a read gives up after
+// kReceiveTimeoutMs of silence, a reply is cut at kMaxResponse bytes, and C0
+// controls in reply text print as '.'.
 
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <winternl.h> // NTSTATUS for ip2string.h
+#include <ip2string.h>
+
+#include "../common/AnsiArgs.h"
+#include "../common/Eula.h"
+#include "../common/UniqueHandle.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <set>
 #include <string>
+
+#pragma comment(lib, "ntdll.lib") // RtlIpv4StringToAddressA
 
 namespace
 {
@@ -38,8 +54,11 @@ namespace
     constexpr const char* kCopyright = "Independent source-accurate recreation of Whois by Sysinternals, through reverse engineering and rewritten in modern C++20.";
     constexpr const char* kCompany = "Author: 0xntpower";
 
-    constexpr unsigned short kWhoisPort = 43;
+    constexpr const char* kWhoisPort = "43";
     constexpr int kRecvChunk = 0x1000;
+    constexpr int kMaxReferrals = 8;              // queries after the first in one run
+    constexpr DWORD kReceiveTimeoutMs = 15000;    // silence before a read gives up
+    constexpr size_t kMaxResponse = size_t{1} << 20; // bytes kept from one reply
 
     // The original adds this fixed offset to the found marker to reach the value.
     // It matches the "Whois Server: " and the "domain:       " field widths.
@@ -72,25 +91,41 @@ namespace
         bool started_ = false;
     };
 
-    class ScopedSocket
+    struct SocketTraits
     {
-    public:
-        explicit ScopedSocket(SOCKET sock) noexcept : socket_(sock) {}
-        ~ScopedSocket()
+        using Handle = SOCKET;
+        [[nodiscard]] static Handle Empty() noexcept { return INVALID_SOCKET; }
+        static void Close(Handle h) noexcept { closesocket(h); }
+    };
+    using UniqueSocket = rews::UniqueResource<SocketTraits>;
+
+    struct AddrInfoFree
+    {
+        void operator()(addrinfo* p) const noexcept { freeaddrinfo(p); }
+    };
+
+    // Print reply text with C0 controls other than tab, CR and LF shown as '.', so
+    // a server cannot send escape sequences to the console (S-L8). Stops at the
+    // first NUL, as printf("%s") did.
+    void PrintText(const char* text)
+    {
+        std::string out(text);
+        for (char& ch : out)
         {
-            if (socket_ != INVALID_SOCKET)
+            if (static_cast<unsigned char>(ch) < 0x20 && ch != '\t' && ch != '\r' && ch != '\n')
             {
-                closesocket(socket_);
+                ch = '.';
             }
         }
-        ScopedSocket(const ScopedSocket&) = delete;
-        ScopedSocket& operator=(const ScopedSocket&) = delete;
-        [[nodiscard]] SOCKET Get() const noexcept { return socket_; }
-        [[nodiscard]] bool Valid() const noexcept { return socket_ != INVALID_SOCKET; }
+        std::fwrite(out.data(), 1, out.size(), stdout);
+    }
 
-    private:
-        SOCKET socket_ = INVALID_SOCKET;
-    };
+    [[nodiscard]] std::string Upper(std::string s)
+    {
+        std::transform(s.begin(), s.end(), s.begin(),
+            [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        return s;
+    }
 
     [[nodiscard]] bool ArgEquals(const char* arg, const char* dash, const char* slash) noexcept
     {
@@ -133,51 +168,22 @@ namespace
         return 1;
     }
 
-    // Confirm EULA acceptance. -accepteula or a prior run both allow the tool to
-    // run and record HKCU\Software\Sysinternals\Whois\EulaAccepted. A first run
-    // with neither prints the accept notice and stops.
+    // Confirm EULA acceptance through the shared gate (A-M3). -accepteula or a prior
+    // run both allow the tool to run and record
+    // HKCU\Software\Sysinternals\Whois\EulaAccepted. Only that key is read and only
+    // a nonzero REG_DWORD counts. A first run with neither prints the accept
+    // notice and stops.
     [[nodiscard]] bool EnsureEula(bool acceptedOnCommandLine)
     {
-        bool accepted = acceptedOnCommandLine;
-
-        if (!accepted)
-        {
-            HKEY key = nullptr;
-            if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Sysinternals\\Whois",
-                0, KEY_READ, &key) == ERROR_SUCCESS)
-            {
-                DWORD value = 0;
-                DWORD size = sizeof(value);
-                DWORD type = 0;
-                if (RegQueryValueExA(key, "EulaAccepted", nullptr, &type,
-                    reinterpret_cast<LPBYTE>(&value), &size) == ERROR_SUCCESS
-                    && type == REG_DWORD && value != 0)
-                {
-                    accepted = true;
-                }
-                RegCloseKey(key);
-            }
-        }
-
-        if (!accepted)
-        {
-            std::fprintf(stderr, "%s License Agreement\n", kName);
-            std::fprintf(stderr,
-                "This is the first run of this program. You must accept EULA to continue.\n");
-            std::fprintf(stderr, "Use -accepteula to accept EULA.\n\n");
-            return false;
-        }
-
-        HKEY key = nullptr;
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Sysinternals\\Whois",
-            0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) == ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            RegSetValueExA(key, "EulaAccepted", 0, REG_DWORD,
-                reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            RegCloseKey(key);
-        }
-        return true;
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\Whois";
+        d.title = L"Whois";
+        d.checks = rews::eula::Checks::AppOnly;
+        d.view = 0;
+        d.requireDword = true;
+        d.record = rews::eula::Record::Always;
+        d.prompt = rews::eula::Prompt::ConsoleNotice;
+        return rews::eula::EnsureAccepted(d, nullptr, acceptedOnCommandLine);
     }
 
     // Print the last Winsock error on stderr, the way the original's error
@@ -191,48 +197,73 @@ namespace
             | FORMAT_MESSAGE_IGNORE_INSERTS,
             nullptr, error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
             reinterpret_cast<LPSTR>(&message), 0, nullptr);
+        const rews::UniqueLocal owned(message);
         if (count != 0 && message != nullptr)
         {
-            std::fputs(message, stderr);
+            // The system text ends in CRLF. The original writes it as CRLF, where
+            // text-mode stderr turned it into CR CR LF, so the CRs go first.
+            std::string text(message);
+            text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+            std::fputs(text.c_str(), stderr);
         }
-        LocalFree(message);
     }
 
     // Open a TCP connection to server:43, send the query, and read the full
     // response. Returns false when nothing could be read, after reporting the
     // Winsock error, exactly like the original's routine at 0x1400031e0.
+    // Name resolution is getaddrinfo with AF_UNSPEC, so an IPv6-only server works
+    // too, and each address is tried in turn (B-L6). The original took the first
+    // IPv4 address of gethostbyname.
     [[nodiscard]] bool QueryServer(const char* server, const char* query, std::string& response)
     {
-        std::printf("Connecting to %s...\n", server);
+        std::printf("Connecting to ");
+        PrintText(server);
+        std::printf("...\n");
         std::fflush(stdout);
 
-        const hostent* host = gethostbyname(server);
-        if (host == nullptr || host->h_addr_list[0] == nullptr)
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        addrinfo* found = nullptr;
+        const int resolved = getaddrinfo(server, kWhoisPort, &hints, &found);
+        const std::unique_ptr<addrinfo, AddrInfoFree> list(found);
+        if (resolved != 0 || found == nullptr)
+        {
+            WSASetLastError(resolved != 0 ? resolved : WSAHOST_NOT_FOUND);
+            PrintWsaError();
+            return false;
+        }
+
+        UniqueSocket sock;
+        int lastError = 0;
+        for (const addrinfo* a = found; a != nullptr; a = a->ai_next)
+        {
+            UniqueSocket candidate(socket(a->ai_family, a->ai_socktype, a->ai_protocol));
+            if (candidate && connect(candidate.get(), a->ai_addr, static_cast<int>(a->ai_addrlen)) == 0)
+            {
+                sock = std::move(candidate);
+                break;
+            }
+            lastError = WSAGetLastError(); // closing the failed socket would reset it
+        }
+        if (!sock)
+        {
+            WSASetLastError(lastError);
+            PrintWsaError();
+            return false;
+        }
+
+        // A server that accepts and then says nothing used to hang the tool for good.
+        const DWORD timeout = kReceiveTimeoutMs;
+        if (setsockopt(sock.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+            sizeof(timeout)) == SOCKET_ERROR)
         {
             PrintWsaError();
             return false;
         }
 
-        sockaddr_in address{};
-        address.sin_family = AF_INET;
-        address.sin_port = htons(kWhoisPort);
-        std::memcpy(&address.sin_addr, host->h_addr_list[0], 4);
-
-        ScopedSocket sock(socket(AF_INET, SOCK_STREAM, 0));
-        if (!sock.Valid())
-        {
-            PrintWsaError();
-            return false;
-        }
-
-        if (connect(sock.Get(), reinterpret_cast<sockaddr*>(&address),
-            sizeof(address)) != 0)
-        {
-            PrintWsaError();
-            return false;
-        }
-
-        if (send(sock.Get(), query, static_cast<int>(std::strlen(query)), 0) == SOCKET_ERROR)
+        if (send(sock.get(), query, static_cast<int>(std::strlen(query)), 0) == SOCKET_ERROR)
         {
             PrintWsaError();
             return false;
@@ -241,9 +272,14 @@ namespace
         response.clear();
         char buffer[kRecvChunk] = {};
         int received = 0;
-        while ((received = recv(sock.Get(), buffer, kRecvChunk, 0)) > 0)
+        while (response.size() < kMaxResponse && (received = recv(sock.get(), buffer, kRecvChunk, 0)) > 0)
         {
-            response.append(buffer, static_cast<size_t>(received));
+            const size_t keep = std::min(static_cast<size_t>(received), kMaxResponse - response.size());
+            response.append(buffer, keep);
+        }
+        if (received == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT)
+        {
+            PrintWsaError();
         }
         return !response.empty();
     }
@@ -329,7 +365,7 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     const bool noBanner = StripSwitch(argc, argv, "-nobanner", "/nobanner");
     const bool acceptEula = StripSwitch(argc, argv, "-accepteula", "/accepteula");
@@ -397,16 +433,29 @@ int main(int argc, char** argv)
     int b = 0;
     int c = 0;
     int d = 0;
-    if (std::sscanf(domainArg, "%d.%d.%d.%d", &a, &b, &c, &d) == 4)
+    if (::sscanf_s(domainArg, "%d.%d.%d.%d", &a, &b, &c, &d) == 4)
     {
-        const unsigned long addr = inet_addr(domainArg);
-        const hostent* host = gethostbyaddr(reinterpret_cast<const char*>(&addr), 4, AF_INET);
-        if (host == nullptr)
+        // The address parse accepts what inet_addr accepted (octal and hex parts),
+        // and anything it cannot read whole becomes INADDR_NONE, as there.
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        const char* end = nullptr;
+        if (RtlIpv4StringToAddressA(domainArg, FALSE, &end, &address.sin_addr) != 0 || *end != '\0')
         {
+            address.sin_addr.s_addr = INADDR_NONE;
+        }
+        char name[NI_MAXHOST] = {};
+        const int looked = getnameinfo(reinterpret_cast<const sockaddr*>(&address), sizeof(address), name,
+            static_cast<DWORD>(std::size(name)), nullptr, 0, NI_NAMEREQD);
+        if (looked != 0)
+        {
+            // gethostbyaddr reported WSANO_DATA for an address with no name (checked
+            // on 192.0.2.1 and 10.254.254.254), where getnameinfo says EAI_NONAME.
+            WSASetLastError(looked == EAI_NONAME ? WSANO_DATA : looked);
             PrintWsaError();
             return 0;
         }
-        working = host->h_name;
+        working = name;
     }
     else
     {
@@ -444,16 +493,42 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    // The original only compared the next server with the previous one, so A to B
+    // to A, or a reply that keeps asking to single out one record, looped forever.
+    // A chain now ends, printed as when a server refers to itself, once it would
+    // revisit a server or run past kMaxReferrals queries (S-M11).
+    std::set<std::string> visited{Upper(server)};
+    int referrals = 0;
+    const auto endChain = [&]
+    {
+        if (!verbose)
+        {
+            std::printf("\n");
+            PrintText(response.c_str());
+            std::printf("\n");
+        }
+        return 0;
+    };
+
     for (;;)
     {
         if (verbose)
         {
-            std::printf("Server %s returned the following for %s\n", server.c_str(), query.c_str());
-            std::printf("%s\n\n", response.c_str());
+            std::printf("Server ");
+            PrintText(server.c_str());
+            std::printf(" returned the following for ");
+            PrintText(query.c_str());
+            std::printf("\n");
+            PrintText(response.c_str());
+            std::printf("\n\n");
         }
 
         if (std::strstr(response.c_str(), "To single out one record") != nullptr)
         {
+            if (++referrals > kMaxReferrals)
+            {
+                return endChain();
+            }
             query = "=" + domain + "\r\n";
         }
         else if (std::strstr(response.c_str(), "No match") != nullptr)
@@ -468,7 +543,9 @@ int main(int argc, char** argv)
 
             if (!viaDomainName && !verbose)
             {
-                std::printf("\n%s\n", marker);
+                std::printf("\n");
+                PrintText(marker);
+                std::printf("\n");
             }
 
             const std::string::size_type markerOffset =
@@ -491,17 +568,17 @@ int main(int argc, char** argv)
 
             if (sameServer && plainQuery)
             {
-                if (!verbose)
-                {
-                    std::printf("\n%s\n", response.c_str());
-                }
-                return 0;
+                return endChain();
             }
 
             if (const std::string::size_type cr = nextServer.find('\r');
                 cr != std::string::npos)
             {
                 nextServer.erase(cr);
+            }
+            if (!visited.insert(Upper(nextServer)).second || ++referrals > kMaxReferrals)
+            {
+                return endChain();
             }
             server = nextServer;
             query = domain + "\r\n";
@@ -512,4 +589,11 @@ int main(int argc, char** argv)
             return 0;
         }
     }
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }
