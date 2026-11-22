@@ -44,7 +44,7 @@ All commands run from a PowerShell 7 prompt, in process (`& .\tests\run-tests.ps
 
 Useful switches: `run-tests.ps1 -Only VNCPassViewTests -Configs 'Debug|x64'`, `regress.ps1 -Tool Strings -NoBuild`, `ui-loop.ps1 -Case officeins`, `run-tidy.ps1 -Tool smsniff`.
 
-The pre-push hook runs `regress.ps1` when `REWS_TARGETS` is set. The originals, the VM and the elevated lanes stay local.
+The pre-push hook runs `regress.ps1` when `REWS_TARGETS` is set. The originals, the VM (`WinLab Clean Baseline - (14/03/2026 - 19:52:45)`, see below) and the elevated lanes stay local.
 
 ## Rules for anything added here
 
@@ -79,7 +79,7 @@ What to put in it, from the 3A plan:
 ## Adding other cases
 
 - GUI frame: `tests\<Tool>Tests\ui.cases.psd1`, format in the header of `tests\gui\ui-loop.ps1`.
-- Squatter or planted DLL: `tests\<Tool>Tests\integration.ps1` that calls `..\integration\PipeSquat\pipe-squat.ps1` or `..\integration\DllPlant\dll-plant.ps1` with the tool and the case, takes `-Root` and `-Elevated`, and ends with `exit 0` or `exit 1`. `run-tests.ps1` runs it. Cases that need elevation run only when `-Elevated` is passed. PsShutdown, LiveKd and junction cases belong in the WinLab VM.
+- Squatter or planted DLL: `tests\<Tool>Tests\integration.ps1` that calls `..\integration\PipeSquat\pipe-squat.ps1` or `..\integration\DllPlant\dll-plant.ps1` with the tool and the case, takes `-Root` and `-Elevated`, and ends with `exit 0` or `exit 1`. `run-tests.ps1` runs it. Cases that need elevation run only when `-Elevated` is passed. PsShutdown, LiveKd and junction cases belong in the Hyper-V VM `WinLab Clean Baseline - (14/03/2026 - 19:52:45)` (the CLAUDE.md files call it WinLab). That VM is unusable until its missing disk is repaired, so those cases stay unrun for now.
 - Performance probe: `tests\<Tool>Tests\perf\<probe>.ps1` plus `<probe>.budget.psd1`, format in the header of `tests\perf\run-perf.ps1`. Count calls where the claim is structural, time only where the claim is about time, and call `Assert-Release` on what you measure.
 
 ## Seeds
