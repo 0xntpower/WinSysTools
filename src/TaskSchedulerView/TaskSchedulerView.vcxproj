@@ -11,7 +11,6 @@
     <RootNamespace>TaskSchedulerView</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <ProjectName>TaskSchedulerView</ProjectName>
-    <RewsPermissive>true</RewsPermissive>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
@@ -71,7 +70,7 @@
     <ClInclude Include="Columns.h" />
     <ClInclude Include="Export.h" />
     <ClInclude Include="Config.h" />
-    <ClInclude Include="RegKey.h" />
+    <ClInclude Include="Sort.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

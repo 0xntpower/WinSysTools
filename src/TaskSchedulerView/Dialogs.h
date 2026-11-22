@@ -107,7 +107,7 @@ public:
 
     BOOL OnInitDialog(CWindow, LPARAM)
     {
-        CComboBox combo = GetDlgItem(IDC_ADV_LOADFROM);
+        CComboBox combo{GetDlgItem(IDC_ADV_LOADFROM)};
         combo.AddString(L"This computer");
         combo.AddString(L"Remote computer");
         combo.SetCurSel(m_cfg.loadFrom == 2 ? 1 : 0);
@@ -118,7 +118,7 @@ public:
 
     LRESULT OnOK(WORD, WORD, HWND, BOOL&)
     {
-        CComboBox combo = GetDlgItem(IDC_ADV_LOADFROM);
+        CComboBox combo{GetDlgItem(IDC_ADV_LOADFROM)};
         m_cfg.loadFrom = combo.GetCurSel() == 1 ? 2 : 1;
         wchar_t buf[512]{};
         GetDlgItemTextW(IDC_ADV_COMPUTER, buf, 512);

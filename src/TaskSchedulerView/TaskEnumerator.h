@@ -16,6 +16,10 @@ std::vector<TaskRecord> EnumerateTasks(const DisplayOptions& opt,
                                        const std::wstring& computerName,
                                        HRESULT* hrOut = nullptr);
 
+// Render Last Run and Next Run (cells 4 and 5) from the raw run times, in local
+// time or GMT. The task file times (cells 34 and 35) are UTC either way.
+void RenderRunDates(TaskRecord& r, bool gmt);
+
 enum class TaskOp { Enable, Disable, Run, Stop, GetXml };
 
 // Perform an operation on a single task identified by its full scheduler path

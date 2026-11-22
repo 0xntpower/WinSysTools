@@ -14,8 +14,14 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "Sort.h"
 #include "TaskRecord.h"
 #include "TaskEnumerator.h"
 #include "Columns.h"
@@ -25,14 +31,15 @@
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>, public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
 public:
     DECLARE_FRAME_WND_CLASS(L"TaskSchedulerView", IDR_MAIN_MENU)
 
     CListViewCtrl m_list;
     std::vector<TaskRecord> m_all;
-    std::vector<TaskRecord> m_items;
+    std::vector<size_t> m_order;   // indices into m_all after filtering, in display order (N-L3)
     Config m_cfg;
     HACCEL m_hAccel = nullptr;
     CFindReplaceDialog* m_pFind = nullptr;
@@ -47,7 +54,7 @@ public:
     }
 
     BEGIN_MSG_MAP(CMainFrame)
-        MSG_WM_ERASEBKGND(OnEraseBkgnd)
+        CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
         if (uMsg == m_uFindMsg) { OnFindReplaceMsg(lParam); lResult = 0; return TRUE; }
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
@@ -99,7 +106,6 @@ public:
         COMMAND_ID_HANDLER(ID_TSV_EXIT, OnExit)
         CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-    LRESULT OnEraseBkgnd(CDCHandle dc) { return FillFrameBtnFace(m_hWnd, dc); }
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT)
@@ -226,8 +232,7 @@ public:
     void Refresh()
     {
         HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-        HRESULT hr = S_OK;
-        m_all = EnumerateTasks(disp(), m_cfg.loadFrom == 2 ? m_cfg.computerName : std::wstring(), &hr);
+        m_all = EnumerateTasks(disp(), m_cfg.loadFrom == 2 ? m_cfg.computerName : std::wstring());
         ApplyFilterAndSort();
         ::SetCursor(prev);
     }
@@ -241,40 +246,52 @@ public:
         return true;
     }
 
+    // Sort every row, then hide, as the original does (equal rows land by the
+    // whole list).
     void ApplyFilterAndSort()
     {
-        m_items.clear();
-        for (const auto& r : m_all)
-            if (passesFilter(r)) m_items.push_back(r);
-        SortItems();
-        m_list.SetItemCount((int)m_items.size());
+        std::vector<size_t> all = AllRowIndices(m_all.size());
+        SortRows(m_all, all, { { m_cfg.sortColumn, m_cfg.sortAscending } });
+        m_order.clear();
+        for (size_t i : all)
+            if (passesFilter(m_all[i])) m_order.push_back(i);
+        m_list.SetItemCount(Count());
         m_list.Invalidate();
         UpdateStatus();
     }
 
-    void SortItems()
+    // A second pick of the sort column reverses the rows (sub_14000D954),
+    // another column sorts again.
+    void SortBy(int col)
     {
-        const int col = m_cfg.sortColumn;
-        const bool asc = m_cfg.sortAscending;
-        std::stable_sort(m_items.begin(), m_items.end(), [&](const TaskRecord& a, const TaskRecord& b) {
-            bool na = false, nb = false;
-            long long ka = a.sortKey(col, na), kb = b.sortKey(col, nb);
-            int c;
-            if (na && nb) c = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
-            else          c = _wcsicmp(a.column(col).c_str(), b.column(col).c_str());
-            return asc ? (c < 0) : (c > 0);
-        });
+        if (col == m_cfg.sortColumn)
+        {
+            m_cfg.sortAscending = !m_cfg.sortAscending;
+            std::reverse(m_order.begin(), m_order.end());
+            m_list.Invalidate();
+            return;
+        }
+        m_cfg.sortColumn = col;
+        m_cfg.sortAscending = true;
+        ApplyFilterAndSort();
+    }
+
+    [[nodiscard]] int Count() const { return static_cast<int>(m_order.size()); }
+    [[nodiscard]] const TaskRecord& Row(int i) const { return m_all[m_order[static_cast<size_t>(i)]]; }
+
+    [[nodiscard]] std::vector<TaskRecord> AllRows() const
+    {
+        std::vector<TaskRecord> v;
+        v.reserve(m_order.size());
+        for (size_t i : m_order) v.push_back(m_all[i]);
+        return v;
     }
 
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&)
     {
         int disp = reinterpret_cast<LPNMLISTVIEW>(p)->iSubItem;
         if (disp < 0 || disp >= (int)m_cfg.visibleColumns.size()) return 0;
-        int clicked = m_cfg.visibleColumns[disp];
-        if (clicked == m_cfg.sortColumn) m_cfg.sortAscending = !m_cfg.sortAscending;
-        else { m_cfg.sortColumn = clicked; m_cfg.sortAscending = true; }
-        SortItems();
-        m_list.Invalidate();
+        SortBy(m_cfg.visibleColumns[disp]);
         return 0;
     }
 
@@ -283,12 +300,12 @@ public:
     {
         auto* di = reinterpret_cast<NMLVDISPINFOW*>(p);
         int item = di->item.iItem;
-        if (item < 0 || item >= (int)m_items.size()) return 0;
+        if (item < 0 || item >= Count()) return 0;
         if (di->item.mask & LVIF_TEXT)
         {
             int col = m_cfg.visibleColumns[di->item.iSubItem];
             static std::wstring text;
-            text = m_items[item].column(col);
+            text = Row(item).column(col);
             di->item.pszText = const_cast<LPWSTR>(text.c_str());
         }
         return 0;
@@ -299,11 +316,10 @@ public:
 
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-        else         wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+        const int sel = m_list.GetSelectedCount();
+        const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", Count(), sel)
+                                          : rews::FormatW(L"%d item(s)", Count());
+        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
     }
 
     // ---- selection helpers ---------------------------------------------
@@ -317,7 +333,7 @@ public:
     std::vector<TaskRecord> SelectedItems()
     {
         std::vector<TaskRecord> v;
-        for (int i : SelectedIndices()) v.push_back(m_items[i]);
+        for (int i : SelectedIndices()) v.push_back(Row(i));
         return v;
     }
 
@@ -334,7 +350,15 @@ public:
     LRESULT OnMarkOddEven(WORD, WORD, HWND, BOOL&) { m_cfg.markOddEvenRows = !m_cfg.markOddEvenRows; m_list.Invalidate(); SyncMenuChecks(); return 0; }
     LRESULT OnBlackBg(WORD, WORD, HWND, BOOL&) { m_cfg.blackBackground = !m_cfg.blackBackground; ApplyColors(); SyncMenuChecks(); return 0; }
     LRESULT OnAddHeader(WORD, WORD, HWND, BOOL&) { m_cfg.addExportHeaderLine = !m_cfg.addExportHeaderLine; SyncMenuChecks(); return 0; }
-    LRESULT OnShowTimeGmt(WORD, WORD, HWND, BOOL&) { m_cfg.showTimeInGmt = !m_cfg.showTimeInGmt; SyncMenuChecks(); Refresh(); return 0; }
+    // Re-render the two run-time columns instead of walking the scheduler again (N-M4).
+    LRESULT OnShowTimeGmt(WORD, WORD, HWND, BOOL&)
+    {
+        m_cfg.showTimeInGmt = !m_cfg.showTimeInGmt;
+        SyncMenuChecks();
+        for (auto& r : m_all) RenderRunDates(r, m_cfg.showTimeInGmt);
+        ApplyFilterAndSort();
+        return 0;
+    }
     LRESULT OnHideDisabled(WORD, WORD, HWND, BOOL&) { m_cfg.hideDisabledTasks = !m_cfg.hideDisabledTasks; ApplyFilterAndSort(); SyncMenuChecks(); return 0; }
     LRESULT OnHideMicrosoft(WORD, WORD, HWND, BOOL&) { m_cfg.hideMicrosoftTasks = !m_cfg.hideMicrosoftTasks; ApplyFilterAndSort(); SyncMenuChecks(); return 0; }
     LRESULT OnHideHidden(WORD, WORD, HWND, BOOL&) { m_cfg.hideHiddenTasks = !m_cfg.hideHiddenTasks; ApplyFilterAndSort(); SyncMenuChecks(); return 0; }
@@ -365,32 +389,34 @@ public:
     {
         auto sel = SelectedItems();
         if (sel.empty()) return 0;
-        CopyToClipboard(BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt()));
+        (void)rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt()),
+                                        rews::Privacy::Normal);
         return 0;
     }
     LRESULT OnCopyCell(WORD, WORD, HWND, BOOL&)
     {
-        if (m_rclickRow >= 0 && m_rclickRow < (int)m_items.size() &&
+        if (m_rclickRow >= 0 && m_rclickRow < Count() &&
             m_rclickCol >= 0 && m_rclickCol < (int)m_cfg.visibleColumns.size())
-            CopyToClipboard(m_items[m_rclickRow].column(m_cfg.visibleColumns[m_rclickCol]));
+            (void)rews::CopyTextToClipboard(m_hWnd, Row(m_rclickRow).column(m_cfg.visibleColumns[m_rclickCol]),
+                                            rews::Privacy::Normal);
         return 0;
     }
     LRESULT OnCopyXml(WORD, WORD, HWND, BOOL&)
     {
         int i = m_list.GetNextItem(-1, LVNI_FOCUSED);
-        if (i < 0 || i >= (int)m_items.size()) return 0;
-        std::wstring xml = TaskOperation(TaskOp::GetXml, m_items[i].taskPath,
+        if (i < 0 || i >= Count()) return 0;
+        std::wstring xml = TaskOperation(TaskOp::GetXml, Row(i).taskPath,
                                          m_cfg.loadFrom == 2 ? m_cfg.computerName : std::wstring());
-        if (!xml.empty()) CopyToClipboard(xml);
+        if (!xml.empty()) (void)rews::CopyTextToClipboard(m_hWnd, xml, rews::Privacy::Normal);
         return 0;
     }
 
     LRESULT OnSaveSelected(WORD, WORD, HWND, BOOL&) { return DoSave(SelectedItems()); }
-    LRESULT OnSaveAll(WORD, WORD, HWND, BOOL&) { return DoSave(m_items); }
+    LRESULT OnSaveAll(WORD, WORD, HWND, BOOL&) { return DoSave(AllRows()); }
 
     LRESULT DoSave(std::vector<TaskRecord> items)
     {
-        if (items.empty()) items = m_items;
+        if (items.empty()) items = AllRows();
         CFileDialog dlg(FALSE, L"txt", L"TaskSchedulerView.txt",
             OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST,
             L"Text File (*.txt)\0*.txt\0Tab Delimited Text File (*.txt)\0*.txt\0"
@@ -408,18 +434,20 @@ public:
         return 0;
     }
 
-    LRESULT OnHtmlAll(WORD, WORD, HWND, BOOL&) { ShowHtml(m_items); return 0; }
-    LRESULT OnHtmlSel(WORD, WORD, HWND, BOOL&) { auto s = SelectedItems(); ShowHtml(s.empty() ? m_items : s); return 0; }
+    LRESULT OnHtmlAll(WORD, WORD, HWND, BOOL&) { ShowHtml(AllRows()); return 0; }
+    LRESULT OnHtmlSel(WORD, WORD, HWND, BOOL&) { auto s = SelectedItems(); ShowHtml(s.empty() ? AllRows() : s); return 0; }
 
     void ShowHtml(const std::vector<TaskRecord>& items)
     {
-        wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        ::GetTempFileNameW(dir, L"tsv", 0, tmp);
-        std::wstring html = tmp; html += L".html";
+        // Created link-safe in %TEMP% (S-M7), written, closed, then opened.
+        auto report = rews::CreateTempReport(L"tsv");
+        if (!report) return;
         ExportOptions o = expOpt(); o.encoding = 0;
-        WriteReport(html, items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, o);
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        const bool written = rews::WriteAll(report->file.get(),
+                                            ReportBytes(items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, o));
+        report->file.reset();
+        if (written)
+            ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     LRESULT OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -441,8 +469,8 @@ public:
     LRESULT OnProperties(WORD, WORD, HWND, BOOL&)
     {
         int i = m_list.GetNextItem(-1, LVNI_FOCUSED);
-        if (i < 0 || i >= (int)m_items.size()) return 0;
-        CPropertiesDlg dlg(m_items[i], m_cfg.visibleColumns);
+        if (i < 0 || i >= Count()) return 0;
+        CPropertiesDlg dlg(Row(i), m_cfg.visibleColumns);
         dlg.DoModal(m_hWnd);
         return 0;
     }
@@ -481,15 +509,27 @@ public:
     LRESULT OnOpenFolder(WORD, WORD, HWND, BOOL&)
     {
         int i = m_list.GetNextItem(-1, LVNI_FOCUSED);
-        if (i < 0 || i >= (int)m_items.size()) return 0;
-        std::wstring arg = L"/select,\"" + m_items[i].cells[36] + L"\"";
-        ::ShellExecuteW(m_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        if (i < 0 || i >= Count() || Row(i).cells[36].empty()) return 0;
+        std::wstring arg = L"/select,\"" + Row(i).cells[36] + L"\"";
+        const std::wstring exe = WindowsPath(false, L"explorer.exe");
+        if (!exe.empty()) ::ShellExecuteW(m_hWnd, L"open", exe.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL);
         return 0;
     }
     LRESULT OnOpenTaskSch(WORD, WORD, HWND, BOOL&)
     {
-        ::ShellExecuteW(m_hWnd, L"open", L"taskschd.msc", nullptr, nullptr, SW_SHOWNORMAL);
+        const std::wstring msc = WindowsPath(true, L"taskschd.msc");
+        if (!msc.empty()) ::ShellExecuteW(m_hWnd, L"open", msc.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return 0;
+    }
+
+    // A file in the Windows or System32 folder by full path, never through the
+    // search path (S-M4). Empty when the folder cannot be read.
+    static std::wstring WindowsPath(bool system32, const wchar_t* file)
+    {
+        wchar_t dir[MAX_PATH] = {};
+        const UINT n = system32 ? ::GetSystemDirectoryW(dir, MAX_PATH) : ::GetWindowsDirectoryW(dir, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return {};
+        return std::wstring(dir, n) + L"\\" + file;
     }
 
     // Sort By toolbar/menu: pop a menu of the visible columns.
@@ -507,13 +547,7 @@ public:
     {
         size_t k = id - 50000;
         if (k < m_cfg.visibleColumns.size())
-        {
-            int col = m_cfg.visibleColumns[k];
-            if (col == m_cfg.sortColumn) m_cfg.sortAscending = !m_cfg.sortAscending;
-            else { m_cfg.sortColumn = col; m_cfg.sortAscending = true; }
-            SortItems();
-            m_list.Invalidate();
-        }
+            SortBy(m_cfg.visibleColumns[k]);
         return 0;
     }
 
@@ -521,8 +555,11 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
-        m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        // The dialog deletes itself in OnFinalMessage once it exists. Until
+        // Create succeeds it is owned here, so a failed Create frees it (B-L12).
+        auto dlg = std::make_unique<CFindReplaceDialog>();
+        if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr) return 0;
+        m_pFind = dlg.release();
         return 0;
     }
     void OnFindReplaceMsg(LPARAM lParam)
@@ -533,17 +570,17 @@ public:
     }
     void FindText(const std::wstring& what, bool down)
     {
-        if (what.empty() || m_items.empty()) return;
+        if (what.empty() || m_order.empty()) return;
         std::wstring needle = what;
         std::transform(needle.begin(), needle.end(), needle.begin(), towlower);
         int start = m_list.GetNextItem(-1, LVNI_FOCUSED);
-        int n = (int)m_items.size();
+        int n = Count();
         for (int step = 1; step <= n; ++step)
         {
             int i = down ? (start + step) % n : ((start - step) % n + n) % n;
             for (int c : m_cfg.visibleColumns)
             {
-                std::wstring v = m_items[i].column(c);
+                std::wstring v = Row(i).column(c);
                 std::transform(v.begin(), v.end(), v.begin(), towlower);
                 if (v.find(needle) != std::wstring::npos)
                 {
@@ -571,20 +608,6 @@ public:
         ::TrackPopupMenu(sub, TPM_LEFTALIGN, pt.x, pt.y, 0, m_hWnd, nullptr);
         ::DestroyMenu(menu);
         return 0;
-    }
-
-    void CopyToClipboard(const std::wstring& text)
-    {
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
     }
 
     void OnDestroy()
