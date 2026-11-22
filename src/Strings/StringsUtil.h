@@ -3,9 +3,14 @@
 // See analysis/Strings.md for the sub_ address map.
 #pragma once
 
+#include "../common/UniqueHandle.h"
+
 #include <windows.h>
 
 #include <mbstring.h>
+
+#include <array>
+#include <vector>
 
 namespace strings
 {
@@ -33,41 +38,30 @@ namespace strings
         bool showName = false;      // prefix each line with the file name
         int minLength = 3;          // -n, default 3
         long long startOffset = 0;  // -f, seek before scanning
-        long long maxBytes = -1;    // -b, -1 means scan to end
+        long long maxBytes = -1;    // -b, any negative value means scan to end, as in the original
         int filesScanned = 0;       // files opened so far
         int progressState = 0;      // cycles 0..kProgressDots
         bool foundAny = false;      // a string was printed
+        // One read buffer for the whole run, zeroed once (C-L7). It holds one byte
+        // past the largest read so the two-byte Unicode probe stays inside it.
+        std::vector<char> buffer = std::vector<char>(kBufferSize, '\0');
     };
 
-    // RAII wrapper around a Win32 handle from CreateFile or FindFirstFile.
-    class ScopedHandle
+    // A FindFirstFile handle, which FindClose releases (the old shared wrapper
+    // passed it to CloseHandle, which leaked it).
+    struct FindHandleTraits
     {
-      public:
-        explicit ScopedHandle(HANDLE handle) noexcept
-            : handle_(handle)
+        using Handle = HANDLE;
+        [[nodiscard]] static Handle Empty() noexcept
         {
+            return INVALID_HANDLE_VALUE;
         }
-        ~ScopedHandle()
+        static void Close(Handle h) noexcept
         {
-            if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr)
-            {
-                CloseHandle(handle_);
-            }
+            ::FindClose(h);
         }
-        ScopedHandle(const ScopedHandle&) = delete;
-        ScopedHandle& operator=(const ScopedHandle&) = delete;
-        [[nodiscard]] HANDLE Get() const noexcept
-        {
-            return handle_;
-        }
-        [[nodiscard]] bool Valid() const noexcept
-        {
-            return handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr;
-        }
-
-      private:
-        HANDLE handle_ = INVALID_HANDLE_VALUE;
     };
+    using FindHandle = rews::UniqueResource<FindHandleTraits>;
 
     // True when stdout is a pipe. The original routes the banner and the usage
     // lines to stdout in that case and to stderr otherwise.
@@ -84,8 +78,20 @@ namespace strings
 
     // Tests a little-endian 16-bit value with _ismbcprint, adding back 0x7E ('~')
     // which that CRT routine rejects, so the classification matches the original.
+    // The answers for all 65,536 values are taken once into a table instead of one
+    // CRT call per byte scanned (C-M3). Strings never calls setlocale or _setmbcp,
+    // so the table sees the same multibyte code page every later call would.
     [[nodiscard]] inline bool IsPrintableWide(unsigned int value) noexcept
     {
-        return _ismbcprint(value) != 0 || value == 0x7E;
+        static const std::array<bool, 0x10000>* const table = []
+        {
+            static std::array<bool, 0x10000> t{}; // static storage, not 64 KiB of stack
+            for (unsigned int c = 0; c < t.size(); ++c)
+            {
+                t[c] = _ismbcprint(c) != 0 || c == 0x7E;
+            }
+            return &t;
+        }();
+        return value < table->size() && (*table)[value];
     }
 } // namespace strings
