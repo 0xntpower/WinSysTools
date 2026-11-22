@@ -1,6 +1,7 @@
 // VNCPassView.cpp -- entry point. Recreation of VNCPassView (x86, v1.05).
 // GUI path mirrors the original WinMain. The /s* switches reproduce its command-line
-// "save and quit" mode. /nosaveload, /deleteregkey and /selftest are recovered too.
+// "save and quit" mode. /nosaveload and /deleteregkey are recovered. /selftest is added by
+// the recreation (crypto self-check, no UI). /savelangfile is not parsed, so it opens the GUI.
 #include <atlbase.h>
 #include <atlapp.h>
 #include <vector>
@@ -9,7 +10,6 @@
 #include "VncPassword.h"
 #include "Export.h"
 #include "Columns.h"
-#include "RegKey.h"
 #include "Des.h"
 
 CAppModule _Module;
@@ -40,7 +40,7 @@ namespace
                 if (file.empty()) return true;
                 std::vector<int> cols;
                 for (int c = 0; c < kColumnCount; ++c) cols.push_back(c);
-                WriteReport(file, EnumerateVncPasswords(), cols, fmt);
+                static_cast<void>(WriteReport(file, EnumerateVncPasswords(), cols, fmt));  // the original exits 0 either way
                 return true;
             }
         }
@@ -70,7 +70,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
         return 0;
 
     PinToLightMode();
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES };
     ::InitCommonControlsEx(&icc);
 

@@ -70,7 +70,6 @@
     <ClInclude Include="VncPassword.h" />
     <ClInclude Include="Columns.h" />
     <ClInclude Include="Export.h" />
-    <ClInclude Include="RegKey.h" />
     <ClInclude Include="Des.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>

@@ -34,3 +34,10 @@ struct VncPassword
 };
 
 [[nodiscard]] std::vector<VncPassword> EnumerateVncPasswords();
+
+// sub_403382: UltraVNC's passwd= hex text to bytes, two digits per byte, spaces skipped.
+[[nodiscard]] std::vector<unsigned char> VncHexToBytes(const std::wstring& hex);
+
+// sub_4088EF: decrypt a stored blob and read the bytes in the ANSI code page, the
+// way the ANSI original shows and saves them.
+[[nodiscard]] std::wstring DecodeVncPassword(const unsigned char* blob, size_t len);

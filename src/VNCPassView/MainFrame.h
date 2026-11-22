@@ -14,8 +14,13 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
 #include "VncPassword.h"
 #include "Columns.h"
 #include "Export.h"
@@ -27,7 +32,9 @@ constexpr wchar_t kConfigKey[] = L"Software\\0xntpower\\VNCPassView";
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
 public:
     DECLARE_FRAME_WND_CLASS(L"VNCPassView", IDR_MAIN_MENU)
@@ -44,7 +51,8 @@ public:
     int  m_startShowCmd = SW_SHOWNORMAL;
     std::wstring m_cfgPath;
     HACCEL m_hAccel = nullptr;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr;  // owned by its window, it deletes itself
+    rews::TempReportList m_reports;         // HTML reports, deleted at exit (S-M20)
     UINT m_findMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);  // the Find dialog's registered message
 
     CMainFrame()
@@ -72,9 +80,9 @@ public:
     }
 
     BEGIN_MSG_MAP(CMainFrame)
+        CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
-        MSG_WM_ERASEBKGND(OnEraseBkgnd)
         MESSAGE_HANDLER(m_findMsg, OnFindReplace)
         NOTIFY_HANDLER(IDC_LISTVIEW, LVN_GETDISPINFO, OnGetDispInfo)
         NOTIFY_HANDLER(IDC_LISTVIEW, LVN_COLUMNCLICK, OnColumnClick)
@@ -97,8 +105,6 @@ public:
         COMMAND_ID_HANDLER(ID_FILE_EXIT, OnExit)
         CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-
-    LRESULT OnEraseBkgnd(CDCHandle dc) { return FillFrameBtnFace(m_hWnd, dc); }
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT)
@@ -231,11 +237,11 @@ public:
     // ---- status ---------------------------------------------------------
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-        else         wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-        ::SetWindowTextW(m_hWndStatusBar, buf);
+        const int count = static_cast<int>(m_items.size());
+        const int sel = m_list.GetSelectedCount();
+        const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                          : rews::FormatW(L"%d item(s)", count);
+        ::SetWindowTextW(m_hWndStatusBar, text.c_str());
     }
 
     // ---- selection helpers ---------------------------------------------
@@ -283,7 +289,8 @@ public:
     {
         auto sel = SelectedItems();
         if (sel.empty()) return 0;
-        CopyToClipboard(BuildReport(sel, m_visible, ExportFormat::Tab));
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_visible, ExportFormat::Tab),
+                                                    rews::Privacy::Secret));
         return 0;
     }
 
@@ -305,7 +312,7 @@ public:
         static const ExportFormat byIndex[] = { ExportFormat::Text, ExportFormat::Tab, ExportFormat::Tabular,
             ExportFormat::HtmlHorizontal, ExportFormat::HtmlVertical, ExportFormat::Xml };
         ExportFormat fmt = byIndex[std::min<DWORD>(m_saveFilterIndex - 1, 5)];
-        WriteReport(dlg.m_szFileName, sel, m_visible, fmt);
+        static_cast<void>(WriteReport(dlg.m_szFileName, sel, m_visible, fmt));
         return 0;
     }
 
@@ -320,17 +327,19 @@ public:
 
     void ShowHtmlReport(const std::vector<VncPassword>& items)
     {
-        wchar_t tmp[MAX_PATH], dir[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        ::GetTempFileNameW(dir, L"vnc", 0, tmp);
-        std::wstring html = tmp; html += L".html";
-        WriteReport(html, items, m_visible, ExportFormat::HtmlHorizontal);
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        // Created link-safe (S-M7) and deleted when the tool exits (S-M20).
+        auto report = rews::CreateTempReport(L"vnc");
+        if (!report) return;
+        const bool written = rews::WriteAll(report->file.get(), EncodeReport(items, m_visible, ExportFormat::HtmlHorizontal));
+        report->file.reset();
+        m_reports.Add(report->path);
+        if (written)
+            ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     LRESULT OnChooseColumns(WORD, WORD, HWND, BOOL&)
     {
-        CColumnsDlg dlg(m_visible);
+        CColumnsDlg dlg(kColumns, {}, m_visible, {});
         if (dlg.DoModal(m_hWnd) == IDOK)
         {
             m_visible = dlg.m_visible;
@@ -356,8 +365,11 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
-        m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        // WTL's find dialog deletes itself when its window goes, so ownership
+        // passes to the window only once Create has made it.
+        auto dlg = std::make_unique<CFindReplaceDialog>();
+        if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr) return 0;
+        m_pFind = dlg.release();
         return 0;
     }
 
@@ -405,20 +417,6 @@ public:
         return 0;
     }
 
-    void CopyToClipboard(const std::wstring& text)
-    {
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
-    }
-
     // ---- config (BasicProg.cfg INI, [General], matching the original store) ----
     [[nodiscard]] static std::vector<BYTE> parseHexBytes(const std::wstring& s)
     {
@@ -436,8 +434,7 @@ public:
     {
         const BYTE* p = static_cast<const BYTE*>(data);
         std::wstring s;
-        wchar_t b[4] = {};
-        for (size_t i = 0; i < n; ++i) { wsprintfW(b, i ? L" %02X" : L"%02X", p[i]); s += b; }
+        for (size_t i = 0; i < n; ++i) s += rews::FormatW(i ? L" %02X" : L"%02X", p[i]);
         return s;
     }
     [[nodiscard]] std::wstring iniGet(const wchar_t* key)
@@ -467,10 +464,9 @@ public:
     void SaveConfig()
     {
         if (m_noSaveLoad) return;
-        wchar_t num[16] = {};
-        wsprintfW(num, L"%d", m_sortCol);         ::WritePrivateProfileStringW(L"General", L"Sort", num, m_cfgPath.c_str());
+        ::WritePrivateProfileStringW(L"General", L"Sort", rews::FormatW(L"%d", m_sortCol).c_str(), m_cfgPath.c_str());
         ::WritePrivateProfileStringW(L"General", L"ShowGridLines", m_gridLines ? L"1" : L"0", m_cfgPath.c_str());
-        wsprintfW(num, L"%d", m_saveFilterIndex); ::WritePrivateProfileStringW(L"General", L"SaveFilterIndex", num, m_cfgPath.c_str());
+        ::WritePrivateProfileStringW(L"General", L"SaveFilterIndex", rews::FormatW(L"%d", m_saveFilterIndex).c_str(), m_cfgPath.c_str());
         WINDOWPLACEMENT p{ sizeof(p) };
         GetWindowPlacement(&p);
         ::WritePrivateProfileStringW(L"General", L"WinPos", hexBytes(&p, sizeof(p)).c_str(), m_cfgPath.c_str());
@@ -479,6 +475,7 @@ public:
     void OnDestroy()
     {
         SaveConfig();
+        static_cast<void>(m_reports.DeleteAll());
         PostQuitMessage(0);
     }
 };

@@ -22,13 +22,15 @@
   <ItemDefinitionGroup>
     <ClCompile>
       <!-- The tool's own defines, so its files compile as they do in the tool. -->
-      <PreprocessorDefinitions>STRICT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;STRICT;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="VNCPassViewTests.cpp" />
     <!-- The tool's files, compiled unchanged. -->
     <ClCompile Include="$(RewsSrcDir)VNCPassView\Des.cpp" />
+    <ClCompile Include="$(RewsSrcDir)VNCPassView\VncEnumerator.cpp" />
+    <ClCompile Include="$(RewsSrcDir)VNCPassView\Export.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

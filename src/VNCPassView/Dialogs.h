@@ -13,6 +13,7 @@
 #include "resource.h"
 #include "VncPassword.h"
 #include "Columns.h"
+#include "../common/ColumnsDlg.h"
 
 // ---------------------------------------------------------------- About (112)
 class CAboutDlg : public CDialogImpl<CAboutDlg>
@@ -42,96 +43,19 @@ public:
 };
 
 // ------------------------------------------------------- Column Settings (1096)
-class CColumnsDlg : public CDialogImpl<CColumnsDlg>
+// The shared Column Settings dialog over this tool's template and table.
+struct ColumnsIds
 {
-public:
-    enum { IDD = IDD_COLUMNS };
-
-    std::vector<int> m_visible;                 // in/out: visible columns in order
-    std::vector<std::pair<int, bool>> m_order;  // working list: column index + visible flag
-    CListViewCtrl m_cols;
-
-    explicit CColumnsDlg(const std::vector<int>& visible) : m_visible(visible) {}
-
-    BEGIN_MSG_MAP(CColumnsDlg)
-        MSG_WM_INITDIALOG(OnInitDialog)
-        COMMAND_ID_HANDLER(IDOK, OnOk)
-        COMMAND_ID_HANDLER(IDCANCEL, OnCancel)
-        COMMAND_ID_HANDLER(IDC_COL_MOVEUP, OnMoveUp)
-        COMMAND_ID_HANDLER(IDC_COL_MOVEDOWN, OnMoveDown)
-        COMMAND_ID_HANDLER(IDC_COL_SHOW, OnShow)
-        COMMAND_ID_HANDLER(IDC_COL_HIDE, OnHide)
-        COMMAND_ID_HANDLER(IDC_COL_DEFAULT, OnDefault)
-    END_MSG_MAP()
-
-    BOOL OnInitDialog(HWND, LPARAM)
-    {
-        m_cols.Attach(GetDlgItem(IDC_COL_LIST));
-        m_cols.SetExtendedListViewStyle(LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
-        m_cols.InsertColumn(0, L"Column", LVCFMT_LEFT, 140);
-
-        for (int c : m_visible) m_order.emplace_back(c, true);
-        for (int c = 0; c < kColumnCount; ++c)
-            if (std::find(m_visible.begin(), m_visible.end(), c) == m_visible.end())
-                m_order.emplace_back(c, false);
-
-        Fill();
-        return TRUE;
-    }
-
-    void Fill()
-    {
-        m_cols.DeleteAllItems();
-        for (size_t i = 0; i < m_order.size(); ++i)
-        {
-            m_cols.InsertItem((int)i, kColumns[m_order[i].first].title);
-            m_cols.SetCheckState((int)i, m_order[i].second);
-        }
-    }
-
-    void Commit()
-    {
-        for (size_t i = 0; i < m_order.size(); ++i)
-            m_order[i].second = m_cols.GetCheckState((int)i) != FALSE;
-    }
-
-    int Sel() { return m_cols.GetNextItem(-1, LVNI_SELECTED); }
-
-    LRESULT OnMoveUp(WORD, WORD, HWND, BOOL&)
-    {
-        Commit();
-        int s = Sel();
-        if (s > 0) { std::swap(m_order[s], m_order[s - 1]); Fill(); m_cols.SelectItem(s - 1); }
-        return 0;
-    }
-    LRESULT OnMoveDown(WORD, WORD, HWND, BOOL&)
-    {
-        Commit();
-        int s = Sel();
-        if (s >= 0 && s + 1 < (int)m_order.size()) { std::swap(m_order[s], m_order[s + 1]); Fill(); m_cols.SelectItem(s + 1); }
-        return 0;
-    }
-    LRESULT OnShow(WORD, WORD, HWND, BOOL&) { int s = Sel(); if (s >= 0) m_cols.SetCheckState(s, TRUE); return 0; }
-    LRESULT OnHide(WORD, WORD, HWND, BOOL&) { int s = Sel(); if (s >= 0) m_cols.SetCheckState(s, FALSE); return 0; }
-    LRESULT OnDefault(WORD, WORD, HWND, BOOL&)
-    {
-        m_order.clear();
-        for (int c = 0; c < kColumnCount; ++c) m_order.emplace_back(c, true);
-        Fill();
-        return 0;
-    }
-
-    LRESULT OnOk(WORD, WORD, HWND, BOOL&)
-    {
-        Commit();
-        m_visible.clear();
-        for (auto& [col, vis] : m_order) if (vis) m_visible.push_back(col);
-        if (m_visible.empty()) m_visible.push_back(0);
-        EndDialog(IDOK);
-        return 0;
-    }
-    LRESULT OnCancel(WORD, WORD, HWND, BOOL&) { EndDialog(IDCANCEL); return 0; }
+    static constexpr int kDialog = IDD_COLUMNS;
+    static constexpr int kList = IDC_COL_LIST;
+    static constexpr int kMoveUp = IDC_COL_MOVEUP;
+    static constexpr int kMoveDown = IDC_COL_MOVEDOWN;
+    static constexpr int kShow = IDC_COL_SHOW;
+    static constexpr int kHide = IDC_COL_HIDE;
+    static constexpr int kDefault = IDC_COL_DEFAULT;
+    static constexpr int kHeaderWidth = 140;
 };
+using CColumnsDlg = rews::CColumnsDlgT<ColumnsIds, ColumnDef>;
 
 // ---------------------------------------------------------- Properties (105)
 // Template 105 holds a label+edit "row" that the original clones per field.
