@@ -113,6 +113,11 @@ namespace
         return 0;
     }
 
+    // The MAIN_WINDOW template's extended style, WS_EX_WINDOWEDGE plus
+    // WS_EX_CLIENTEDGE (0x300). The client edge is what makes the original 4 px
+    // wider and taller than the bare client footprint (G1-3).
+    constexpr DWORD kFrameExStyle = WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
+
     // Convert the original MAIN_WINDOW dialog footprint (376x355 dialog units,
     // MS Shell Dlg 8pt) to a first-launch window rect centered on the work
     // area, so the window matches the original before any saved placement.
@@ -147,7 +152,7 @@ namespace
         const int cx = ::MulDiv(376, bx, 4);
         const int cy = ::MulDiv(355, by, 8);
         RECT wr = {0, 0, cx, cy};
-        ::AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, TRUE, 0);
+        ::AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, TRUE, kFrameExStyle);
         const int w = wr.right - wr.left;
         const int hgt = wr.bottom - wr.top;
         RECT work{};
@@ -165,7 +170,7 @@ namespace
         CMainFrame frame;
         RECT rc{};
         FirstLaunchRect(rc);
-        if (frame.CreateEx(nullptr, &rc) == nullptr)
+        if (frame.CreateEx(nullptr, &rc, 0, WS_EX_APPWINDOW | kFrameExStyle) == nullptr)
         {
             return 0;
         }
