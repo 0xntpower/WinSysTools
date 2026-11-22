@@ -54,7 +54,7 @@ ids), and `-o`/`-q` (keep or drop records from the named sources, with a trailin
 | `sub_140008670` | SID to account name via `LookupAccountSid` |
 | `sub_140006300` | Clear the log after display via `ClearEventLog` |
 | `sub_140003CE0` | Open the remote registry via `LogonUser` and `RegConnectRegistry` |
-| `sub_140003FC0` | Print a Windows error code, netmsg.dll for codes 2100 to 2483 |
+| `sub_140003FC0` | Print a Windows error code, netmsg.dll for codes 2100 to 2999 (`0x383` past 2100, F0b-1) |
 | `sub_140003850` | ForEachComputer, the shared target iterator |
 | `sub_140001F50` / `sub_1400041C0` | printf to stdout and fprintf to a stream |
 
@@ -176,6 +176,9 @@ here. Every other case above is byte exact.
 
 ## Build
 
+Superseded 2026-11-22, see "Review fix pass" below: all four configurations
+build at `/W4 /WX /permissive-` with no opt-out.
+
 VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
 `Directory.Build.targets` applies the Release hardening and speed flags. The only
 diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
@@ -258,11 +261,11 @@ account-list parser.
 4. **Error exit codes.** The original returns the per-computer callback code
    directly, which is 1 on an open failure and 2 on a registry open failure. The
    rebuild folds any dump failure to 1 through the shared target iterator. Success
-   is 0 and usage is -1 in both.
-5. **Error-message flags.** The rebuild routes error codes through
-   `pstools::PrintSystemError`, which omits `FORMAT_MESSAGE_IGNORE_INSERTS` that
-   `sub_140003FC0` sets. The open and read error codes PsLogList emits carry no
-   insert tokens, so the output is the same.
+   is 0 and usage is -1 in both. Since 2026-11-22 a read that fails part way also
+   exits 1, see "Review fix pass".
+5. **Error-message flags.** Superseded 2026-11-22. `pstools::PrintSystemError`
+   now passes `FORMAT_MESSAGE_IGNORE_INSERTS` as `sub_140003FC0` does (F0b, S-L18),
+   so this is no longer a difference.
 6. **OS version gate.** The original's Windows XP or higher check is dropped as
    always true on supported systems.
 7. **Banner source.** The banner fields and version are fixed constants rather than
@@ -270,5 +273,123 @@ account-list parser.
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are grouped
-separately. No commit was made.
+Built from `sysinternals.sln`.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. A standard user reads the System
+and Application logs. The Security log needs an elevated run (the
+`SeSecurityPrivilege` the log's ACL asks for), and so does `-c` on any log. Every
+validation run in this note was unelevated.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows S-M8, S-M9, T-H2, C-H2, C-M2, C-L1, C-L2, S-L12, 1A-L24, B-L9, B-L3, B-L4,
+D-M14, S-L8, S-L18, B-M2, B-M5, T-H6, D-M9 and F0b-6 of the review.
+
+### What changed
+
+- **Record parsing (S-M8, B-H2, D-M14).** Every record now goes through
+  `ParseRecord` (`EventMessage.h`), which reads it through `common\ByteReader.h`.
+  The header is copied out, `Length` must hold the header and fit the batch, the
+  source and computer names and each of `NumStrings` strings must end inside the
+  record (`strnlen` to the record end), the SID must lie inside the record, pass
+  `IsValidSid` and fit `UserSidLength`, and the data must lie inside the record.
+  The rest of the tool reads a record only through the `RecordView` it returns.
+  Both headers carry the trust contract as a comment.
+- **Read buffer (C-L1, S-M8).** One `0x7FFFF` buffer, the most `ReadEventLog`
+  accepts, in place of `0x4000` grown to whatever the server asked for. About 40
+  reads instead of about 1,300 for a 41k-record log.
+- **Inserts (S-M9, S-L18).** The argument array always holds 99 slots. Slots past
+  the record's strings hold the literal text `%n`, so a template that asks for
+  more inserts than a record carries prints `%5` where the original reads stray
+  memory. Parameter messages are formatted with `FORMAT_MESSAGE_IGNORE_INSERTS`,
+  so a `%1` inside one stays text.
+- **Caches (C-H2, C-M2).** One `DumpCache` per dump keeps each source's message
+  modules and each SID's account, keyed by the SID bytes. `LookupAccountSid` is
+  called once into stack buffers, with the two-call path as the fallback for a
+  longer name.
+- **One write per record (C-L2).** `FormatRecord` builds the record's text and
+  `PrintRecord` writes it with one `fwrite`.
+- **Handles (B-L9, B-L3, B-L4).** The guards are `common\UniqueHandle.h` types
+  (move-only), with a local `CloseEventLog` trait. Registry keys open with
+  `RegOpenKeyExA` and `KEY_READ`. The names stay ANSI because the record names
+  come from `ReadEventLogA`.
+- **Switch values (1A-L24, B-M2).** `-n`, `-d`, `-h` and `-m` parse with
+  `std::from_chars`, and the span is clamped before the multiplication.
+  `sscanf_s` replaces `sscanf`, and the `RewsCrtDeprecated` opt-out is gone.
+- **Entry (B-M5).** `main` is `AnsiMain`, entered through `wmain` and
+  `rews::RunAnsiMain`. The `-p` password is wiped when the program ends.
+
+### Deliberate deviations
+
+1. **C0 controls (S-L8).** Source, computer, account and message text print a C0
+   control other than tab, CR and LF as `.`. The original writes them raw, checked
+   2026-11-22 on a seeded record: it printed `1B 5B 33 31 6D` and `07` straight to
+   the console, a terminal escape sequence taken from the log. Records without
+   such bytes print the same. The other half of S-L8, doubling embedded quotes in
+   `-s`, is not done: the original prints quotes as they are, and ordinary
+   records carry quotes, so doubling them would change `-s` output for normal
+   logs.
+2. **Malformed records (S-M8).** A record whose length cannot hold its header or
+   runs past the batch stops the dump. A record with a field outside it is
+   skipped. Both print `Error reading <log> event log on <computer>:` with the
+   system text for `ERROR_INVALID_DATA`, the original's own read-error form. The
+   original loops forever or crashes on such records. Real logs never hold one.
+3. **No clear after a failed read (S-L12, Q-M19).** `-c` clears the log only when
+   the read loop ended without an error, and the dump then exits 1. The original
+   clears whatever happened, which loses records nobody saw.
+4. **Spans before 1601 (1A-L24).** `-d`, `-h` or `-m` with a span reaching before
+   1601 keeps every record. The original's multiplication overflows and wraps the
+   cutoff into the future, so it showed no record at all (`-h 99999999999` printed
+   only the header in both before this pass).
+5. **Unrepresentable arguments (B-M5).** An argument the ANSI code page cannot hold
+   exactly is refused with one line on stderr and exit 1, where the CRT's best fit
+   used to map it to another character.
+
+### Exit codes (F0b-6)
+
+0 when every target was read, -1 on a usage error, 1 when the EULA is declined,
+when a dump failed (open, registry key, read error, malformed record), when an
+`@file` cannot be opened or holds no target, and when an argument cannot be
+represented. With several targets the shared iterator returns success only when
+every target succeeded, where the original returns success when any did (1B-L4,
+kept on purpose in `common\PsTools.h`). An unopenable `@file` exits 1 as in the
+original (S-L45, `f3651ac`), and an `@file` line longer than 259 characters is
+one target, not two.
+
+### Validation
+
+Synthetic records, written to the Application log under unregistered source names
+(no registration, nothing to remove, no log cleared): an information record with
+a SYSTEM SID, two strings and 40 data bytes, a warning with nothing optional, a
+success audit with CRLF and LF in its strings, and an error record with `%%1`
+in an insertion string, no parameter file, and ESC and BEL bytes.
+
+| Case | Original | Before | After |
+|------|----------|--------|-------|
+| full, `-s`, `-x`, `-s -x -t \t`, `-f w`, `-i`, `-e` over the first three | exit 0 | identical to the original | identical to the original |
+| `-?`, `-y`, `-t` without `-s` | exit -1 | identical | identical |
+| `NoSuchLogXYZ` | exit 2 | same text, exit 1 | same text, exit 1 |
+| `@missing.txt` | exit 1 | identical | identical |
+| the `%%1` record | heap corruption, exit `0xC0000374` | printed, controls raw | printed, controls as `.` |
+| `-h 99999999999` | header only | header only | the record |
+| real System and Application records, 1,500 over six forms | | identical | identical to the original and to before |
+
+`tests\PsLogListTests` (Debug and Release for both platforms, Asan, Analyze) has
+140 checks: hostile lengths, unterminated names and strings flush against a
+no-access page, SID and data fields outside the record or wrapping, 20,000 random
+mutations, and messages resolved from a message table built by `mc.exe` from
+`PsLogListTests.mc` through a throwaway HKCU key (too few inserts, `%99`, `%%101`
+to a parameter message holding `%1`, an unknown id, an unknown source), the
+record text in full, one-line and `-x` form, the C0 mask, one lookup per SID and
+per source, and the switch parsing. `integration.ps1` seeds the records above and
+compares the rebuild with the original byte for byte when `REWS_TARGETS` is set.
+The perf probe measured 2,000 System records at 133 us each through quietrun,
+872 ms before the caches and 168 ms after for the same run.

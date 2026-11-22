@@ -78,15 +78,28 @@ namespace psloglist
         return a;
     }
 
-    // Compute the -d / -h / -m cutoff FILETIME from "now", matching the parser.
-    [[nodiscard]] inline FILETIME ComputeCutoff(long long ticksBack, bool truncateToMidnight)
+    // Parse a switch value the caller already checked is all digits. from_chars
+    // reports a value past the type instead of the undefined result atoi gives, and
+    // such a value becomes the largest one (1A-L24).
+    [[nodiscard]] inline unsigned long long ParseCount(const char* s)
+    {
+        unsigned long long value = 0;
+        const auto [end, ec] = std::from_chars(s, s + std::strlen(s), value);
+        return ec == std::errc::result_out_of_range ? ULLONG_MAX : value;
+    }
+
+    // Compute the -d / -h / -m cutoff FILETIME from "now", matching the parser. A
+    // span reaching back past 1601 is clamped there, so every record passes, where
+    // the multiplication used to overflow and wrap the cutoff into the future.
+    [[nodiscard]] inline FILETIME ComputeCutoff(unsigned long long count, unsigned long long ticksPerUnit,
+                                                bool truncateToMidnight)
     {
         FILETIME now = {};
         ::GetSystemTimeAsFileTime(&now);
         FILETIME local = {};
         ::FileTimeToLocalFileTime(&now, &local);
         unsigned long long value = (static_cast<unsigned long long>(local.dwHighDateTime) << 32) | local.dwLowDateTime;
-        value -= static_cast<unsigned long long>(ticksBack);
+        value -= count > value / ticksPerUnit ? value : count * ticksPerUnit;
         FILETIME cutoff = {};
         cutoff.dwLowDateTime = static_cast<DWORD>(value);
         cutoff.dwHighDateTime = static_cast<DWORD>(value >> 32);
@@ -109,7 +122,7 @@ namespace psloglist
         int month = 0;
         int day = 0;
         int year = 0;
-        if (std::sscanf(text, "%d/%d/%d", &month, &day, &year) != 3)
+        if (::sscanf_s(text, "%d/%d/%d", &month, &day, &year) != 3)
         {
             return false;
         }
@@ -192,7 +205,7 @@ namespace psloglist
                         {
                             return false;
                         }
-                        o.maxRecords = std::atoi(argv[i + 1]);
+                        o.maxRecords = static_cast<int>(std::min<unsigned long long>(ParseCount(argv[i + 1]), INT_MAX));
                         ++i;
                         consumedNext = true;
                         break;
@@ -201,7 +214,7 @@ namespace psloglist
                         {
                             return false;
                         }
-                        o.cutoff = ComputeCutoff(kTicksPerDay * std::atoi(argv[i + 1]), true);
+                        o.cutoff = ComputeCutoff(ParseCount(argv[i + 1]), kTicksPerDay, true);
                         o.cutoffSet = true;
                         ++i;
                         consumedNext = true;
@@ -211,7 +224,7 @@ namespace psloglist
                         {
                             return false;
                         }
-                        o.cutoff = ComputeCutoff(kTicksPerHour * std::atoi(argv[i + 1]), false);
+                        o.cutoff = ComputeCutoff(ParseCount(argv[i + 1]), kTicksPerHour, false);
                         o.cutoffSet = true;
                         ++i;
                         consumedNext = true;
@@ -221,7 +234,7 @@ namespace psloglist
                         {
                             return false;
                         }
-                        o.cutoff = ComputeCutoff(kTicksPerMinute * std::atoi(argv[i + 1]), false);
+                        o.cutoff = ComputeCutoff(ParseCount(argv[i + 1]), kTicksPerMinute, false);
                         o.cutoffSet = true;
                         ++i;
                         consumedNext = true;

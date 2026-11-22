@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PsLogListTests: the record parser, message formatting and command-line parsing
+  of src\PsLogList, compiled from the tool's headers unchanged. PsLogListTests.mc
+  is the message table the formatting tests resolve against.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Asan|x64"><Configuration>Asan</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Analyze|x64"><Configuration>Analyze</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{6E0B5C7A-2F41-4D8B-9A63-1C5E8F2D7B40}</ProjectGuid>
+    <RootNamespace>PsLogListTests</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- The tool's own defines, so its headers compile as they do in the tool. -->
+      <PreprocessorDefinitions>STRICT;_CONSOLE;WIN32_LEAN_AND_MEAN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>advapi32.lib;netapi32.lib;mpr.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="PsLogListTests.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- mc.exe turns the .mc into a message table resource, the same way a message DLL is made. -->
+    <CustomBuild Include="PsLogListTests.mc">
+      <Command>mc.exe -h "$(IntDir)." -r "$(IntDir)." "%(FullPath)"</Command>
+      <Outputs>$(IntDir)PsLogListTests.rc;$(IntDir)MSG00409.bin</Outputs>
+      <Message>mc %(Filename)%(Extension)</Message>
+    </CustomBuild>
+    <ResourceCompile Include="$(IntDir)PsLogListTests.rc" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

@@ -1,6 +1,11 @@
 // PsLogList event-log reading engine: the source and record-selection filters, the
 // log clear, and the per-computer read loop (mirrors sub_140004D30). See
 // analysis/PsLogList.md for the sub_ map.
+//
+// Trust contract (D-M14). Every batch ReadEventLog returns may come from a remote
+// server, so the byte count, the size it asks for, and every record length are
+// untrusted. The walk reads a record only after ParseRecord (EventMessage.h) has
+// checked it against the batch.
 #pragma once
 
 #include "EventMessage.h"
@@ -57,11 +62,11 @@ namespace psloglist
         return negate ? !matched : matched;
     }
 
-    [[nodiscard]] inline bool PassesFilters(const EVENTLOGRECORD* rec, const Options& o)
+    [[nodiscard]] inline bool PassesFilters(const RecordView& rec, const Options& o)
     {
         if (o.afterSet || o.beforeSet || o.cutoffSet)
         {
-            const FILETIME recordTime = RecordLocalFileTime(rec->TimeGenerated);
+            const FILETIME recordTime = RecordLocalFileTime(rec.header.TimeGenerated);
             if (o.afterSet && ::CompareFileTime(&recordTime, &o.after) < 0)
             {
                 return false;
@@ -78,14 +83,14 @@ namespace psloglist
 
         if (!o.typeFilter.empty())
         {
-            const char first = TypeString(rec->EventType)[0];
+            const char first = TypeString(rec.header.EventType)[0];
             if (o.typeFilter.find(first) == std::string::npos)
             {
                 return false;
             }
         }
 
-        const int id = static_cast<int>(rec->EventID & 0xFFFF);
+        const int id = static_cast<int>(rec.header.EventID & 0xFFFF);
         if (!o.includeIds.empty())
         {
             if (std::find(o.includeIds.begin(), o.includeIds.end(), id) == o.includeIds.end())
@@ -101,7 +106,7 @@ namespace psloglist
             }
         }
 
-        return SourceMatches(RecordSource(rec), o);
+        return SourceMatches(rec.source, o);
     }
 
     // Mirrors sub_140006300. The project never clears a log during validation.
@@ -115,6 +120,13 @@ namespace psloglist
         {
             std::fprintf(stderr, "Error clearing %s event log on %s.\n", logName.c_str(), machine);
         }
+    }
+
+    inline void PrintReadError(const Options& o, const char* machine, DWORD error)
+    {
+        std::fflush(stdout);
+        std::fprintf(stderr, "Error reading %s event log on %s:\n", o.logName.c_str(), machine);
+        pstools::PrintSystemError(error);
     }
 
     [[nodiscard]] inline bool DumpEventLog(const char* machine, const Options& o)
@@ -142,7 +154,7 @@ namespace psloglist
             leafLog = leafLog.substr(slash + 1);
         }
         const EventLogGuard eventLog(::OpenEventLogW(wideMachine.c_str(), Widen(leafLog).c_str()));
-        if (eventLog.Get() == nullptr)
+        if (!eventLog)
         {
             std::fprintf(stderr, "Could not open %s event log on %s:\n", o.logName.c_str(), machine);
             pstools::PrintSystemError(::GetLastError());
@@ -155,14 +167,14 @@ namespace psloglist
 
         RegKeyGuard connectedRoot;
         HKEY root = HKEY_LOCAL_MACHINE;
-        if (remote && ::RegConnectRegistryA(machine, HKEY_LOCAL_MACHINE, connectedRoot.Receive()) == ERROR_SUCCESS)
+        if (remote && ::RegConnectRegistryA(machine, HKEY_LOCAL_MACHINE, connectedRoot.put()) == ERROR_SUCCESS)
         {
-            root = connectedRoot.Get();
+            root = connectedRoot.get();
         }
 
         const std::string subKey = "System\\CurrentControlSet\\Services\\EventLog\\" + o.logName;
         RegKeyGuard logKey;
-        const LSTATUS openStatus = ::RegOpenKeyA(root, subKey.c_str(), logKey.Receive());
+        const LSTATUS openStatus = ::RegOpenKeyExA(root, subKey.c_str(), 0, KEY_READ, logKey.put());
         if (openStatus != ERROR_SUCCESS)
         {
             std::fprintf(stderr, "Could not open the specified event log Registry key on %s:\n", machine);
@@ -177,34 +189,32 @@ namespace psloglist
         // The fallback key is the PrimaryModule subkey when the log declares one,
         // otherwise the log key itself, matching sub_140004D30.
         RegKeyGuard primaryKey;
-        HKEY fallbackKey = logKey.Get();
-        const std::string primary = ReadRegString(logKey.Get(), "PrimaryModule");
-        if (!primary.empty() && ::RegOpenKeyA(logKey.Get(), primary.c_str(), primaryKey.Receive()) == ERROR_SUCCESS)
+        HKEY fallbackKey = logKey.get();
+        const std::string primary = ReadRegString(logKey.get(), "PrimaryModule");
+        if (!primary.empty() &&
+            ::RegOpenKeyExA(logKey.get(), primary.c_str(), 0, KEY_READ, primaryKey.put()) == ERROR_SUCCESS)
         {
-            fallbackKey = primaryKey.Get();
+            fallbackKey = primaryKey.get();
         }
 
-        DWORD bufferSize = kInitialReadBuffer;
-        std::vector<BYTE> buffer(bufferSize);
+        std::vector<BYTE> buffer(kReadBuffer);
         const DWORD readFlags =
             EVENTLOG_SEQUENTIAL_READ | (o.oldestFirst ? EVENTLOG_FORWARDS_READ : EVENTLOG_BACKWARDS_READ);
         DWORD lastRecord = o.oldestFirst ? 0u : 0xFFFFFFFFu;
         int printed = 0;
         bool stop = false;
+        bool readFailed = false;
+        DumpCache cache;
 
         while (!stop)
         {
             DWORD read = 0;
             DWORD needed = 0;
-            if (!::ReadEventLogA(eventLog.Get(), readFlags, 0, buffer.data(), bufferSize, &read, &needed))
+            if (!::ReadEventLogA(eventLog.get(), readFlags, 0, buffer.data(), kReadBuffer, &read, &needed))
             {
+                // The buffer is already the largest ReadEventLog takes, so a request
+                // for more is an error, not a reason to allocate what the server asks.
                 const DWORD error = ::GetLastError();
-                if (error == ERROR_INSUFFICIENT_BUFFER)
-                {
-                    bufferSize = needed;
-                    buffer.resize(bufferSize);
-                    continue;
-                }
                 if (error == ERROR_HANDLE_EOF)
                 {
                     if (printed == 0)
@@ -213,8 +223,8 @@ namespace psloglist
                     }
                     break;
                 }
-                std::fprintf(stderr, "Error reading %s event log on %s:\n", o.logName.c_str(), machine);
-                pstools::PrintSystemError(error);
+                PrintReadError(o, machine, error);
+                readFailed = true;
                 break;
             }
             if (read == 0)
@@ -222,11 +232,21 @@ namespace psloglist
                 break;
             }
 
-            DWORD offset = 0;
-            while (offset < read)
+            const rews::ByteReader batch(buffer.data(), std::min<size_t>(read, buffer.size()));
+            size_t offset = 0;
+            while (offset < batch.Size())
             {
-                auto* rec = reinterpret_cast<EVENTLOGRECORD*>(buffer.data() + offset);
-                const DWORD recordNumber = rec->RecordNumber;
+                RecordView rec;
+                const RecordStatus status = ParseRecord(batch, offset, rec);
+                if (status == RecordStatus::BadLength)
+                {
+                    // Without a sound length the next record cannot be found.
+                    PrintReadError(o, machine, ERROR_INVALID_DATA);
+                    readFailed = true;
+                    stop = true;
+                    break;
+                }
+                const DWORD recordNumber = rec.header.RecordNumber;
                 if (o.oldestFirst)
                 {
                     if (recordNumber < lastRecord)
@@ -242,9 +262,14 @@ namespace psloglist
                 }
                 lastRecord = recordNumber;
 
-                if (PassesFilters(rec, o))
+                if (status == RecordStatus::Malformed)
                 {
-                    PrintRecord(rec, o, machine, logKey.Get(), fallbackKey);
+                    PrintReadError(o, machine, ERROR_INVALID_DATA);
+                    readFailed = true;
+                }
+                else if (PassesFilters(rec, o))
+                {
+                    PrintRecord(cache, rec, o, machine, logKey.get(), fallbackKey);
                     ++printed;
                     if (o.maxRecords == printed)
                     {
@@ -252,18 +277,20 @@ namespace psloglist
                         break;
                     }
                 }
-                offset += rec->Length;
+                offset += rec.header.Length;
             }
         }
 
-        if (o.clear)
+        // Clear only a log whose every record was read and shown. A read that failed
+        // part way left records unseen, and clearing them would lose them (S-L12).
+        if (o.clear && !readFailed)
         {
-            ClearLog(eventLog.Get(), machine, o.logName);
+            ClearLog(eventLog.get(), machine, o.logName);
         }
         if (connected)
         {
             pstools::RemoteDisconnect(machine);
         }
-        return true;
+        return !readFailed;
     }
 } // namespace psloglist

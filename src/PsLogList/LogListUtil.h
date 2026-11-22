@@ -3,97 +3,64 @@
 // generic string helpers. See analysis/PsLogList.md for the sub_ map.
 #pragma once
 
+#include "../common/ByteReader.h"
 #include "../common/PsTools.h"
+#include "../common/UniqueHandle.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace psloglist
 {
-    constexpr DWORD kInitialReadBuffer = 0x4000;
+    // ReadEventLog takes at most 0x7FFFF bytes per call. Reading that much at once
+    // costs about 40 reads (RPCs when remote) for a 41k-record log where the
+    // original's 0x4000 took about 1,300 (C-L1). A server that claims a record
+    // needs more is not believed (S-M8).
+    constexpr DWORD kReadBuffer = 0x7FFFF;
     constexpr int kMaxIdList = 10;       // -i / -e accept up to ten ids
     constexpr DWORD kFormatBuffer = 260; // GetDateFormat / GetTimeFormat buffer
     constexpr int kHexBytesPerLine = 16; // -x data dump width
+    constexpr size_t kMaxInserts = 99;   // FormatMessage inserts run from %1 to %99
+    constexpr DWORD kAccountBuffer = 257; // UNLEN + 1, one LookupAccountSid call fits a normal name
 
     // Seconds between the 1601 FILETIME epoch and the 1970 Unix epoch, and the
     // 100ns ticks per second, used to turn an event record's time_t into a FILETIME.
     constexpr unsigned long long kUnixEpochInFiletimeSeconds = 11644473600ULL;
     constexpr unsigned long long kTicksPerSecond = 10000000ULL;
-    constexpr long long kTicksPerDay = 864000000000LL;
-    constexpr long long kTicksPerHour = 36000000000LL;
-    constexpr long long kTicksPerMinute = 600000000LL;
+    constexpr unsigned long long kTicksPerDay = 864000000000ULL;
+    constexpr unsigned long long kTicksPerHour = 36000000000ULL;
+    constexpr unsigned long long kTicksPerMinute = 600000000ULL;
 
-    class EventLogGuard
+    struct EventLogTraits
     {
-      public:
-        explicit EventLogGuard(HANDLE h)
-            : handle_(h)
+        using Handle = HANDLE;
+        [[nodiscard]] static Handle Empty() noexcept
         {
+            return nullptr;
         }
-
-        ~EventLogGuard()
+        static void Close(Handle h) noexcept
         {
-            if (handle_ != nullptr)
-            {
-                ::CloseEventLog(handle_);
-            }
+            ::CloseEventLog(h);
         }
-
-        EventLogGuard(const EventLogGuard&) = delete;
-        EventLogGuard& operator=(const EventLogGuard&) = delete;
-
-        [[nodiscard]] HANDLE Get() const
-        {
-            return handle_;
-        }
-
-      private:
-        HANDLE handle_ = nullptr;
     };
 
-    class RegKeyGuard
-    {
-      public:
-        RegKeyGuard() = default;
-
-        explicit RegKeyGuard(HKEY k)
-            : key_(k)
-        {
-        }
-
-        ~RegKeyGuard()
-        {
-            if (key_ != nullptr)
-            {
-                ::RegCloseKey(key_);
-            }
-        }
-
-        RegKeyGuard(const RegKeyGuard&) = delete;
-        RegKeyGuard& operator=(const RegKeyGuard&) = delete;
-
-        [[nodiscard]] HKEY Get() const
-        {
-            return key_;
-        }
-
-        [[nodiscard]] PHKEY Receive()
-        {
-            return &key_;
-        }
-
-      private:
-        HKEY key_ = nullptr;
-    };
+    using EventLogGuard = rews::UniqueResource<EventLogTraits>;
+    using RegKeyGuard = rews::UniqueHKey;
 
     struct Options
     {
