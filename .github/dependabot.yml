@@ -1,0 +1,8 @@
+# The pinned GitHub Actions are this repo's only dependency feed (O-L9).
+# Dependabot bumps the commit SHA and the version comment beside it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
