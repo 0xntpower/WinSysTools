@@ -163,8 +163,10 @@ defaults recovered:
 ## Export and command line
 Formats and the save-dialog filter order from STRINGTABLE 501..507 -- Text, Tab delimited,
 Tabular, HTML Horizontal, HTML Vertical, XML, Comma delimited. The save title is
-`Select a filename to save` and the report title is `File Types List`. Output is written in
-the system ANSI code page with CRLF line endings and no header line by default.
+`Select a filename to save` and the report title is `File Types List`, for the actions
+pane too. (Superseded 2026-11-22: only the comma format is in the system ANSI code page.
+Every other format is UTF-16LE with a BOM, see the 2026-11-22 section.) CRLF line endings
+and no header line by default.
 
 CLI save-and-quit switches -- `/stext`, `/stab`, `/scomma`, `/stabular`, `/shtml`,
 `/sverhtml`, `/sxml`, each followed by a filename (an empty name writes to stdout). `/sort`
@@ -173,7 +175,9 @@ saves unsorted. `/SelectedExt <ext>` selects the extension in the upper pane, an
 with an `/s*` switch it exports the actions of that extension. `/savelangfile` writes the
 translation template. Option switches `/DontLoadIcons`, `/MarkDisabledActions`,
 `/AutoDesktopRefresh`, `/ShowURLProtocols`, `/ExtractResourceCaption`,
-`/ShowApplicationsTypes` each take `0` or `1`.
+`/ShowApplicationsTypes` each take `0` or `1` in the original. The rebuild parses only
+`/ShowURLProtocols` and `/ShowApplicationsTypes`. The other four switches are not parsed,
+and those options come from `FileTypesMan.cfg` only (D-M8).
 
 ## Menus, toolbar, dialogs
 Main menu 102 with File, Edit, View, Actions, Options and Help. Context menus 104 (types)
@@ -209,9 +213,15 @@ The original and the rebuild were run with `/scomma` and the outputs compared ro
   byte-identical, including the multi-verb `.reg` type (edit, open with the `Mer&ge` caption,
   preview and print) with matching commands, process filenames, registry keys and owners.
 
-The GUI was launched and the top strip captured to `analysis/FileTypesMan-gui.png`. The
-toolbar renders its icons rather than a dark box, the menu and both panes are in place, and
-the upper pane shows the recovered columns in the recovered order.
+The GUI was launched and its top strip checked. The toolbar renders its icons rather than a
+dark box, the menu and both panes are in place, and the upper pane shows the recovered columns
+in the recovered order. Measured 2026-11-22 on a private desktop of the elevated batch runner,
+both started with `/nosaveload` and read 20 seconds later: the frame is 640 x 480 and the
+splitter bar 4 pixels in both. The rebuild's panes are 121 and 247 pixels tall with 1209 rows
+in the upper one. The original's upper pane was 0 pixels tall and the lower 364, with 1177 or
+1178 rows in the upper one over three runs. The build from before this pass measured the same
+as the rebuild, so this is not new. Whether the original was still loading at 20 seconds, and
+where it puts the bar without `/nosaveload`, is open.
 
 ## Deviations
 - The config store is `FileTypesMan.cfg` rather than a `HKCU\Software\NirSoft` key. v2.01
@@ -219,9 +229,10 @@ the upper pane shows the recovered columns in the recovered order.
   above.
 - The MIME Type column keeps full values where the original truncates at 63 characters.
 - The list panes are owner-data where the original inserts items. The display is identical.
-- The build uses the v145 toolset (`14.51.36231`) because the v143 default toolset on this
-  machine no longer has ATL installed. The project keeps `v143` like its siblings and builds
-  with `/p:PlatformToolset=v145`.
+- (Superseded 2026-11-22: the project builds with v143 from VS 2022 Community, which has ATL.
+  See the toolset line in README.md.) The build uses the v145 toolset (`14.51.36231`) because
+  the v143 default toolset on this machine no longer has ATL installed. The project keeps
+  `v143` like its siblings and builds with `/p:PlatformToolset=v145`.
 - Writes implemented -- New File Extension, Delete Selected Extensions, Delete Selected
   Actions and the RegEdit jumps. The Edit File Type and Edit Action write dialogs, Replace
   File Type, the Send Report over sockets to extension.nirsoft.net, Run As TrustedInstaller
@@ -276,3 +287,95 @@ Re-validation after the split:
   holds after the split. The band renders its 8 icons rather than a dark box. An elevated
   helper routed the capture, since a medium integrity session cannot PrintWindow an elevated
   window.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML credit line with a link to this
+repository. That is the one intended byte difference in the HTML reports. The settings stay
+in `FileTypesMan.cfg`, no registry key is involved.
+
+## Review fix pass (2026-11-22)
+
+Rows N-M3, N-L6, A-M1, S-L24, S-M4, S-M16, O-H3, D-M8, D-M4, B-L5, Q-M18, 1A-L4, S-M7, S-L9,
+T-H5, B-M3, B-L12, A-H1, Q-M13, D-H1 and D-M11 of the review.
+
+What the original writes, captured 2026-11-22 from an elevated batch on a private desktop,
+every format for the types list and for the actions of `.txt` and of a synthetic `.rewsg5`
+seeded under `HKCU\Software\Classes` and removed afterwards:
+
+- The comma format is in the ANSI code page with no BOM. Every other format is UTF-16LE with
+  a BOM. The rebuild wrote them all in ANSI.
+- Text: a 50-character `=` rule, each field as the title padded to 18 then `: ` and the value,
+  the rule again and a blank line. Tab: every field followed by a tab, the last one too.
+- HTML: the HTML 3.2 template with `<th>` header lines, `<td bgcolor=#FFFFFF nowrap>` cells,
+  the `nbsp` entity for an empty cell, `&`, `<`, `>` and `"` escaped, `</table>` and `</body></html>`
+  at the end. The vertical form opens one `<table border="1" cellpadding="5">` per record and
+  closes it with `</table><p>`. XML: `<?xml version="1.0" ?>`, no indentation, the elements
+  named after the lowercased titles with spaces as `_`.
+- Both panes are titled `File Types List`, the actions report too, and the XML root of both is
+  `file_types_list`.
+- Tabular: fixed column widths per column (20 characters plus one space for every types
+  column, others for some action columns), not recovered in this pass.
+- A fullwidth `＜x-inj＞` in a value stays fullwidth in the UTF-16 formats. Only the comma
+  format, which has no markup, turns it into `<x-inj>` through best fit.
+- The splitter bar between the panes is 4 pixels.
+
+Code:
+- **Exports (S-M16, T-H5, Q-M13, S-L10).** `Export.cpp` writes the layouts above, the markup
+  formats in UTF-16LE with a BOM, so no best-fit step can turn a fullwidth character into
+  markup after escaping. HTML and XML escaping go through `rews::EscapeHtml` and
+  `rews::EscapeXml` with the original's set, and XML drops C0 controls other than tab, CR and
+  LF. Every write goes through `rews::WriteAll` and reports failure. Tabular keeps the
+  rebuild's own widths in the new encoding.
+- **Writes (A-M1, S-L24).** `DeleteExtensionKey`, `CreateExtensionKey` and `DeleteActionKey`
+  in `FileTypeEnumerator.cpp` return the registry error, refuse anything that is not a `.ext`
+  key or an action subkey, and the frame shows the first failure with its system message.
+  After a delete or a new extension only the touched records are re-read (N-M3).
+- **Scan (Q-M18, N-M3).** Refresh runs on a `std::jthread` and hands its records back with
+  `rews::PostOwned`. Version info is read once per resolved file per scan, URL protocol keys
+  are read only when they are shown, and sorting formats each row's key once.
+- **Registry reads (N-L6).** `RegKey::queryString` reads into a 256-character stack buffer
+  first and takes the sized read only for a longer value or an odd byte count, and
+  `hasValue` asks for the type only. The tool keeps its own `RegKey`: the shared one reads
+  every string twice (request filed).
+- **Other.** RegEdit starts by its full Windows-folder path (S-M4). The splitter has
+  `SPLIT_FIXEDBARSIZE` and a 4-pixel bar (O-H3). The `GetVersionExW` Vista check is gone,
+  UserChoice is always read, and the SID-name cache is per thread now that the scan has its
+  own (B-L5). `InitCommonControls` removed. Clipboard through `rews::CopyTextToClipboard`
+  (1A-L4), the temp HTML report through `rews::CreateTempReport(L"ftm")` (S-M7), every
+  `wsprintfW` through `rews::FormatW` or a bounded `swprintf_s` (B-M3), a Find dialog that
+  fails to open is deleted (B-L12). The INI helpers read and write through `cfgini` (A-H1), the
+  blobs keep their local writer with no trailing space. No CSV formula option (S-L9, lead decision).
+
+Deliberate deviation (2026-11-22, S-L24): a failed delete or create shows "Cannot <action>
+<name>." with the system message. The original reports nothing.
+
+Fidelity restored (2026-11-22): the encodings, the Text, Tab, HTML and XML layouts and the
+actions report title now match the original. Before this pass only the comma format had been
+compared.
+
+Not fixed, recorded. The whole types export of 2026-11-22 against the original's, row by row
+(same 1209 rows, same order for every row with an extension), differs in 72 rows, all of them
+the same in the build from before this pass:
+- 42 rows with no extension (the Applications and perceived types) are the same set in
+  another order. They tie on the empty sort text, and the original breaks the tie its own way.
+- 8 rows: the original leaves a MIME type longer than its 63-character field empty (`.docx`,
+  `.dotx`, `.potx` and others, 65 to 73 characters), the rebuild shows it.
+- 22 rows: the original leaves the four Product columns empty where the rebuild fills them
+  from the handler's version info (`.7z`, `.bz2`, `.cpio` and other `zipfldr.dll` types).
+- The Tabular column widths (needs the original's width table), and the pane heights and row
+  count of the original's GUI under the Validation section.
+
+Validation (all through quietrun or the elevated batch runner on a private desktop, no
+dialog, no timeout):
+- `tests\FileTypesManTests`: Debug, Release and Asan x64 pass, Analyze builds. `RegKey`
+  against the old two-call read on 10 kinds of value (long, odd-length, unterminated,
+  embedded NUL, expand, DWORD, default, empty) in a test key, the three writes on a test key
+  under `HKCU\Software` including their error codes, the layouts above, the hostile sentinels
+  (no raw markup, strict XML, the fullwidth sentinel intact), and failed writes.
+- `tests\FileTypesManTests\integration.ps1 -Elevated` with REWS_TARGETS: the `.txt` and
+  `.rewsg5` action exports and the `.rewsg5` types row are the same as the original's in the
+  text, tab, HTML, vertical HTML, XML and comma formats, link aside. The GUI's splitter bar is
+  4 pixels on both, and the rebuild's worker scan fills 1209 rows.
+- The comma export of the whole list is line for line the same as the pre-change build's,
+  the seeded row's time aside.

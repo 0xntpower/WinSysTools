@@ -1,39 +1,48 @@
-// Export.cpp -- report builders for the seven save formats. FileTypesMan is a Unicode
-// app that writes its exports in the system ANSI code page, so the output is encoded
-// with CP_ACP and CRLF line endings for byte fidelity with the original.
+// Export.cpp -- report builders for the seven save formats, in the layout and the
+// encoding the original writes (captured from FileTypesMan v2.01 on 2026-11-22):
+//
+//   Comma     the system ANSI code page, no BOM, CRLF, quoted only when needed
+//   all other formats UTF-16LE with a BOM, CRLF
+//   Text      a 50-'=' rule, each field "<title padded to 18>: <value>", the rule
+//             again and a blank line per record
+//   Tab       every field followed by a tab, the last one too
+//   HTML      the HTML 3.2 template with bgcolor=#FFFFFF cells, the nbsp entity
+//             for an empty cell, & < > " escaped
+//   XML       <?xml version="1.0" ?>, the root from the title, one element per
+//             field named after its lowercased title with spaces as '_'
+//
+// Both panes export with the title "File Types List", as in the original. The
+// credit line links to this repository instead of nirsoft.net (analysis note).
+// Tabular keeps the rebuild's own column widths: the original uses fixed widths
+// per column that are not recovered yet (analysis note).
+//
+// The markup formats used to be narrowed to the ANSI code page after escaping, so
+// best-fit mapping could turn a fullwidth '<' into a real one (S-M16). The
+// original writes them in UTF-16, which has no such step, and so does the rebuild now.
 #include "Export.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 #include <windows.h>
 #include <algorithm>
-#include <fstream>
 
 namespace
 {
-    std::wstring htmlEscape(const std::wstring& s)
+    constexpr size_t kTextTitleWidth = 18;
+    constexpr size_t kTextRule = 50;
+    const wchar_t* kHomePage = L"https://github.com/0xntpower/WinSysTools";
+
+    std::wstring htmlCell(const std::wstring& s)
     {
-        std::wstring out;
-        out.reserve(s.size());
-        for (wchar_t c : s)
-        {
-            switch (c)
-            {
-            case L'&':
-                out += L"&amp;";
-                break;
-            case L'<':
-                out += L"&lt;";
-                break;
-            case L'>':
-                out += L"&gt;";
-                break;
-            case L'"':
-                out += L"&quot;";
-                break;
-            default:
-                out += c;
-                break;
-            }
-        }
-        return out;
+        std::wstring e = rews::EscapeHtml(s, rews::Quotes::Escape);
+        return e.empty() ? std::wstring(L"&nbsp;") : e;
+    }
+
+    // XML 1.0 has no form for C0 controls other than tab, CR and LF, so they are
+    // dropped and the file stays well-formed (S-L10).
+    std::wstring xmlText(const std::wstring& s)
+    {
+        return rews::EscapeXml(s, rews::Quotes::Escape, rews::Controls::DropC0);
     }
 
     // The XML element names are the lowercased title with spaces turned into
@@ -46,51 +55,32 @@ namespace
         return t;
     }
 
-    // Quote a CSV field when it carries a comma, quote or newline (doubling quotes).
-    std::wstring csvField(const std::wstring& s)
-    {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos)
-        {
-            return s;
-        }
-        std::wstring out = L"\"";
-        for (wchar_t c : s)
-        {
-            if (c == L'"')
-            {
-                out += L'"';
-            }
-            out += c;
-        }
-        out += L'"';
-        return out;
-    }
-
     std::string toAnsi(const std::wstring& w)
     {
-        if (w.empty())
-        {
-            return {};
-        }
-        int n = ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
-        return out;
+        return rews::ToAnsi(w, CP_ACP, rews::AnsiMapping::BestFit);
     }
 
     void htmlHeader(std::wstring& out, const wchar_t* title)
     {
-        out += L"<html>\r\n<head>\r\n<title>";
+        out += L"<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\r\n<html><head><title>";
         out += title;
-        out += L"</title>\r\n</head>\r\n<body>\r\n<h2>";
+        out += L"</title></head>\r\n<body>\r\n <h3>";
         out += title;
-        out += L"</h2>\r\n";
+        out += L"</h3>\r\n<br><h4>Created by using <a href=\"";
+        out += kHomePage;
+        out += L"\" target=\"newwin\">FileTypesMan</a></h4><p>";
     }
-    void htmlFooter(std::wstring& out)
+
+    // The bytes a format is written as.
+    std::string encode(const std::wstring& report, ExportFormat format)
     {
-        out += L"<p><br><h4>Created by using "
-               L"<a href=\"https://github.com/0xntpower/WinSysTools\" target=\"newwin\">FileTypesMan</a></h4>\r\n";
-        out += L"</body>\r\n</html>\r\n";
+        if (format == ExportFormat::Comma)
+        {
+            return toAnsi(report);
+        }
+        std::string out = "\xFF\xFE";
+        out.append(reinterpret_cast<const char*>(report.data()), report.size() * sizeof(wchar_t));
+        return out;
     }
 } // namespace
 
@@ -111,23 +101,17 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     {
     case ExportFormat::Text:
     {
-        // Each record framed by a separator line, titles left-padded to the widest.
-        const std::wstring sep(60, L'=');
-        size_t titleW = 0;
-        for (int c : cols)
-        {
-            titleW = std::max(titleW, title(c).size());
-        }
+        const std::wstring rule(kTextRule, L'=');
         for (int r = 0; r < req.rowCount; ++r)
         {
-            out += sep + L"\r\n";
+            out += rule + L"\r\n";
             for (int c : cols)
             {
                 std::wstring t = title(c);
-                t.resize(std::max(t.size(), titleW), L' ');
+                t.resize(std::max(t.size(), kTextTitleWidth), L' ');
                 out += t + L": " + cell(r, c) + L"\r\n";
             }
-            out += L"\r\n";
+            out += rule + L"\r\n\r\n";
         }
         break;
     }
@@ -135,17 +119,17 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     {
         if (req.headerLine)
         {
-            for (size_t i = 0; i < cols.size(); ++i)
+            for (int c : cols)
             {
-                out += (i ? L"\t" : L"") + title(cols[i]);
+                out += title(c) + L"\t";
             }
             out += L"\r\n";
         }
         for (int r = 0; r < req.rowCount; ++r)
         {
-            for (size_t i = 0; i < cols.size(); ++i)
+            for (int c : cols)
             {
-                out += (i ? L"\t" : L"") + cell(r, cols[i]);
+                out += cell(r, c) + L"\t";
             }
             out += L"\r\n";
         }
@@ -157,7 +141,7 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
         {
             for (size_t i = 0; i < cols.size(); ++i)
             {
-                out += (i ? L"," : L"") + csvField(title(cols[i]));
+                out += (i ? L"," : L"") + rews::CsvField(title(cols[i]));
             }
             out += L"\r\n";
         }
@@ -165,7 +149,7 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
         {
             for (size_t i = 0; i < cols.size(); ++i)
             {
-                out += (i ? L"," : L"") + csvField(cell(r, cols[i]));
+                out += (i ? L"," : L"") + rews::CsvField(cell(r, cols[i]));
             }
             out += L"\r\n";
         }
@@ -195,23 +179,21 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     case ExportFormat::HtmlHorizontal:
     {
         htmlHeader(out, req.reportTitle);
-        out += L"<table border=\"1\" cellpadding=\"5\"><tr bgcolor=\"#cccccc\">";
+        out += L"<table border=\"1\" cellpadding=\"5\"><tr bgcolor=\"E0E0E0\">\r\n";
         for (int c : cols)
         {
-            out += L"<td><b>" + htmlEscape(title(c)) + L"</b></td>";
+            out += L"<th>" + title(c) + L"\r\n";
         }
-        out += L"</tr>\r\n";
         for (int r = 0; r < req.rowCount; ++r)
         {
             out += L"<tr>";
             for (int c : cols)
             {
-                out += L"<td nowrap>" + htmlEscape(cell(r, c)) + L"&nbsp;</td>";
+                out += L"<td bgcolor=#FFFFFF nowrap>" + htmlCell(cell(r, c));
             }
-            out += L"</tr>\r\n";
+            out += L"\r\n";
         }
-        out += L"</table>\r\n";
-        htmlFooter(out);
+        out += L"</table>\r\n\r\n</body></html>";
         break;
     }
     case ExportFormat::HtmlVertical:
@@ -222,27 +204,27 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
             out += L"<table border=\"1\" cellpadding=\"5\">\r\n";
             for (int c : cols)
             {
-                out += L"<tr><td bgcolor=\"#cccccc\" nowrap><b>" + htmlEscape(title(c)) + L"</b></td><td nowrap>" +
-                       htmlEscape(cell(r, c)) + L"&nbsp;</td></tr>\r\n";
+                out += L"<tr><td bgcolor=\"E0E0E0\" nowrap><b>" + title(c) + L"</b><td bgcolor=#FFFFFF nowrap>" +
+                       htmlCell(cell(r, c)) + L"\r\n";
             }
-            out += L"</table><br>\r\n";
+            out += L"</table><p>\r\n";
         }
-        htmlFooter(out);
+        out += L"\r\n</body></html>";
         break;
     }
     case ExportFormat::Xml:
     {
-        std::wstring root = xmlTag(req.reportTitle);
-        out += L"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<" + root + L">\r\n";
+        const std::wstring root = xmlTag(req.reportTitle);
+        out += L"<?xml version=\"1.0\" ?>\r\n<" + root + L">\r\n";
         for (int r = 0; r < req.rowCount; ++r)
         {
-            out += L"\t<item>\r\n";
+            out += L"<item>\r\n";
             for (int c : cols)
             {
-                std::wstring tag = xmlTag(title(c));
-                out += L"\t\t<" + tag + L">" + htmlEscape(cell(r, c)) + L"</" + tag + L">\r\n";
+                const std::wstring tag = xmlTag(title(c));
+                out += L"<" + tag + L">" + xmlText(cell(r, c)) + L"</" + tag + L">\r\n";
             }
-            out += L"\t</item>\r\n";
+            out += L"</item>\r\n";
         }
         out += L"</" + root + L">\r\n";
         break;
@@ -251,24 +233,26 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     return out;
 }
 
+bool WriteReportTo(HANDLE file, const ExportRequest& req, ExportFormat format)
+{
+    return rews::WriteAll(file, encode(BuildReport(req, format), format));
+}
+
 bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format)
 {
-    std::wstring report = BuildReport(req, format);
-    // An empty filename ("") sends the output to stdout (readme v1.86).
+    // An empty filename ("") sends the output to stdout (readme v1.86), in the
+    // same bytes a file would get.
     if (path.empty())
     {
-        std::string ansi = toAnsi(report);
-        DWORD written = 0;
-        ::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE), ansi.data(), (DWORD)ansi.size(), &written, nullptr);
-        return true;
+        return WriteReportTo(::GetStdHandle(STD_OUTPUT_HANDLE), req, format);
     }
-    std::ofstream f(path, std::ios::binary);
+    const rews::UniqueFile f(::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!f)
     {
         return false;
     }
-    f << toAnsi(report);
-    return f.good();
+    return WriteReportTo(f.get(), req, format);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

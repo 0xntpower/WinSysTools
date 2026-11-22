@@ -4,6 +4,7 @@
 // kTypeColumns order.
 #pragma once
 #include <windows.h>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -59,8 +60,8 @@ struct FileType
     }
     static std::wstring hex(DWORD v)
     {
-        wchar_t b[16];
-        wsprintfW(b, L"0x%08x", v);
+        wchar_t b[16] = {};
+        swprintf_s(b, L"0x%08x", v);
         return b;
     }
 
@@ -132,3 +133,14 @@ struct EnumOptions
     bool loadOwner = true;
 };
 std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt);
+
+// Read one extension or pseudo-type key into out, for the update after an edit.
+// False when the key does not exist.
+[[nodiscard]] bool ReadFileType(const std::wstring& name, const EnumOptions& opt, FileType& out);
+
+// The association writes behind the menu commands, each returning the Win32 error
+// (ERROR_SUCCESS on success). root is HKEY_CLASSES_ROOT in the tool, a test key in
+// the tests. DeleteExtensionKey refuses anything that is not a .ext key.
+[[nodiscard]] LSTATUS DeleteExtensionKey(HKEY root, const std::wstring& ext);
+[[nodiscard]] LSTATUS CreateExtensionKey(HKEY root, const std::wstring& ext);
+[[nodiscard]] LSTATUS DeleteActionKey(HKEY root, const std::wstring& verbSubKey);

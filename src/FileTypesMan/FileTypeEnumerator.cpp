@@ -14,6 +14,7 @@
 #include "FileType.h"
 #include "FileAction.h"
 #include "RegKey.h"
+#include "../common/Format.h"
 #include <windows.h>
 #include <sddl.h>
 #include <string>
@@ -26,20 +27,18 @@
 
 namespace
 {
-    bool osIsVistaOrLater()
+    struct VersionFields
     {
-        OSVERSIONINFOW vi{sizeof(vi)};
-#pragma warning(push)
-#pragma warning(disable : 4996)
-        ::GetVersionExW(&vi);
-#pragma warning(pop)
-        return vi.dwMajorVersion > 5;
-    }
+        std::wstring productName, productVersion, productDescription, companyName;
+    };
+    using VersionCache = std::unordered_map<std::wstring, VersionFields>;
 
-    // sub_14001886C: the owner account of a registry key, "domain\name".
+    // sub_14001886C: the owner account of a registry key, "domain\name". The SID to
+    // name cache is per thread: a Refresh runs on a worker while the actions pane
+    // reads on the UI thread, and each keeps its own (B-L5).
     std::wstring keyOwner(HKEY key)
     {
-        static std::unordered_map<std::wstring, std::wstring> cache;
+        thread_local std::unordered_map<std::wstring, std::wstring> cache;
         BYTE sd[1060];
         DWORD cb = sizeof(sd);
         if (::RegGetKeySecurity(key, OWNER_SECURITY_INFORMATION, sd, &cb) != ERROR_SUCCESS)
@@ -56,7 +55,7 @@ namespace
         wchar_t sidStr[64] = {};
         if (LPWSTR s = nullptr; ::ConvertSidToStringSidW(owner, &s))
         {
-            lstrcpynW(sidStr, s, 64);
+            wcsncpy_s(sidStr, s, _TRUNCATE);
             ::LocalFree(s);
         }
         if (sidStr[0])
@@ -81,6 +80,14 @@ namespace
             cache[sidStr] = result;
         }
         return result;
+    }
+
+    // Environment strings expanded, used only when the result fits the buffer.
+    std::wstring expandFits(const std::wstring& s)
+    {
+        wchar_t expanded[1024] = {};
+        const DWORD n = ::ExpandEnvironmentStringsW(s.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+        return (n != 0 && n <= std::size(expanded)) ? std::wstring(expanded) : s;
     }
 
     // Strip a ",<index>" suffix, expand environment variables -> a loadable file path.
@@ -116,12 +123,7 @@ namespace
                 }
             }
         }
-        wchar_t expanded[1024];
-        if (::ExpandEnvironmentStringsW(s.c_str(), expanded, 1024))
-        {
-            return expanded;
-        }
-        return s;
+        return expandFits(s);
     }
 
     std::wstring verString(const unsigned char* block, const std::wstring& langcp, const wchar_t* field)
@@ -136,10 +138,47 @@ namespace
         return {};
     }
 
+    // The version-resource read itself, for one resolved path.
+    void readVersionFields(const std::wstring& path, VersionFields& out)
+    {
+        if (::GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            return;
+        }
+        DWORD handle = 0, size = ::GetFileVersionInfoSizeW(path.c_str(), &handle);
+        if (!size)
+        {
+            return;
+        }
+        std::vector<unsigned char> block(size);
+        if (!::GetFileVersionInfoW(path.c_str(), 0, size, block.data()))
+        {
+            return;
+        }
+
+        std::wstring langcp = L"040904B0";
+        struct
+        {
+            WORD lang, cp;
+        }* tr = nullptr;
+        UINT trLen = 0;
+        if (::VerQueryValueW(block.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<LPVOID*>(&tr), &trLen) &&
+            tr && trLen >= 4)
+        {
+            langcp = rews::FormatW(L"%04X%04X", tr->lang, tr->cp);
+        }
+        out.productName = verString(block.data(), langcp, L"ProductName");
+        out.productVersion = verString(block.data(), langcp, L"FileVersion");
+        out.productDescription = verString(block.data(), langcp, L"FileDescription");
+        out.companyName = verString(block.data(), langcp, L"CompanyName");
+    }
+
     // Pull Product Name / FileVersion / FileDescription / CompanyName from a file
     // (columns 15-18). The icon/command file supplies the version info (readme v1.50).
+    // cache, when given, holds the fields per lower-cased resolved path for one scan,
+    // so a DLL that many types point at is read once (N-M3).
     void readVersionInfo(const std::wstring& iconOrCommand, std::wstring& productName, std::wstring& productVersion,
-                         std::wstring& productDescription, std::wstring& companyName)
+                         std::wstring& productDescription, std::wstring& companyName, VersionCache* cache = nullptr)
     {
         std::wstring path = iconToPath(iconOrCommand);
         if (path.empty())
@@ -171,38 +210,30 @@ namespace
                 path = inWin;
             }
         }
-        if (::GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        std::wstring lower;
+        if (cache)
         {
-            return;
+            lower = path;
+            std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
+            if (auto it = cache->find(lower); it != cache->end())
+            {
+                productName = it->second.productName;
+                productVersion = it->second.productVersion;
+                productDescription = it->second.productDescription;
+                companyName = it->second.companyName;
+                return;
+            }
         }
-        DWORD handle = 0, size = ::GetFileVersionInfoSizeW(path.c_str(), &handle);
-        if (!size)
+        VersionFields fields;
+        readVersionFields(path, fields);
+        productName = fields.productName;
+        productVersion = fields.productVersion;
+        productDescription = fields.productDescription;
+        companyName = fields.companyName;
+        if (cache)
         {
-            return;
+            cache->emplace(std::move(lower), std::move(fields));
         }
-        std::vector<unsigned char> block(size);
-        if (!::GetFileVersionInfoW(path.c_str(), 0, size, block.data()))
-        {
-            return;
-        }
-
-        std::wstring langcp = L"040904B0";
-        struct
-        {
-            WORD lang, cp;
-        }* tr = nullptr;
-        UINT trLen = 0;
-        if (::VerQueryValueW(block.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<LPVOID*>(&tr), &trLen) &&
-            tr && trLen >= 4)
-        {
-            wchar_t b[16];
-            wsprintfW(b, L"%04X%04X", tr->lang, tr->cp);
-            langcp = b;
-        }
-        productName = verString(block.data(), langcp, L"ProductName");
-        productVersion = verString(block.data(), langcp, L"FileVersion");
-        productDescription = verString(block.data(), langcp, L"FileDescription");
-        companyName = verString(block.data(), langcp, L"CompanyName");
     }
 
     // sub_140007A80: read the class-key fields that feed the type columns. String values
@@ -243,7 +274,8 @@ namespace
     }
 
     // sub_140007BCC: fill a record for one extension / pseudo type key.
-    void readExtensionType(const std::wstring& name, FileType& ft, bool loadVersion, bool loadOwner)
+    void readExtensionType(const std::wstring& name, FileType& ft, bool loadVersion, bool loadOwner,
+                           VersionCache* versions)
     {
         RegKey key;
         if (!key.open(HKEY_CLASSES_ROOT, name))
@@ -272,14 +304,13 @@ namespace
         if (isExt)
         {
             ft.progId = key.queryDefault();
-            if (osIsVistaOrLater())
+            // The original reads UserChoice only from Vista on (GetVersionEx major > 5),
+            // which every system the rebuild runs on is (B-L5).
+            RegKey uc;
+            if (uc.open(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" +
+                                               name + L"\\UserChoice"))
             {
-                RegKey uc;
-                if (uc.open(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\" +
-                                                   name + L"\\UserChoice"))
-                {
-                    ft.userChoice = uc.queryStringOr(L"Progid");
-                }
+                ft.userChoice = uc.queryStringOr(L"Progid");
             }
         }
         ft.typeKey = isExt ? ft.progId : name;
@@ -319,7 +350,8 @@ namespace
 
         if (loadVersion && !ft.defaultIcon.empty())
         {
-            readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription, ft.companyName);
+            readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription, ft.companyName,
+                            versions);
         }
     }
 } // namespace
@@ -350,6 +382,7 @@ std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt)
     {
         return out;
     }
+    VersionCache versions; // one read per version-resource file for this scan (N-M3)
 
     auto isPseudo = [](const std::wstring& n)
     {
@@ -367,29 +400,27 @@ std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt)
             if (k.open(HKEY_CLASSES_ROOT, name))
             {
                 FileType ft;
-                readExtensionType(name, ft, opt.loadVersionInfo, opt.loadOwner);
+                readExtensionType(name, ft, opt.loadVersionInfo, opt.loadOwner, &versions);
                 out.push_back(std::move(ft));
                 if (_wcsicmp(name.c_str(), L"directory") == 0 &&
                     RegKey().open(HKEY_CLASSES_ROOT, L"Directory\\Background"))
                 {
                     FileType bg;
-                    readExtensionType(L"Directory\\Background", bg, opt.loadVersionInfo, opt.loadOwner);
+                    readExtensionType(L"Directory\\Background", bg, opt.loadVersionInfo, opt.loadOwner, &versions);
                     out.push_back(std::move(bg));
                 }
             }
         }
-        if (name.find(L'.') == std::wstring::npos && !isPseudo(name))
+        // URL protocols are read only when they are shown, the default hides them (N-M3).
+        if (opt.showUrlProtocols && name.find(L'.') == std::wstring::npos && !isPseudo(name))
         {
             RegKey k;
             if (k.open(HKEY_CLASSES_ROOT, name) && k.hasValue(L"URL Protocol"))
             {
                 FileType ft;
-                readExtensionType(name, ft, opt.loadVersionInfo, opt.loadOwner);
+                readExtensionType(name, ft, opt.loadVersionInfo, opt.loadOwner, &versions);
                 ft.group = TypeGroup::UrlProtocol;
-                if (opt.showUrlProtocols)
-                {
-                    out.push_back(std::move(ft));
-                }
+                out.push_back(std::move(ft));
             }
         }
     }
@@ -427,7 +458,7 @@ std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt)
             if (opt.loadVersionInfo && !ft.defaultIcon.empty())
             {
                 readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription,
-                                ft.companyName);
+                                ft.companyName, &versions);
             }
             out.push_back(std::move(ft));
         }
@@ -463,7 +494,7 @@ std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt)
                 if (opt.loadVersionInfo && !ft.defaultIcon.empty())
                 {
                     readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription,
-                                    ft.companyName);
+                                    ft.companyName, &versions);
                 }
                 out.push_back(std::move(ft));
             }
@@ -532,11 +563,7 @@ namespace
         {
             return {};
         }
-        wchar_t expanded[1024];
-        if (::ExpandEnvironmentStringsW(file.c_str(), expanded, 1024))
-        {
-            file = expanded;
-        }
+        file = expandFits(file);
         // A bare filename is resolved against the system directory (sub_14000902C's
         // trailing step), even when the file does not actually live there.
         if (file.find_first_of(L"\\/") == std::wstring::npos)
@@ -564,11 +591,7 @@ namespace
         }
         int id = _wtoi(caption.c_str() + comma + 1);
         std::wstring file = caption.substr(1, comma - 1);
-        wchar_t path[1024];
-        if (::ExpandEnvironmentStringsW(file.c_str(), path, 1024))
-        {
-            file = path;
-        }
+        file = expandFits(file);
         HMODULE mod = ::GetModuleHandleW(file.c_str());
         bool loaded = false;
         if (!mod)
@@ -714,4 +737,52 @@ std::vector<FileAction> EnumerateActions(const FileType& type, bool extractCapti
     }
 
     return out;
+}
+
+bool ReadFileType(const std::wstring& name, const EnumOptions& opt, FileType& out)
+{
+    if (!RegKey().open(HKEY_CLASSES_ROOT, name))
+    {
+        return false;
+    }
+    FileType ft;
+    readExtensionType(name, ft, opt.loadVersionInfo, opt.loadOwner, nullptr);
+    out = std::move(ft);
+    return true;
+}
+
+// ------------------------------------------------------------- association writes ------
+// The menu commands' registry writes (A-M1). Each returns the Win32 error of the
+// call that did the work, so the frame can report it (S-L24).
+LSTATUS DeleteExtensionKey(HKEY root, const std::wstring& ext)
+{
+    if (ext.empty() || ext.front() != L'.')
+    {
+        return ERROR_INVALID_PARAMETER; // only extension keys, never a class or a pseudo type
+    }
+    return ::RegDeleteTreeW(root, ext.c_str());
+}
+
+LSTATUS CreateExtensionKey(HKEY root, const std::wstring& ext)
+{
+    if (ext.size() < 2 || ext.front() != L'.' || ext.find_first_of(L"\\/") != std::wstring::npos)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    HKEY k = nullptr;
+    const LSTATUS st = ::RegCreateKeyExW(root, ext.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr);
+    if (st == ERROR_SUCCESS)
+    {
+        ::RegCloseKey(k);
+    }
+    return st;
+}
+
+LSTATUS DeleteActionKey(HKEY root, const std::wstring& verbSubKey)
+{
+    if (verbSubKey.empty())
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    return ::RegDeleteTreeW(root, verbSubKey.c_str());
 }
