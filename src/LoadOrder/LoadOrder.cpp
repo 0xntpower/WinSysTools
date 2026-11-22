@@ -26,6 +26,10 @@
 #endif
 #include <windows.h>
 
+#include "../common/AnsiArgs.h"
+#include "../common/Eula.h"
+#include "../common/Format.h"
+
 #include <clocale>
 #include <cstdio>
 #include <cstring>
@@ -123,10 +127,12 @@ namespace
     // absent, leaving out untouched.
     [[nodiscard]] bool ReadStringValue(HKEY key, const char* value, std::string& out)
     {
+        // RegGetValueA always terminates the string, where a 400-byte value read by
+        // RegQueryValueExA had none (S-L20). Expandable strings stay unexpanded.
         char buffer[400] = {};
         DWORD cb = sizeof(buffer);
-        if (::RegQueryValueExA(key, value, nullptr, nullptr,
-                               reinterpret_cast<LPBYTE>(buffer), &cb) != ERROR_SUCCESS)
+        if (::RegGetValueA(key, nullptr, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, buffer,
+                           &cb) != ERROR_SUCCESS)
         {
             return false;
         }
@@ -162,8 +168,14 @@ namespace
         }
 
         char name[400] = {};
-        for (DWORD i = 0; ::RegEnumKeyA(services.Get(), i, name, 0x190u) == ERROR_SUCCESS; ++i)
+        for (DWORD i = 0;; ++i)
         {
+            DWORD nameLength = static_cast<DWORD>(std::size(name));
+            if (::RegEnumKeyExA(services.Get(), i, name, &nameLength, nullptr, nullptr, nullptr, nullptr) !=
+                ERROR_SUCCESS)
+            {
+                break;
+            }
             if (records.size() >= kMaxRecords)
             {
                 break;
@@ -198,13 +210,44 @@ namespace
         return records;
     }
 
+    // Write one formatted row. Outside the C locale the CRT writes console output one
+    // character at a time, about 30 times slower, so a console gets the row in one
+    // WriteConsoleW (C-M4). A file or pipe gets the same bytes printf wrote, text
+    // mode included.
+    void WriteRow(const std::string& row)
+    {
+        static const HANDLE out = ::GetStdHandle(STD_OUTPUT_HANDLE);
+        static const bool console = []
+        {
+            DWORD mode = 0;
+            return ::GetConsoleMode(out, &mode) != 0;
+        }();
+        if (!console)
+        {
+            std::fwrite(row.data(), 1, row.size(), stdout);
+            return;
+        }
+        std::fflush(stdout);
+        const int wide = ::MultiByteToWideChar(CP_ACP, 0, row.data(), static_cast<int>(row.size()), nullptr, 0);
+        std::wstring text(static_cast<size_t>(wide > 0 ? wide : 0), L'\0');
+        if (wide > 0)
+        {
+            ::MultiByteToWideChar(CP_ACP, 0, row.data(), static_cast<int>(row.size()), text.data(), wide);
+        }
+        DWORD written = 0;
+        if (!::WriteConsoleW(out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr))
+        {
+            std::fwrite(row.data(), 1, row.size(), stdout);
+        }
+    }
+
     void PrintRow(DWORD start, const std::string& groupCol, const std::string& tagCol,
                   const ServiceRecord& r)
     {
         const char* display = r.hasDisplay ? r.displayName.c_str() : "";
         const char* image = r.hasImage ? r.imagePath.c_str() : "";
-        std::printf(kRowFormat, StartName(start), groupCol.c_str(), tagCol.c_str(),
-                    r.name.c_str(), display, image);
+        WriteRow(rews::FormatA(kRowFormat, StartName(start), groupCol.c_str(),
+                               tagCol.c_str(), r.name.c_str(), display, image));
     }
 
     // The Tag column: "n/a*" when the service has no tag, the number alone when the
@@ -267,8 +310,10 @@ namespace
         DWORD i = 0;
         while (i < cb && data[i] != 0)
         {
+            // Bounded by the byte count, so a list whose last string has no
+            // terminator cannot run past the buffer (S-L20).
             const char* s = reinterpret_cast<const char*>(data + i);
-            std::string item(s);
+            std::string item(s, ::strnlen(s, cb - i));
             i += static_cast<DWORD>(item.size()) + 1;
             out.push_back(std::move(item));
         }
@@ -329,8 +374,6 @@ namespace
     constexpr const char* kBannerCopyright = "Independent source-accurate recreation of LoadOrder by Sysinternals, through reverse engineering and rewritten in modern C++20.";
     constexpr const char* kBannerCompany = "Author: 0xntpower";
 
-    constexpr const wchar_t* kEulaSubKey = L"Software\\Sysinternals\\LoadOrder";
-    constexpr const wchar_t* kEulaValue = L"EulaAccepted";
 
     [[nodiscard]] bool StdoutIsConsole()
     {
@@ -343,40 +386,30 @@ namespace
         // The original writes the banner to stdout when it is a real console and to
         // stderr otherwise, so a captured or redirected stdout stays table-only.
         // A console check, not _isatty, which treats the NUL device as a tty.
-        std::FILE* stream = StdoutIsConsole() ? stdout : stderr;
+        // Checked 2026-11-22: a pipe gets the banner on stdout too, and a file or NUL
+        // on stderr.
+        const bool pipe = ::GetFileType(::GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_PIPE;
+        std::FILE* stream = StdoutIsConsole() || pipe ? stdout : stderr;
         std::fprintf(stream, "\n%s v%s - %s\n%s\n%s\n\n",
                      kBannerName, kBannerVersion, kBannerDescription,
                      kBannerCopyright, kBannerCompany);
         std::fflush(stream);
     }
 
-    [[nodiscard]] bool EulaAlreadyAccepted()
+    // The flag through the shared descriptor (A-M3): HKCU\Software\Sysinternals\LoadOrder
+    // only, any nonzero value, written only when -accepteula is given. The original
+    // shows a GUI dialog here, the console notice below is this recreation's own.
+    [[nodiscard]] rews::eula::Descriptor EulaDescriptor()
     {
-        HKEY key = nullptr;
-        if (::RegOpenKeyExW(HKEY_CURRENT_USER, kEulaSubKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0;
-        DWORD size = sizeof(data);
-        const LSTATUS status = ::RegQueryValueExW(key, kEulaValue, nullptr, nullptr,
-                                                  reinterpret_cast<LPBYTE>(&data), &size);
-        ::RegCloseKey(key);
-        return status == ERROR_SUCCESS && data != 0;
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\LoadOrder";
+        d.title = L"LoadOrder";
+        d.checks = rews::eula::Checks::AppOnly;
+        d.view = 0;
+        d.requireDword = false;
+        d.record = rews::eula::Record::WhenNew;
+        return d;
     }
-
-    void WriteEulaAccepted()
-    {
-        HKEY key = nullptr;
-        if (::RegCreateKeyW(HKEY_CURRENT_USER, kEulaSubKey, &key) == ERROR_SUCCESS)
-        {
-            DWORD data = 1;
-            ::RegSetValueExW(key, kEulaValue, 0, REG_DWORD,
-                             reinterpret_cast<const BYTE*>(&data), sizeof(data));
-            ::RegCloseKey(key);
-        }
-    }
-
     // Remove a matching switch from argv in place and report whether it was present.
     [[nodiscard]] bool TakeSwitch(int& argc, char** argv, const char* dash, const char* slash)
     {
@@ -396,7 +429,7 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     std::setlocale(LC_CTYPE, "");
 
@@ -410,23 +443,31 @@ int main(int argc, char** argv)
     // build. This console recreation honours the same HKCU flag and -accepteula
     // switch like the other Sysinternals CLI tools in this repo.
     const bool accept = TakeSwitch(argc, argv, "-accepteula", "/accepteula");
-    if (!EulaAlreadyAccepted() && !accept)
+    const rews::eula::Descriptor eula = EulaDescriptor();
+    if (!rews::eula::IsAccepted(eula) && !accept)
     {
         std::fprintf(stderr, "This tool requires the Sysinternals license to be accepted. Pass -accepteula.\n\n");
         return 1;
     }
     if (accept)
     {
-        WriteEulaAccepted();
+        static_cast<void>(rews::eula::RecordAccepted(eula)); // the run goes ahead if the write fails, as before
     }
 
     std::vector<ServiceRecord> records = EnumerateServices();
 
-    std::printf(kRowFormat, "Start Value", "Group name", "Tag", "Service/Devide",
-                "Display Name", "Image path");
+    WriteRow(rews::FormatA(kRowFormat, "Start Value", "Group name", "Tag",
+                           "Service/Devide", "Display Name", "Image path"));
 
     PrintStartType(records, static_cast<DWORD>(StartType::Boot));
     PrintStartType(records, static_cast<DWORD>(StartType::System));
     PrintStartType(records, static_cast<DWORD>(StartType::Automatic));
     return 0;
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }
