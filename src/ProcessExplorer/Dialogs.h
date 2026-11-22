@@ -20,10 +20,14 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include "resource.h"
 #include "ProcessData.h"
+#include "Find.h"
+#include "../common/WorkerPost.h"
 
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -125,7 +129,8 @@ class CImagePage : public CPropertyPageImpl<CImagePage>
     HICON m_icon = nullptr;
 
     explicit CImagePage(const pe::ProcRow& row, std::wstring parentName)
-        : m_row(row)
+        : CPropertyPageImpl<CImagePage>(0U) // title from the dialog resource
+        , m_row(row)
         , m_parentName(std::move(parentName))
     {
     }
@@ -206,7 +211,8 @@ class CThreadsPage : public CPropertyPageImpl<CThreadsPage>
     CListViewCtrl m_list;
 
     explicit CThreadsPage(const pe::ProcRow& row)
-        : m_row(row)
+        : CPropertyPageImpl<CThreadsPage>(0U) // title from the dialog resource
+        , m_row(row)
     {
     }
 
@@ -250,7 +256,8 @@ class CTcpipPage : public CPropertyPageImpl<CTcpipPage>
     CListViewCtrl m_list;
 
     explicit CTcpipPage(DWORD pid)
-        : m_pid(pid)
+        : CPropertyPageImpl<CTcpipPage>(0U) // title from the dialog resource
+        , m_pid(pid)
     {
     }
 
@@ -311,16 +318,35 @@ class CTcpipPage : public CPropertyPageImpl<CTcpipPage>
         AddTcp6(row);
     }
 
+    // The owner-PID table for one address family, grown to the size the call
+    // asks for. Never smaller than the table header, as the API requires.
+    [[nodiscard]] static std::vector<BYTE> TcpTable(ULONG family)
+    {
+        constexpr ULONG kHeader = sizeof(MIB_TCP6TABLE_OWNER_PID);
+        ULONG size = kHeader;
+        std::vector<BYTE> buf;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            size = size < kHeader ? kHeader : size;
+            buf.resize(size);
+            const DWORD rc = ::GetExtendedTcpTable(buf.data(), &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (rc == NO_ERROR)
+            {
+                return buf;
+            }
+            if (rc != ERROR_INSUFFICIENT_BUFFER)
+            {
+                break;
+            }
+        }
+        buf.clear();
+        return buf;
+    }
+
     void AddTcp4(int& row)
     {
-        ULONG size = 0;
-        if (::GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) !=
-            ERROR_INSUFFICIENT_BUFFER)
-        {
-            return;
-        }
-        std::vector<BYTE> buf(size);
-        if (::GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) != NO_ERROR)
+        std::vector<BYTE> buf = TcpTable(AF_INET);
+        if (buf.empty())
         {
             return;
         }
@@ -352,14 +378,8 @@ class CTcpipPage : public CPropertyPageImpl<CTcpipPage>
 
     void AddTcp6(int& row)
     {
-        ULONG size = 0;
-        if (::GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) !=
-            ERROR_INSUFFICIENT_BUFFER)
-        {
-            return;
-        }
-        std::vector<BYTE> buf(size);
-        if (::GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) != NO_ERROR)
+        std::vector<BYTE> buf = TcpTable(AF_INET6);
+        if (buf.empty())
         {
             return;
         }
@@ -394,7 +414,8 @@ class CProcPropSheet : public CPropertySheetImpl<CProcPropSheet>
     CTcpipPage m_tcpip;
 
     CProcPropSheet(const pe::ProcRow& row, const std::wstring& parentName)
-        : m_image(row, parentName)
+        : CPropertySheetImpl<CProcPropSheet>(0U) // the title is set below
+        , m_image(row, parentName)
         , m_threads(row)
         , m_tcpip(row.pid)
     {
@@ -409,7 +430,9 @@ class CProcPropSheet : public CPropertySheetImpl<CProcPropSheet>
 
 // ---- Find Handle or DLL --------------------------------------------------
 // Search every process's handles and modules for a substring, matching the
-// original's Find Handle or DLL feature.
+// original's Find Handle or DLL feature. The search runs on a worker thread
+// (Q-M18): the caption reads "Searching..." as in the original, Search is
+// disabled, and Cancel stops a running search instead of closing the dialog.
 class CFindHandleDlg : public CDialogImpl<CFindHandleDlg>
 {
   public:
@@ -417,8 +440,10 @@ class CFindHandleDlg : public CDialogImpl<CFindHandleDlg>
     {
         IDD = IDD_FINDHANDLE
     };
+    static constexpr UINT kFindDone = WM_APP + 1;
     const std::vector<pe::ProcRow>& m_procs;
     CListViewCtrl m_list;
+    std::jthread m_worker;
 
     explicit CFindHandleDlg(const std::vector<pe::ProcRow>& procs)
         : m_procs(procs)
@@ -427,6 +452,8 @@ class CFindHandleDlg : public CDialogImpl<CFindHandleDlg>
 
     BEGIN_MSG_MAP(CFindHandleDlg)
     MSG_WM_INITDIALOG(OnInitDialog)
+    MSG_WM_DESTROY(OnDestroy)
+    MESSAGE_HANDLER(kFindDone, OnFindDone)
     COMMAND_ID_HANDLER(IDC_FIND_SEARCH, OnSearch)
     COMMAND_ID_HANDLER(IDCANCEL, OnCancel)
     END_MSG_MAP()
@@ -444,80 +471,80 @@ class CFindHandleDlg : public CDialogImpl<CFindHandleDlg>
 
     LRESULT OnSearch(WORD, WORD, HWND, BOOL&)
     {
+        if (m_worker.joinable())
+        {
+            return 0; // a search is already running
+        }
         wchar_t needle[260] = {};
         GetDlgItemTextW(IDC_FIND_EDIT, needle, 260);
-        std::wstring want = needle;
+        std::wstring want = pe::LowerText(needle);
         if (want.empty())
         {
             return 0;
         }
-        std::transform(want.begin(), want.end(), want.begin(), towlower);
         m_list.DeleteAllItems();
-        ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-        // One handle snapshot for the whole search. Hits are kept per process so the
-        // list keeps its per-process order, DLLs first and then handles.
-        std::unordered_map<DWORD, size_t> slot;
-        for (size_t i = 0; i < m_procs.size(); ++i)
+        std::vector<pe::FindTarget> targets;
+        targets.reserve(m_procs.size());
+        for (const pe::ProcRow& p : m_procs)
         {
-            slot.emplace(m_procs[i].pid, i);
+            targets.push_back({p.pid, p.name});
         }
-        std::vector<std::vector<pe::HandleRow>> handleHits(m_procs.size());
-        pe::ForEachHandle([&slot](DWORD pid) { return slot.count(pid) != 0; },
-                          [&](DWORD pid, const ntx::SystemHandleTableEntryInfoEx& e, HANDLE dup) {
-                              if (!dup)
-                              {
-                                  return;
-                              }
-                              pe::HandleRow h;
-                              h.type = pe::QueryHandleType(dup);
-                              h.name = pe::QueryHandleNameSafe(dup, e.GrantedAccess, h.type);
-                              if (h.name.empty())
-                              {
-                                  return;
-                              }
-                              std::wstring hay = h.name;
-                              std::transform(hay.begin(), hay.end(), hay.begin(), towlower);
-                              if (hay.find(want) != std::wstring::npos)
-                              {
-                                  handleHits[slot.at(pid)].push_back(std::move(h));
-                              }
-                          });
-        int row = 0;
-        for (size_t i = 0; i < m_procs.size(); ++i)
-        {
-            const pe::ProcRow& p = m_procs[i];
-            for (const pe::ModuleRow& mod : pe::EnumModules(p.pid, false))
+        SetWindowTextW(L"Searching...");
+        ::EnableWindow(GetDlgItem(IDC_FIND_SEARCH), FALSE);
+        const HWND self = m_hWnd;
+        m_worker = std::jthread(
+            [self, targets = std::move(targets), want = std::move(want)](std::stop_token stop)
             {
-                std::wstring hay = mod.path;
-                std::transform(hay.begin(), hay.end(), hay.begin(), towlower);
-                if (hay.find(want) != std::wstring::npos)
-                {
-                    AddHit(row, p, L"DLL", mod.path);
-                }
-            }
-            for (const pe::HandleRow& h : handleHits[i])
-            {
-                AddHit(row, p, h.type.c_str(), h.name);
-            }
-        }
-        ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+                auto hits =
+                    std::make_unique<std::vector<pe::FindHit>>(pe::FindHandlesAndDlls(targets, want, std::move(stop)));
+                static_cast<void>(rews::PostOwned(self, kFindDone, 0, std::move(hits)));
+            });
         return 0;
     }
 
-    void AddHit(int& row, const pe::ProcRow& p, const wchar_t* type, const std::wstring& name)
+    LRESULT OnFindDone(UINT, WPARAM, LPARAM lParam, BOOL&)
     {
-        m_list.InsertItem(row, p.name.c_str());
-        wchar_t b[32] = {};
-        swprintf(b, 32, L"%u", p.pid);
-        m_list.SetItemText(row, 1, b);
-        m_list.SetItemText(row, 2, type);
-        m_list.SetItemText(row, 3, name.c_str());
-        ++row;
+        const std::unique_ptr<std::vector<pe::FindHit>> hits = rews::TakePosted<std::vector<pe::FindHit>>(lParam);
+        if (m_worker.joinable())
+        {
+            m_worker.join();
+        }
+        m_list.SetRedraw(FALSE);
+        int row = 0;
+        for (const pe::FindHit& h : *hits)
+        {
+            m_list.InsertItem(row, h.process.c_str());
+            wchar_t b[32] = {};
+            swprintf_s(b, L"%u", h.pid);
+            m_list.SetItemText(row, 1, b);
+            m_list.SetItemText(row, 2, h.type.c_str());
+            m_list.SetItemText(row, 3, h.name.c_str());
+            ++row;
+        }
+        m_list.SetRedraw(TRUE);
+        SetWindowTextW(L"Process Explorer Search");
+        ::EnableWindow(GetDlgItem(IDC_FIND_SEARCH), TRUE);
+        return 0;
     }
 
     LRESULT OnCancel(WORD, WORD, HWND, BOOL&)
     {
+        if (m_worker.joinable())
+        {
+            m_worker.request_stop(); // the worker posts what it found and OnFindDone restores the dialog
+            return 0;
+        }
         EndDialog(IDCANCEL);
         return 0;
+    }
+
+    void OnDestroy()
+    {
+        if (m_worker.joinable())
+        {
+            m_worker.request_stop();
+            m_worker.join();
+        }
+        rews::DrainPosted<std::vector<pe::FindHit>>(m_hWnd, kFindDone);
     }
 };

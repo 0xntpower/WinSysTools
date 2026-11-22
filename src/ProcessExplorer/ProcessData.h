@@ -10,6 +10,7 @@
 #pragma once
 
 #include "NtApi.h"
+#include "../common/UniqueHandle.h"
 #include <psapi.h>
 #include <winsvc.h>
 #include <string>
@@ -151,40 +152,142 @@ namespace pe
         }
     }
 
-    // Resolve the account name that owns a process token, as DOMAIN\User.
-    inline std::wstring ProcessUser(HANDLE hProc)
+    // The token user SID of a process, as raw bytes. Empty when the token cannot be read.
+    [[nodiscard]] inline std::vector<BYTE> TokenUserSid(HANDLE hProc)
     {
-        HANDLE token = nullptr;
-        if (!::OpenProcessToken(hProc, TOKEN_QUERY, &token))
+        std::vector<BYTE> sid;
+        rews::UniqueHandle token;
+        if (!::OpenProcessToken(hProc, TOKEN_QUERY, token.put()))
+        {
+            return sid;
+        }
+        DWORD len = 0;
+        static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &len));
+        if (len == 0)
+        {
+            return sid;
+        }
+        std::vector<BYTE> buf(len);
+        if (::GetTokenInformation(token.get(), TokenUser, buf.data(), len, &len))
+        {
+            const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+            if (::IsValidSid(tu->User.Sid))
+            {
+                const auto* p = static_cast<const BYTE*>(tu->User.Sid);
+                sid.assign(p, p + ::GetLengthSid(tu->User.Sid));
+            }
+        }
+        return sid;
+    }
+
+    // Resolve a SID to DOMAIN\User. Empty when the lookup fails.
+    [[nodiscard]] inline std::wstring AccountName(const std::vector<BYTE>& sid)
+    {
+        if (sid.empty())
         {
             return std::wstring();
         }
-        DWORD len = 0;
-        ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
-        std::wstring out;
-        if (len)
+        wchar_t nameBuf[256] = {};
+        wchar_t domBuf[256] = {};
+        DWORD nameLen = 256;
+        DWORD domLen = 256;
+        SID_NAME_USE use{};
+        if (!::LookupAccountSidW(nullptr, const_cast<BYTE*>(sid.data()), nameBuf, &nameLen, domBuf, &domLen, &use))
         {
-            std::vector<BYTE> buf(len);
-            if (::GetTokenInformation(token, TokenUser, buf.data(), len, &len))
+            return std::wstring();
+        }
+        std::wstring out = domBuf;
+        if (!out.empty())
+        {
+            out += L'\\';
+        }
+        out += nameBuf;
+        return out;
+    }
+
+    // The process creation time as a 100ns FILETIME, or 0 when it cannot be read.
+    [[nodiscard]] inline uint64_t ProcessCreateTime(HANDLE hProc)
+    {
+        FILETIME c{}, e{}, k{}, u{};
+        if (!::GetProcessTimes(hProc, &c, &e, &k, &u))
+        {
+            return 0;
+        }
+        return (static_cast<uint64_t>(c.dwHighDateTime) << 32) | c.dwLowDateTime;
+    }
+
+    // Open pid only while it is still the process that started at created, so a
+    // stale row never acts on a reused PID (S-M23). error is ERROR_SUCCESS with a
+    // null handle when that process is gone, which leaves nothing to do.
+    [[nodiscard]] inline rews::UniqueHandle OpenSameProcess(DWORD pid, uint64_t created, DWORD access, DWORD& error)
+    {
+        error = ERROR_SUCCESS;
+        rews::UniqueHandle h(::OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        if (!h)
+        {
+            const DWORD e = ::GetLastError();
+            error = e == ERROR_INVALID_PARAMETER ? ERROR_SUCCESS : e; // no such PID any more
+            return h;
+        }
+        if (ProcessCreateTime(h.get()) != created)
+        {
+            h.reset(); // the PID now belongs to another process
+        }
+        return h;
+    }
+
+    // The process actions the frame offers (A-M1). Each returns a Win32 error
+    // code, ERROR_SUCCESS when it worked or when the process is already gone.
+    [[nodiscard]] inline DWORD KillProcess(DWORD pid, uint64_t created)
+    {
+        DWORD error = ERROR_SUCCESS;
+        const rews::UniqueHandle h = OpenSameProcess(pid, created, PROCESS_TERMINATE, error);
+        if (h && !::TerminateProcess(h.get(), 1))
+        {
+            error = ::GetLastError();
+        }
+        return error;
+    }
+
+    [[nodiscard]] inline DWORD SuspendOrResume(DWORD pid, uint64_t created, bool resume)
+    {
+        using ProcFn = LONG(NTAPI*)(HANDLE);
+        using StatusFn = ULONG(NTAPI*)(LONG);
+        const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        if (!ntdll)
+        {
+            return ::GetLastError();
+        }
+        const auto fn = reinterpret_cast<ProcFn>(reinterpret_cast<void*>(
+            ::GetProcAddress(ntdll, resume ? "NtResumeProcess" : "NtSuspendProcess")));
+        const auto toWin32 =
+            reinterpret_cast<StatusFn>(reinterpret_cast<void*>(::GetProcAddress(ntdll, "RtlNtStatusToDosError")));
+        if (!fn || !toWin32)
+        {
+            return ERROR_PROC_NOT_FOUND;
+        }
+        DWORD error = ERROR_SUCCESS;
+        const rews::UniqueHandle h = OpenSameProcess(pid, created, PROCESS_SUSPEND_RESUME, error);
+        if (h)
+        {
+            const LONG st = fn(h.get());
+            if (st < 0)
             {
-                auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-                wchar_t nameBuf[256] = {};
-                wchar_t domBuf[256] = {};
-                DWORD nameLen = 256, domLen = 256;
-                SID_NAME_USE use{};
-                if (::LookupAccountSidW(nullptr, tu->User.Sid, nameBuf, &nameLen, domBuf, &domLen, &use))
-                {
-                    out = domBuf;
-                    if (!out.empty())
-                    {
-                        out += L'\\';
-                    }
-                    out += nameBuf;
-                }
+                error = toWin32(st);
             }
         }
-        ::CloseHandle(token);
-        return out;
+        return error;
+    }
+
+    [[nodiscard]] inline DWORD SetProcessPriority(DWORD pid, uint64_t created, DWORD priorityClass)
+    {
+        DWORD error = ERROR_SUCCESS;
+        const rews::UniqueHandle h = OpenSameProcess(pid, created, PROCESS_SET_INFORMATION, error);
+        if (h && !::SetPriorityClass(h.get(), priorityClass))
+        {
+            error = ::GetLastError();
+        }
+        return error;
     }
 
     // Query a process command line through ProcessCommandLineInformation
@@ -261,12 +364,16 @@ namespace pe
     class Engine
     {
       public:
+        // The service set is re-read when a new PID shows up, or after this many ticks.
+        static constexpr int kServiceRefreshTicks = 10;
+
         Engine()
         {
             SYSTEM_INFO si{};
             ::GetSystemInfo(&si);
             m_cpuCount = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1;
-            CaptureOwnSid();
+            HANDLE self = ::GetCurrentProcess();
+            m_ownSid = TokenUserSid(self);
         }
 
         [[nodiscard]] DWORD CpuCount() const
@@ -274,26 +381,31 @@ namespace pe
             return m_cpuCount;
         }
 
-        std::vector<ProcRow> Refresh()
+        [[nodiscard]] std::vector<ProcRow> Refresh()
         {
             std::vector<ProcRow> rows;
-            std::vector<BYTE> buf = ntx::QuerySystem(ntx::kSystemProcessInformation);
-            if (buf.empty())
+            // The buffer is kept between ticks and starts at last tick's size (P-L2).
+            const ULONG guess = m_snap.empty() ? 0x10000 : static_cast<ULONG>(m_snap.size() + m_snap.size() / 8);
+            if (!rews::nt::NtSuccess(rews::nt::QuerySystem(ntx::kSystemProcessInformation, m_snap, guess)) ||
+                m_snap.size() < sizeof(ntx::SystemProcessInformation))
             {
                 return rows;
             }
 
-            RefreshServiceSet();
             const uint64_t now = NowFileTime();
             const uint64_t wall = (m_prevTime && now > m_prevTime) ? (now - m_prevTime) : 0;
 
             std::unordered_map<DWORD, uint64_t> newCpu;
+            newCpu.reserve(m_prevCpu.size());
+            std::unordered_map<DWORD, uint64_t> newThreadCpu;
+            newThreadCpu.reserve(m_prevThreadCpu.size());
             std::unordered_set<uint64_t> seen;
+            bool newPid = false;
 
-            const BYTE* p = buf.data();
+            const BYTE* p = m_snap.data();
             for (;;)
             {
-                auto* spi = reinterpret_cast<const ntx::SystemProcessInformation*>(p);
+                const auto* spi = reinterpret_cast<const ntx::SystemProcessInformation*>(p);
                 ProcRow row;
                 row.pid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(spi->UniqueProcessId));
                 row.parentPid = static_cast<DWORD>(reinterpret_cast<uintptr_t>(spi->InheritedFromUniqueProcessId));
@@ -319,12 +431,14 @@ namespace pe
                 }
 
                 const uint64_t cpuTime = ToU64(spi->KernelTime) + ToU64(spi->UserTime);
+                newPid = newPid || (!m_prevCpu.empty() && m_prevCpu.count(row.pid) == 0);
                 newCpu[row.pid] = cpuTime;
                 row.cpu = CpuPercent(row.pid, cpuTime, wall);
 
                 // Threads follow the process record inline.
-                auto* thr = reinterpret_cast<const ntx::SystemThreadInformation*>(spi + 1);
+                const auto* thr = reinterpret_cast<const ntx::SystemThreadInformation*>(spi + 1);
                 bool anyNotSuspended = false;
+                row.threads.reserve(spi->NumberOfThreads);
                 for (ULONG i = 0; i < spi->NumberOfThreads; ++i)
                 {
                     ThreadRow t;
@@ -333,6 +447,7 @@ namespace pe
                     t.cpuTime = ToU64(thr[i].KernelTime) + ToU64(thr[i].UserTime);
                     t.state = thr[i].ThreadState;
                     t.cpu = ThreadCpuPercent(t.tid, t.cpuTime, wall);
+                    newThreadCpu[t.tid] = t.cpuTime;
                     row.threads.push_back(t);
                     if (!(thr[i].ThreadState == kThreadStateWaiting && thr[i].WaitReason == kWaitReasonSuspended))
                     {
@@ -340,7 +455,6 @@ namespace pe
                     }
                 }
                 row.isSuspended = (spi->NumberOfThreads > 0) && !anyNotSuspended;
-                row.isService = m_servicePids.count(row.pid) != 0;
 
                 ApplyMeta(row);
                 seen.insert(row.Key());
@@ -353,7 +467,19 @@ namespace pe
                 p += spi->NextEntryOffset;
             }
 
+            // The service colour only changes when a service starts or stops (P-M2).
+            if (m_prevCpu.empty() || newPid || ++m_ticksSinceServices >= kServiceRefreshTicks)
+            {
+                RefreshServiceSet();
+                m_ticksSinceServices = 0;
+            }
+            for (ProcRow& row : rows)
+            {
+                row.isService = m_servicePids.count(row.pid) != 0;
+            }
+
             m_prevCpu.swap(newCpu);
+            m_prevThreadCpu.swap(newThreadCpu); // only this tick's threads, so a reused TID starts fresh (P-L1)
             m_prevTime = now;
             PruneMeta(seen);
             return rows;
@@ -362,13 +488,17 @@ namespace pe
       private:
         DWORD m_cpuCount = 1;
         uint64_t m_prevTime = 0;
+        std::vector<BYTE> m_snap;
         std::unordered_map<DWORD, uint64_t> m_prevCpu;
         std::unordered_map<DWORD, uint64_t> m_prevThreadCpu;
         std::unordered_map<uint64_t, Meta> m_meta;
+        std::unordered_map<uint64_t, bool> m_ownFlag;
+        std::unordered_map<std::string, std::wstring> m_sidNames; // SID bytes to DOMAIN\User (P-L4)
         std::unordered_set<DWORD> m_servicePids;
+        int m_ticksSinceServices = 0;
         std::vector<BYTE> m_ownSid;
 
-        double CpuPercent(DWORD pid, uint64_t cpuTime, uint64_t wall)
+        [[nodiscard]] double CpuPercent(DWORD pid, uint64_t cpuTime, uint64_t wall) const
         {
             if (wall == 0)
             {
@@ -392,7 +522,7 @@ namespace pe
             return pct;
         }
 
-        double ThreadCpuPercent(DWORD tid, uint64_t cpuTime, uint64_t wall)
+        [[nodiscard]] double ThreadCpuPercent(DWORD tid, uint64_t cpuTime, uint64_t wall) const
         {
             double pct = 0.0;
             if (wall != 0)
@@ -403,7 +533,6 @@ namespace pe
                     pct = 100.0 * static_cast<double>(cpuTime - it->second) / (static_cast<double>(wall) * m_cpuCount);
                 }
             }
-            m_prevThreadCpu[tid] = cpuTime;
             if (pct < 0.0)
             {
                 return 0.0;
@@ -415,55 +544,23 @@ namespace pe
             return pct;
         }
 
-        void CaptureOwnSid()
+        // Read the token once for both the owner name and the own-process flag,
+        // and look each SID up only once (P-L4).
+        void ReadOwner(HANDLE hProc, Meta& m, bool& own)
         {
-            HANDLE token = nullptr;
-            if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+            const std::vector<BYTE> sid = TokenUserSid(hProc);
+            own = !sid.empty() && sid == m_ownSid;
+            if (sid.empty())
             {
                 return;
             }
-            DWORD len = 0;
-            ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
-            if (len)
+            const std::string key(sid.begin(), sid.end());
+            auto [it, fresh] = m_sidNames.try_emplace(key);
+            if (fresh)
             {
-                std::vector<BYTE> buf(len);
-                if (::GetTokenInformation(token, TokenUser, buf.data(), len, &len))
-                {
-                    auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-                    const DWORD sidLen = ::GetLengthSid(tu->User.Sid);
-                    m_ownSid.assign(reinterpret_cast<BYTE*>(tu->User.Sid),
-                                    reinterpret_cast<BYTE*>(tu->User.Sid) + sidLen);
-                }
+                it->second = AccountName(sid);
             }
-            ::CloseHandle(token);
-        }
-
-        [[nodiscard]] bool IsOwnToken(HANDLE hProc) const
-        {
-            if (m_ownSid.empty())
-            {
-                return false;
-            }
-            HANDLE token = nullptr;
-            if (!::OpenProcessToken(hProc, TOKEN_QUERY, &token))
-            {
-                return false;
-            }
-            DWORD len = 0;
-            ::GetTokenInformation(token, TokenUser, nullptr, 0, &len);
-            bool own = false;
-            if (len)
-            {
-                std::vector<BYTE> buf(len);
-                if (::GetTokenInformation(token, TokenUser, buf.data(), len, &len))
-                {
-                    auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-                    own = ::EqualSid(tu->User.Sid, const_cast<PSID>(reinterpret_cast<const void*>(m_ownSid.data()))) !=
-                          FALSE;
-                }
-            }
-            ::CloseHandle(token);
-            return own;
+            m.user = it->second;
         }
 
         void ApplyMeta(ProcRow& row)
@@ -473,18 +570,16 @@ namespace pe
             if (it == m_meta.end())
             {
                 Meta m;
-                HANDLE hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, row.pid);
+                const rews::UniqueHandle hProc(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, row.pid));
                 if (hProc)
                 {
                     wchar_t path[MAX_PATH] = {};
                     DWORD cch = MAX_PATH;
-                    if (::QueryFullProcessImageNameW(hProc, 0, path, &cch))
+                    if (::QueryFullProcessImageNameW(hProc.get(), 0, path, &cch))
                     {
                         m.imagePath.assign(path, cch);
                     }
-                    m.user = ProcessUser(hProc);
-                    row.isOwn = IsOwnToken(hProc);
-                    ::CloseHandle(hProc);
+                    ReadOwner(hProc.get(), m, row.isOwn);
                 }
                 ReadVersionInfo(m.imagePath, m);
                 m.resolved = true;
@@ -519,14 +614,16 @@ namespace pe
         void RefreshServiceSet()
         {
             m_servicePids.clear();
-            SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+            const SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
             if (!scm)
             {
                 return;
             }
-            DWORD needed = 0, returned = 0, resume = 0;
-            ::EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, nullptr, 0, &needed,
-                                    &returned, &resume, nullptr);
+            DWORD needed = 0;
+            DWORD returned = 0;
+            DWORD resume = 0;
+            static_cast<void>(::EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, nullptr,
+                                                      0, &needed, &returned, &resume, nullptr));
             if (needed)
             {
                 std::vector<BYTE> buf(needed);
@@ -534,7 +631,7 @@ namespace pe
                 if (::EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, buf.data(),
                                             needed, &needed, &returned, &resume, nullptr))
                 {
-                    auto* svc = reinterpret_cast<ENUM_SERVICE_STATUS_PROCESSW*>(buf.data());
+                    const auto* svc = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf.data());
                     for (DWORD i = 0; i < returned; ++i)
                     {
                         if (svc[i].ServiceStatusProcess.dwProcessId)
@@ -546,7 +643,5 @@ namespace pe
             }
             ::CloseServiceHandle(scm);
         }
-
-        std::unordered_map<uint64_t, bool> m_ownFlag;
     };
 } // namespace pe

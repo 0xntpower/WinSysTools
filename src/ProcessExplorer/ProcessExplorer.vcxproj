@@ -69,7 +69,8 @@
     <ClInclude Include="ProcessData.h" />
     <ClInclude Include="Modules.h" />
     <ClInclude Include="Handles.h" />
-    <ClInclude Include="Eula.h" />
+    <ClInclude Include="Find.h" />
+    <ClInclude Include="Settings.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
