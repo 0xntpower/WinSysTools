@@ -21,6 +21,7 @@
 #include "VssEnumerator.h"
 #include "Export.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -104,8 +105,7 @@ namespace
             cfg.load();
         }
 
-        ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        std::vector<SnapshotRecord> snaps = EnumerateSnapshots(DisplayOptions{}, nullptr);
+        std::vector<SnapshotRecord> snaps = EnumerateSnapshots(DisplayOptions{}).items; // a failed scan exports empty, as the original
         sortSnaps(snaps, cfg.snapCols);
 
         ExportRequest r;
@@ -117,8 +117,7 @@ namespace
         {
             return snaps[row].column(col);
         };
-        WriteReport(file, r, fmt);
-        ::CoUninitialize();
+        (void)WriteReport(file, r, fmt);
         return true;
     }
 
@@ -133,9 +132,7 @@ namespace
         std::wstring shadow = at(a, i + 1);
         std::wstring source = at(a, i + 2);
         std::wstring dest = at(a, i + 3);
-        ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        CopyFileFromShadow(shadow, source, dest);
-        ::CoUninitialize();
+        (void)CopyFileFromShadow(shadow, source, dest);
         return true;
     }
 
@@ -153,7 +150,6 @@ namespace
 
     int runGui(int nCmdShow, bool noSaveLoad)
     {
-        ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         CMessageLoop loop;
         _Module.AddMessageLoop(&loop);
 
@@ -163,7 +159,6 @@ namespace
         // so let WTL use its default rect. Saved placement overrides on later launches.
         if (frame.CreateEx(nullptr) == nullptr)
         {
-            ::CoUninitialize();
             return 0;
         }
         frame.ShowWindow(frame.m_cfg.havePlacement ? frame.m_cfg.placement.showCmd : nCmdShow);
@@ -171,7 +166,6 @@ namespace
 
         int ret = loop.Run();
         _Module.RemoveMessageLoop();
-        ::CoUninitialize();
         return ret;
     }
 } // namespace
@@ -179,6 +173,9 @@ namespace
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
 {
     HardenDllSearch();
+    // One apartment thread for every path, as the original's single CoInitialize in
+    // wWinMain (IDA, B-H1). The window shows shell dialogs, so it must be an STA.
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
     const auto a = args();
     const bool noSaveLoad = indexOf(a, L"/nosaveload") >= 0;
 

@@ -8,12 +8,13 @@
 // initialised on the calling thread.
 #pragma once
 #include "Records.h"
+#include "../common/ScanResult.h"
 #include <vector>
 #include <string>
 
-// Enumerate every shadow copy on the machine. Returns an empty list when there are
-// none. hrOut carries the VSS HRESULT (S_OK on success, or the first failure).
-std::vector<SnapshotRecord> EnumerateSnapshots(const DisplayOptions& opt, HRESULT* hrOut = nullptr);
+// Enumerate every shadow copy on the machine. An empty list with no error when there
+// are none, the failing VSS step and its HRESULT otherwise (A-M5).
+[[nodiscard]] rews::ScanResult<SnapshotRecord> EnumerateSnapshots(const DisplayOptions& opt);
 
 // List the files and folders directly under folder (for example "\\Windows") inside
 // the given snapshot. folder is empty for the snapshot root.

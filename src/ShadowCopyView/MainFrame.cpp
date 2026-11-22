@@ -15,6 +15,8 @@
 #include "Records.h"
 #include "VssEnumerator.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -38,11 +40,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
         return TRUE;
     }
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
-}
-
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
 }
 
 // ---- creation -------------------------------------------------------
@@ -162,7 +159,7 @@ int CMainFrame::statusHeight()
     return rc.Height();
 }
 
-void CMainFrame::OnSize(UINT type, CSize)
+void CMainFrame::OnSize(UINT, CSize)
 {
     if (m_hWndToolBar)
     {
@@ -208,7 +205,7 @@ CRect CMainFrame::splitterRect()
     return CRect(0, y, rc.right, y + kSplitBar);
 }
 
-BOOL CMainFrame::OnSetCursor(CWindow wnd, UINT hitTest, UINT message)
+BOOL CMainFrame::OnSetCursor(CWindow wnd, UINT hitTest, UINT)
 {
     if (wnd.m_hWnd == m_hWnd && hitTest == HTCLIENT)
     {
@@ -286,11 +283,56 @@ void CMainFrame::ApplyGridLines()
 }
 
 // ---- data -----------------------------------------------------------
+// The VSS query runs on a worker thread so a slow VSS service never freezes the
+// window (Q-M18). A newer refresh stops waiting for the older one, and only the
+// newest generation's result is shown.
 void CMainFrame::Refresh()
 {
-    HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-    HRESULT hr = S_OK;
-    m_snaps = EnumerateSnapshots(disp(), &hr);
+    m_scan = std::jthread(); // joins the previous query
+    const WPARAM gen = ++m_scanGen;
+    const HWND hwnd = m_hWnd;
+    const DisplayOptions opt = disp();
+    ::SetCursor(::LoadCursorW(nullptr, IDC_APPSTARTING));
+    m_scan = std::jthread(
+        [hwnd, gen, opt](std::stop_token stop)
+        {
+            auto result = std::make_unique<rews::ScanResult<SnapshotRecord>>();
+            {
+                const rews::ComInit com(COINIT_MULTITHREADED);
+                if (com.ok())
+                {
+                    *result = EnumerateSnapshots(opt);
+                }
+                else
+                {
+                    result->Fail(com.Result(), L"CoInitializeEx");
+                }
+            }
+            if (!stop.stop_requested())
+            {
+                (void)rews::PostOwned(hwnd, kScanDoneMsg, gen, std::move(result));
+            }
+        });
+}
+
+LRESULT CMainFrame::OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
+{
+    std::unique_ptr<rews::ScanResult<SnapshotRecord>> posted =
+        rews::TakePosted<rews::ScanResult<SnapshotRecord>>(lParam);
+    if (!posted || wParam != m_scanGen)
+    {
+        return 0; // an older query's result, superseded
+    }
+    ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+    m_scanError = posted->Describe(); // shown in the status bar (A-M5)
+    m_snaps = std::move(posted->items);
+    ApplySnapshots();
+    return 0;
+}
+
+void CMainFrame::ApplySnapshots()
+{
+    HCURSOR prev = ::GetCursor();
     SortList(m_snaps, m_cfg.snapCols);
     m_snapList.SetItemCount((int)m_snaps.size());
     m_snapList.Invalidate();
@@ -495,7 +537,9 @@ void CMainFrame::UpdateStatus()
     {
         swprintf(buf, 128, L"%d item(s)", (int)m_snaps.size());
     }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+    // A failed VSS query shows why in the first part (A-M5, lead decision).
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0,
+                   reinterpret_cast<LPARAM>(m_scanError.empty() ? buf : m_scanError.c_str()));
 
     swprintf(buf, 128, L"%d Files+Folders", (int)m_files.size());
     ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, (LPARAM)buf);
@@ -704,13 +748,18 @@ void CMainFrame::ShowHtml(bool snap, bool selectedOnly)
             };
         }
     }
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"scv", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
-    WriteReport(html, r, ExportFormat::HtmlHorizontal);
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // Created link-safe in %TEMP% (S-M7), written, closed, then opened.
+    auto report = rews::CreateTempReport(L"scv");
+    if (!report)
+    {
+        return;
+    }
+    const bool written = rews::WriteAll(report->file.get(), ReportBytes(r, ExportFormat::HtmlHorizontal));
+    report->file.reset();
+    if (written)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 LRESULT CMainFrame::OnHtmlAll(WORD, WORD, HWND, BOOL&)
 {
@@ -811,16 +860,28 @@ LRESULT CMainFrame::OnShowTimeGmt(WORD, WORD, HWND, BOOL&)
 {
     m_cfg.showTimeInGmt = !m_cfg.showTimeInGmt;
     SyncChecks();
-    int savedSnap = m_selSnap;
-    std::wstring savedFolder = m_curFolder;
-    Refresh();
-    if (savedSnap >= 0 && savedSnap < (int)m_snaps.size())
+    // Re-render the time cells from the stored times instead of asking VSS and
+    // the snapshot folder again (N-M2).
+    const auto asFileTime = [](long long k)
     {
-        m_selSnap = savedSnap;
-        m_curFolder = savedFolder;
-        m_snapList.SetItemState(savedSnap, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-        LoadFiles();
+        FILETIME ft{};
+        ft.dwLowDateTime = static_cast<DWORD>(static_cast<unsigned long long>(k) & 0xFFFFFFFFu);
+        ft.dwHighDateTime = static_cast<DWORD>(static_cast<unsigned long long>(k) >> 32);
+        return ft;
+    };
+    const bool gmt = m_cfg.showTimeInGmt;
+    for (auto& s : m_snaps)
+    {
+        s.cells[6] = FormatTimeCell(asFileTime(s.creationKey), gmt);
     }
+    for (auto& f : m_files)
+    {
+        f.cells[1] = FormatTimeCell(asFileTime(f.modifiedKey), gmt);
+        f.cells[2] = FormatTimeCell(asFileTime(f.createdKey), gmt);
+        f.cells[6] = FormatTimeCell(asFileTime(f.entryModifiedKey), gmt);
+    }
+    m_snapList.Invalidate();
+    m_fileList.Invalidate();
     return 0;
 }
 
@@ -849,8 +910,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
-    m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    // The dialog deletes itself in OnFinalMessage once it exists. Until Create
+    // succeeds it is owned here, so a failed Create frees it (B-L12).
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0;
+    }
+    m_pFind = dlg.release();
     return 0;
 }
 void CMainFrame::OnFindReplaceMsg(LPARAM lParam)
@@ -899,23 +966,13 @@ void CMainFrame::FindText(const std::wstring& what, bool down)
 
 void CMainFrame::CopyToClipboard(const std::wstring& text)
 {
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
+    (void)rews::CopyTextToClipboard(m_hWnd, text, rews::Privacy::Normal);
 }
 
 void CMainFrame::OnDestroy()
 {
+    m_scan = std::jthread(); // finish the running query before the window goes
+    rews::DrainPosted<rews::ScanResult<SnapshotRecord>>(m_hWnd, kScanDoneMsg);
     if (!m_noSaveLoad)
     {
         for (size_t i = 0; i < m_cfg.snapCols.visible.size(); ++i)

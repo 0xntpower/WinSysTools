@@ -121,6 +121,9 @@ output. With no snapshot data to compare, validation covered the enumeration cod
 format, which is a strong byte-level test because the header and document structure are
 fixed.
 
+> Validated on empty output only (D-H2). This machine has no shadow copies, so these
+> runs prove the file framing, the header and the encoding. Row formatting, copy-out
+> naming and the Attributes column were not exercised.
 ### Export byte-for-byte match
 
 Both binaries were run elevated through `launch-elevated.ps1` on the same machine and the
@@ -153,6 +156,10 @@ so the matching size confirms both use `CW_USEDEFAULT` for all four values. show
 matched (1, normal).
 
 ### Screenshot
+
+> The screenshots were not kept (D-M11). They showed a light toolbar and a status bar
+> reading `0 item(s)` and `0 Files+Folders`. The tool needs administrator rights, so the
+> 2026-11-22 pass could not measure the frame on the hidden desktop either.
 
 `analysis/ShadowCopyView-toolbar.png` is a closeup of the rebuild showing the light flat
 toolbar, the File Edit View Options Help menu and the snapshot column headers.
@@ -238,3 +245,57 @@ removed.
 ## Runtime DLL search restricted (2026-11-22)
 
 The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`VssApi.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML credit line with
+`https://github.com/0xntpower/WinSysTools`. The HTML sizes in the validation table
+above (1154 and 534 bytes) predate that commit. The recreation keeps its settings in
+`ShadowCopyView.cfg` and writes no registry key.
+
+## Fix pass (2026-11-22)
+
+Rows: B-H1, S-M13, N-M2, Q-M18, S-M16, B-L2, B-M2, 1A-L4, S-M7, S-L9, Q-M13, T-H3,
+T-H5, T-M9, B-L12, A-H1, A-M5, D-H1, D-H2, D-M11, F0a-7.
+
+From IDA on the original:
+
+- COM. One `CoInitialize` in `wWinMain`, an apartment thread, for every path, and no
+  `CoInitializeSecurity`. The recreation initialised a multithreaded apartment in each
+  path, also on the window thread that shows the shell Save and Browse dialogs (B-H1).
+  It now has one `ComInit(COINIT_APARTMENTTHREADED)` in `wWinMain`, as the original.
+  The window's VSS query runs on a worker thread in its own multithreaded apartment.
+- Copy-out (`sub_1400045C8`, `sub_140004200`, `sub_1400057A8`). The original names a
+  top-level item that already exists `name0001.ext` and so on, creates each file with
+  `CREATE_ALWAYS`, and follows junctions and symbolic links into their targets.
+
+Changes:
+
+- S-M13 (deliberate deviation). The copy-out skips reparse points, so it never leaves
+  the snapshot for the live volume or loops, and copies each file with
+  `COPY_FILE_FAIL_IF_EXISTS`, so a planted file or link at the destination is never
+  replaced. `/CopyFile` keeps the original's overwrite. `ShadowCopyViewTests` checks
+  both on a plain folder standing in for a snapshot, with a junction pointing outside.
+- Q-M18. The snapshot query runs on a `std::jthread` and its result comes back with
+  `PostOwned`. A newer refresh supersedes an older one, and closing the window joins
+  the worker.
+- N-M2, part. Show Time In GMT re-renders the snapshot creation time and the file
+  times from the stored values instead of querying VSS and the folder again. The
+  per-file read of the change time stays: the directory entry's copy can be stale for
+  a hard-linked file, and the original's source for that column was not confirmed.
+- A-M5 (deliberate deviation). `EnumerateSnapshots` returns a `ScanResult`. A failed
+  VSS step shows in the first status bar part, the export still writes an empty list.
+- B-L2. `CComPtr` for the backup components and the enumerator, every HRESULT checked.
+  No `CoInitializeSecurity`, as the original.
+- S-M16. Export to standard output (ANSI) narrows each cell before it is escaped.
+- The C4100 sites are fixed and the opt-out removed. The clipboard, temp report, flush
+  check, Find dialog and the toolbar erase handler use the shared units. The Column
+  Settings dialog stays local, its interface takes a `ColumnState` the shared template
+  does not.
+
+Validation. The machine still has no shadow copies. All seven `/s*` exports of the
+original and the rebuild were run elevated in one batch and are byte-identical after
+the credit URL, on empty output (framing only). The WinLab VM, which was to provide a
+populated run and a config written by the original, could not be used in this pass,
+so T-M9 and the populated comparison are not done. The planted `VssApi.dll` case
+(T-H3) passes elevated: neither copy of the marker loaded.

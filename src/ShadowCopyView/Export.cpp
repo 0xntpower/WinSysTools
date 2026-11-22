@@ -3,6 +3,8 @@
 // are UTF-16LE with a BOM. The comma report is UTF-8 with a BOM. The tab and comma
 // formats write a header line. The HTML output is the original's HTML 3.2 layout.
 #include "Export.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
 #include <windows.h>
 #include <algorithm>
 #include <fstream>
@@ -78,6 +80,25 @@ namespace
         int n = ::WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
         std::string out(n, '\0');
         ::WideCharToMultiByte(cp, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
+        return out;
+    }
+
+    std::wstring fromAnsi(const std::string& s)
+    {
+        if (s.empty())
+        {
+            return {};
+        }
+        const int n = ::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0)
+        {
+            return {};
+        }
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        if (::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), out.data(), n) != n)
+        {
+            return {};
+        }
         return out;
     }
 
@@ -247,17 +268,36 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     return out;
 }
 
+std::string ReportBytes(const ExportRequest& req, ExportFormat format)
+{
+    const std::wstring body = BuildReport(req, format);
+    if (format == ExportFormat::Comma)
+    {
+        return std::string("\xEF\xBB\xBF") + toCodePage(body, CP_UTF8);
+    }
+    std::string bytes("\xFF\xFE");
+    bytes.append(reinterpret_cast<const char*>(body.data()), body.size() * sizeof(wchar_t));
+    return bytes;
+}
+
 bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format)
 {
-    std::wstring body = BuildReport(req, format);
-
     if (path.empty())
     {
-        UINT cp = (format == ExportFormat::Comma) ? CP_UTF8 : CP_ACP;
-        std::string bytes = toCodePage(body, cp);
-        DWORD written = 0;
-        ::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), (DWORD)bytes.size(), &written, nullptr);
-        return true;
+        // Standard output takes the ANSI code page (UTF-8 for CSV). Each cell is
+        // narrowed before it is escaped, so a best-fit character cannot become
+        // markup after the escaper ran (S-M16).
+        const bool ansi = format != ExportFormat::Comma;
+        ExportRequest narrowed = req;
+        if (ansi)
+        {
+            narrowed.cell = [&req](int row, int col)
+            {
+                return fromAnsi(rews::ToAnsi(req.cell(row, col), CP_ACP, rews::AnsiMapping::BestFit));
+            };
+        }
+        const std::string bytes = toCodePage(BuildReport(narrowed, format), ansi ? CP_ACP : CP_UTF8);
+        return rews::WriteAll(::GetStdHandle(STD_OUTPUT_HANDLE), bytes);
     }
 
     std::ofstream f(path, std::ios::binary);
@@ -265,21 +305,9 @@ bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportForma
     {
         return false;
     }
-
-    if (format == ExportFormat::Comma)
-    {
-        static const unsigned char bom[3] = {0xEF, 0xBB, 0xBF};
-        f.write(reinterpret_cast<const char*>(bom), 3);
-        std::string u8 = toCodePage(body, CP_UTF8);
-        f.write(u8.data(), (std::streamsize)u8.size());
-    }
-    else
-    {
-        static const unsigned char bom[2] = {0xFF, 0xFE};
-        f.write(reinterpret_cast<const char*>(bom), 2);
-        f.write(reinterpret_cast<const char*>(body.data()), (std::streamsize)(body.size() * sizeof(wchar_t)));
-    }
-    return f.good();
+    const std::string bytes = ReportBytes(req, format);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return rews::FlushOk(f);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

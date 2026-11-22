@@ -5,6 +5,7 @@
 // path that FindFirstFile walks for the file list and CopyFile reads for copy-out.
 #include "VssEnumerator.h"
 #include <windows.h>
+#include <atlbase.h>
 #include <vss.h>
 #include <vswriter.h>
 #include <vsbackup.h>
@@ -241,10 +242,15 @@ namespace
         return base;
     }
 
+    // Copy one item out of the snapshot. A reparse point (junction, symbolic
+    // link, mount point) is skipped, so a copy never leaves the snapshot for the
+    // live volume or loops, and a file never replaces something already at the
+    // destination (S-M13, deliberate deviation: the original follows reparse
+    // points and creates with CREATE_ALWAYS, IDA sub_1400045C8, sub_1400057A8).
     int copyTree(const std::wstring& src, const std::wstring& dst)
     {
         DWORD attr = ::GetFileAttributesW(src.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES)
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         {
             return 0;
         }
@@ -275,8 +281,7 @@ namespace
             }
             return count;
         }
-        ::CopyFileW(src.c_str(), dst.c_str(), FALSE);
-        return 1;
+        return ::CopyFileExW(src.c_str(), dst.c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS) ? 1 : 0;
     }
 } // namespace
 
@@ -307,19 +312,16 @@ std::wstring FormatTimeCell(const FILETIME& ft, bool gmt)
     return std::wstring(date) + L" " + time;
 }
 
-std::vector<SnapshotRecord> EnumerateSnapshots(const DisplayOptions& opt, HRESULT* hrOut)
+rews::ScanResult<SnapshotRecord> EnumerateSnapshots(const DisplayOptions& opt)
 {
-    std::vector<SnapshotRecord> out;
-    HRESULT hr = S_OK;
+    rews::ScanResult<SnapshotRecord> result;
+    auto& out = result.items;
 
     HMODULE dll = ::LoadLibraryW(L"VssApi.dll");
     if (!dll)
     {
-        if (hrOut)
-        {
-            *hrOut = HRESULT_FROM_WIN32(::GetLastError());
-        }
-        return out;
+        result.FailWin32(::GetLastError(), L"VssApi.dll");
+        return result;
     }
 
     auto create = reinterpret_cast<PfnCreateVss>(
@@ -331,18 +333,34 @@ std::vector<SnapshotRecord> EnumerateSnapshots(const DisplayOptions& opt, HRESUL
     }
     auto freeProp = reinterpret_cast<PfnVssFree>(::GetProcAddress(dll, "VssFreeSnapshotProperties"));
 
+    // Every step checked, the interfaces owned by CComPtr (B-L2). A failure is
+    // reported in the result (A-M5), the export still writes an empty list.
     if (create)
     {
-        IVssBackupComponents* bc = nullptr;
-        hr = create(&bc);
-        if (SUCCEEDED(hr) && bc)
+        CComPtr<IVssBackupComponents> bc;
+        HRESULT hr = create(&bc);
+        if (FAILED(hr) || !bc)
         {
-            bc->InitializeForBackup();
-            bc->SetContext(VSS_CTX_ALL);
-            IVssEnumObject* pEnum = nullptr;
-            GUID nullId{};
+            result.Fail(FAILED(hr) ? hr : E_POINTER, L"CreateVssBackupComponents");
+        }
+        else if (FAILED(hr = bc->InitializeForBackup()))
+        {
+            result.Fail(hr, L"IVssBackupComponents::InitializeForBackup");
+        }
+        else if (FAILED(hr = bc->SetContext(VSS_CTX_ALL)))
+        {
+            result.Fail(hr, L"IVssBackupComponents::SetContext");
+        }
+        else
+        {
+            CComPtr<IVssEnumObject> pEnum;
+            const GUID nullId{};
             hr = bc->Query(nullId, VSS_OBJECT_NONE, VSS_OBJECT_SNAPSHOT, &pEnum);
-            if (SUCCEEDED(hr) && pEnum)
+            if (FAILED(hr) || !pEnum)
+            {
+                result.Fail(FAILED(hr) ? hr : E_POINTER, L"IVssBackupComponents::Query");
+            }
+            else
             {
                 VSS_OBJECT_PROP prop{};
                 ULONG fetched = 0;
@@ -355,22 +373,16 @@ std::vector<SnapshotRecord> EnumerateSnapshots(const DisplayOptions& opt, HRESUL
                         freeProp(&snap);
                     }
                 }
-                pEnum->Release();
             }
-            bc->Release();
         }
     }
     else
     {
-        hr = E_FAIL;
+        result.FailWin32(ERROR_PROC_NOT_FOUND, L"CreateVssBackupComponents");
     }
 
     ::FreeLibrary(dll);
-    if (hrOut)
-    {
-        *hrOut = hr;
-    }
-    return out;
+    return result;
 }
 
 std::vector<FileRecord> EnumerateFiles(const SnapshotRecord& snap, const std::wstring& folder,
@@ -459,7 +471,7 @@ int CopyItemsFromSnapshot(const SnapshotRecord& snap, const std::wstring& folder
 
 bool CopyFileFromShadow(const std::wstring& shadowId, const std::wstring& sourcePath, const std::wstring& destFile)
 {
-    std::vector<SnapshotRecord> snaps = EnumerateSnapshots(DisplayOptions{}, nullptr);
+    std::vector<SnapshotRecord> snaps = EnumerateSnapshots(DisplayOptions{}).items;
     if (snaps.empty())
     {
         return false;
