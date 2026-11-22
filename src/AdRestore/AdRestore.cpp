@@ -29,8 +29,12 @@
 #include <oleauto.h>
 #include <wrl/client.h>
 
+#include "../common/ComInit.h"
+#include "../common/Eula.h"
+
 #include <cstdio>
 #include <cwctype>
+#include <memory>
 #include <string>
 
 #pragma comment(lib, "wldap32.lib")
@@ -44,9 +48,6 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-    constexpr wchar_t kAppName[] = L"AdRestore";
-    constexpr wchar_t kSysinternalsKey[] = L"Software\\Sysinternals";
-    constexpr wchar_t kEulaValue[] = L"EulaAccepted";
 
     // Well-known GUID of the Deleted Objects container, bound through the
     // LDAP://<WKGUID=...> moniker relative to the default naming context.
@@ -60,6 +61,7 @@ namespace
     constexpr unsigned kPrintableTypeMask = 0x13Au;
 
     constexpr int kPageSize = 1000;
+    constexpr DWORD kSecureBind = ADS_SECURE_AUTHENTICATION | ADS_USE_SIGNING | ADS_USE_SEALING; // S-L4
     constexpr int kAttributeCount = 3;
 
     // --- Console output ----------------------------------------------------
@@ -70,6 +72,48 @@ namespace
         va_start(args, format);
         std::vwprintf(format, args);
         va_end(args);
+    }
+
+    // Print a value read from the directory with C0 controls other than tab, CR and
+    // LF shown as '.', so a crafted name cannot drive the console (S-L8).
+    void OutText(LPCWSTR text)
+    {
+        std::wstring shown = text != nullptr ? text : L"";
+        for (wchar_t& ch : shown)
+        {
+            if (ch < 0x20 && ch != L'\t' && ch != L'\r' && ch != L'\n')
+            {
+                ch = L'.';
+            }
+        }
+        Out(L"%s", shown.c_str());
+    }
+
+    // RFC 4515 escaping of the user's search text for the (cn=*...*) filter:
+    // parentheses and the backslash become \28, \29 and \5c, so the text cannot close
+    // the filter or add clauses (S-L36). '*' stays a wildcard, as in the original.
+    [[nodiscard]] std::wstring EscapeFilterValue(const wchar_t* text)
+    {
+        std::wstring out;
+        for (const wchar_t* p = text; *p != L'\0'; ++p)
+        {
+            switch (*p)
+            {
+            case L'(':
+                out += L"\\28";
+                break;
+            case L')':
+                out += L"\\29";
+                break;
+            case L'\\':
+                out += L"\\5c";
+                break;
+            default:
+                out += *p;
+                break;
+            }
+        }
+        return out;
     }
 
     int Usage()
@@ -83,44 +127,25 @@ namespace
 
     // --- EULA --------------------------------------------------------------
 
-    [[nodiscard]] bool EulaFlagSet(HKEY root, const std::wstring& sub)
+    // The keys through the shared descriptor (A-M3): the suite-wide flags under HKLM
+    // and HKCU\Software\Sysinternals, then Software\Sysinternals\AdRestore, the
+    // 64-bit view, any nonzero value, written on every accepted run. The prompt is
+    // AdRestore's own, so it stays below.
+    [[nodiscard]] rews::eula::Descriptor EulaDescriptor()
     {
-        HKEY key = nullptr;
-        if (::RegOpenKeyExW(root, sub.c_str(), 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key)
-            != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0;
-        DWORD cb = sizeof(data);
-        const LSTATUS st = ::RegQueryValueExW(key, kEulaValue, nullptr, nullptr,
-                                              reinterpret_cast<LPBYTE>(&data), &cb);
-        ::RegCloseKey(key);
-        return st == ERROR_SUCCESS && data != 0;
-    }
-
-    [[nodiscard]] bool IsEulaAccepted()
-    {
-        if (EulaFlagSet(HKEY_LOCAL_MACHINE, kSysinternalsKey)
-            || EulaFlagSet(HKEY_CURRENT_USER, kSysinternalsKey))
-        {
-            return true;
-        }
-        return EulaFlagSet(HKEY_CURRENT_USER, std::wstring(kSysinternalsKey) + L"\\" + kAppName);
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\AdRestore";
+        d.title = L"AdRestore";
+        d.checks = rews::eula::Checks::SuiteAndApp;
+        d.view = KEY_WOW64_64KEY;
+        d.requireDword = false;
+        d.record = rews::eula::Record::Always;
+        return d;
     }
 
     void WriteEulaAccepted()
     {
-        const std::wstring sub = std::wstring(kSysinternalsKey) + L"\\" + kAppName;
-        HKEY key = nullptr;
-        if (::RegCreateKeyExW(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0,
-                              KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            ::RegSetValueExW(key, kEulaValue, 0, REG_DWORD,
-                             reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            ::RegCloseKey(key);
-        }
+        static_cast<void>(rews::eula::RecordAccepted(EulaDescriptor())); // the run goes ahead if the write fails, as before
     }
 
     // Remove an -accepteula / /accepteula entry from argv, shifting the rest down.
@@ -150,7 +175,7 @@ namespace
     [[nodiscard]] bool AcceptEula(int& argc, wchar_t** argv)
     {
         const bool acceptFlag = StripAccepteula(argc, argv);
-        if (acceptFlag || IsEulaAccepted())
+        if (acceptFlag || rews::eula::IsAccepted(EulaDescriptor()))
         {
             WriteEulaAccepted();
             return true;
@@ -159,7 +184,11 @@ namespace
         {
             std::printf("Accept Eula (Y/N)? ");
             std::fflush(stdout);
-            const int ch = std::getwchar();
+            const wint_t ch = std::getwchar();
+            if (ch == WEOF)
+            {
+                return false; // no input left, so the prompt would ask forever (S-L42)
+            }
             if ((ch & ~0x20) == 'Y')
             {
                 WriteEulaAccepted();
@@ -179,8 +208,9 @@ namespace
     //
     // Returns 0 on success. A negative value is a startup HRESULT. A positive
     // value is the raw LDAP result from ldap_modify_ext_sW. The original treats
-    // any non-negative return as success, so a positive LDAP error still reports
-    // "Restore succeeded" -- reproduced here for fidelity.
+    // any non-negative return as success, so a positive LDAP error such as
+    // LDAP_INSUFFICIENT_RIGHTS reported "Restore succeeded". The caller now reports
+    // every nonzero value as a failure (S-L11, a deliberate deviation).
     [[nodiscard]] int RestoreObject(LPCWSTR dn, LPCWSTR lastKnownParent)
     {
         if (dn == nullptr)
@@ -214,6 +244,9 @@ namespace
             newDn += lastKnownParent;
         }
 
+        // A null host name asks WLDAP32 for the default domain controller, as the
+        // original does. The header's annotation does not allow for it.
+#pragma warning(suppress : 6387)
         LDAP* ld = ::ldap_initW(nullptr, LDAP_PORT);
         if (ld == nullptr)
         {
@@ -222,6 +255,16 @@ namespace
 
         ULONG version = LDAP_VERSION3;
         ULONG rc = ::ldap_set_optionW(ld, LDAP_OPT_PROTOCOL_VERSION, &version);
+        // Sign and seal the Negotiate session, so the modify that undeletes the
+        // object cannot be read or changed on the wire (S-L4).
+        if (rc == LDAP_SUCCESS)
+        {
+            rc = ::ldap_set_optionW(ld, LDAP_OPT_SIGN, LDAP_OPT_ON);
+        }
+        if (rc == LDAP_SUCCESS)
+        {
+            rc = ::ldap_set_optionW(ld, LDAP_OPT_ENCRYPT, LDAP_OPT_ON);
+        }
         if (rc == LDAP_SUCCESS)
         {
             rc = ::ldap_connect(ld, nullptr);
@@ -275,7 +318,7 @@ namespace
     {
         ComPtr<IADs> rootDse;
         HRESULT hr = ::ADsOpenObject(L"LDAP://rootDSE", nullptr, nullptr,
-                                     ADS_SECURE_AUTHENTICATION, IID_PPV_ARGS(&rootDse));
+                                     kSecureBind, IID_PPV_ARGS(&rootDse));
         if (FAILED(hr))
         {
             return hr;
@@ -283,7 +326,14 @@ namespace
 
         VARIANT namingContext;
         ::VariantInit(&namingContext);
-        hr = rootDse->Get(const_cast<BSTR>(L"defaultNamingContext"), &namingContext);
+        // IADs::Get takes a real BSTR, length prefix included, not a literal.
+        const std::unique_ptr<OLECHAR, decltype(&::SysFreeString)> property(::SysAllocString(L"defaultNamingContext"),
+                                                                            &::SysFreeString);
+        if (!property)
+        {
+            return E_OUTOFMEMORY;
+        }
+        hr = rootDse->Get(property.get(), &namingContext);
         if (FAILED(hr))
         {
             return hr;
@@ -298,7 +348,7 @@ namespace
 
         ComPtr<IADsContainer> container;
         hr = ::ADsOpenObject(path.c_str(), nullptr, nullptr,
-                             ADS_SECURE_AUTHENTICATION | ADS_FAST_BIND, IID_PPV_ARGS(&container));
+                             kSecureBind | ADS_FAST_BIND, IID_PPV_ARGS(&container));
         if (FAILED(hr))
         {
             return hr;
@@ -317,7 +367,7 @@ namespace
             return;
         }
 
-        ADS_SEARCHPREF_INFO prefs[3] = {};
+        ADS_SEARCHPREF_INFO prefs[4] = {};
         prefs[0].dwSearchPref = ADS_SEARCHPREF_SEARCH_SCOPE;
         prefs[0].vValue.dwType = ADSTYPE_INTEGER;
         prefs[0].vValue.Integer = ADS_SCOPE_ONELEVEL;
@@ -327,7 +377,11 @@ namespace
         prefs[2].dwSearchPref = ADS_SEARCHPREF_PAGESIZE;
         prefs[2].vValue.dwType = ADSTYPE_INTEGER;
         prefs[2].vValue.Integer = kPageSize;
-        if (FAILED(search->SetSearchPreference(prefs, 3)))
+        // Rows are read once, so ADSI need not keep every tombstone in memory (C-L10).
+        prefs[3].dwSearchPref = ADS_SEARCHPREF_CACHE_RESULTS;
+        prefs[3].vValue.dwType = ADSTYPE_BOOLEAN;
+        prefs[3].vValue.Boolean = FALSE;
+        if (FAILED(search->SetSearchPreference(prefs, 4)))
         {
             return;
         }
@@ -359,7 +413,7 @@ namespace
                     Out(L"%s: ", attributes[c]);
                     for (DWORD v = 0; v < column.dwNumValues; ++v)
                     {
-                        Out(L"%s", column.pADsValues[v].CaseIgnoreString);
+                        OutText(column.pADsValues[v].CaseIgnoreString);
                         if (v + 1 < column.dwNumValues)
                         {
                             Out(L",");
@@ -380,12 +434,15 @@ namespace
                 if (std::fgetws(line, static_cast<int>(std::size(line)), stdin) != nullptr
                     && std::towupper(line[0]) == L'Y')
                 {
+                    // GetColumn takes a writable name, so the names live in arrays, not literals.
+                    wchar_t dnName[] = L"distinguishedName";
+                    wchar_t parentName[] = L"lastKnownParent";
                     ADS_SEARCH_COLUMN dnColumn = {};
-                    if (SUCCEEDED(search->GetColumn(handle, const_cast<LPWSTR>(L"distinguishedName"), &dnColumn)))
+                    if (SUCCEEDED(search->GetColumn(handle, dnName, &dnColumn)))
                     {
                         ADS_SEARCH_COLUMN parentColumn = {};
                         const HRESULT parentHr = search->GetColumn(
-                            handle, const_cast<LPWSTR>(L"lastKnownParent"), &parentColumn);
+                            handle, parentName, &parentColumn);
                         LPCWSTR dn = dnColumn.pADsValues[0].CaseIgnoreString;
                         int rc = 0;
                         if (parentHr != S_OK)
@@ -397,7 +454,7 @@ namespace
                             rc = RestoreObject(dn, parentColumn.pADsValues[0].CaseIgnoreString);
                             search->FreeColumn(&parentColumn);
                         }
-                        if (rc >= 0)
+                        if (rc == 0)
                         {
                             Out(L"\nRestore succeeded.\n");
                         }
@@ -418,7 +475,9 @@ namespace
 
 int wmain(int argc, wchar_t** argv)
 {
-    ::CoInitialize(nullptr);
+    // CoInitialize in the original, so a single-threaded apartment. The guard
+    // uninitialises only after a successful init (B-L2).
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
 
     Out(L"\nAdRestore v1.2\n");
     Out(L"Independent source-accurate recreation of AdRestore by Sysinternals, through reverse engineering and rewritten in modern C++20.\n");
@@ -457,18 +516,15 @@ int wmain(int argc, wchar_t** argv)
     unsigned total = 0;
     for (int pass = 0; pass < 2; ++pass)
     {
-        wchar_t filter[MAX_PATH + 8] = {};
-        if (filterIndex == -1)
+        std::wstring filter = pass == 0 ? L"(cn=*" : L"(ou=*";
+        if (filterIndex != -1)
         {
-            std::swprintf(filter, std::size(filter), pass == 0 ? L"(cn=*)" : L"(ou=*)");
+            filter += EscapeFilterValue(argv[filterIndex]);
+            filter += L"*";
         }
-        else
-        {
-            std::swprintf(filter, std::size(filter), pass == 0 ? L"(cn=*%s*)" : L"(ou=*%s*)",
-                          argv[filterIndex]);
-        }
+        filter += L")";
         int count = 0;
-        EnumerateDeleted(filter, restore, count);
+        EnumerateDeleted(filter.c_str(), restore, count);
         total += static_cast<unsigned>(count);
     }
 
