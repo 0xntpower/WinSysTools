@@ -173,10 +173,40 @@ namespace
         out.companyName = verString(block.data(), langcp, L"CompanyName");
     }
 
+    // The fields for one resolved path. cache, when given, holds them per
+    // lower-cased path for one scan, so a DLL that many types point at is read
+    // once (N-M3).
+    void readVersionCached(const std::wstring& path, std::wstring& productName, std::wstring& productVersion,
+                           std::wstring& productDescription, std::wstring& companyName, VersionCache* cache)
+    {
+        std::wstring lower;
+        if (cache)
+        {
+            lower = path;
+            std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
+            if (auto it = cache->find(lower); it != cache->end())
+            {
+                productName = it->second.productName;
+                productVersion = it->second.productVersion;
+                productDescription = it->second.productDescription;
+                companyName = it->second.companyName;
+                return;
+            }
+        }
+        VersionFields fields;
+        readVersionFields(path, fields);
+        productName = fields.productName;
+        productVersion = fields.productVersion;
+        productDescription = fields.productDescription;
+        companyName = fields.companyName;
+        if (cache)
+        {
+            cache->emplace(std::move(lower), std::move(fields));
+        }
+    }
+
     // Pull Product Name / FileVersion / FileDescription / CompanyName from a file
-    // (columns 15-18). The icon/command file supplies the version info (readme v1.50).
-    // cache, when given, holds the fields per lower-cased resolved path for one scan,
-    // so a DLL that many types point at is read once (N-M3).
+    // (columns 15-18) for an action row: the process filename supplies them.
     void readVersionInfo(const std::wstring& iconOrCommand, std::wstring& productName, std::wstring& productVersion,
                          std::wstring& productDescription, std::wstring& companyName, VersionCache* cache = nullptr)
     {
@@ -210,29 +240,70 @@ namespace
                 path = inWin;
             }
         }
-        std::wstring lower;
-        if (cache)
+        readVersionCached(path, productName, productVersion, productDescription, companyName, cache);
+    }
+} // namespace
+
+// sub_140003018: only a Default Icon with a comma names a file. It is cut at the
+// last comma, a leading quote drops the text from the last quote on, and the
+// environment strings are expanded. A path with a backslash is made long with
+// GetLongPathNameW, and a bare name is put in the system folder only. A Default
+// Icon with no comma, a file that does not exist and a name that is too long give
+// no file.
+std::wstring TypeVersionFile(const std::wstring& icon)
+{
+    const size_t comma = icon.rfind(L',');
+    if (comma == std::wstring::npos)
+    {
+        return {};
+    }
+    std::wstring s = icon.substr(0, comma);
+    if (!s.empty() && s.front() == L'"')
+    {
+        s.erase(0, 1);
+        const size_t quote = s.rfind(L'"');
+        if (quote != std::wstring::npos)
         {
-            lower = path;
-            std::transform(lower.begin(), lower.end(), lower.begin(), towlower);
-            if (auto it = cache->find(lower); it != cache->end())
-            {
-                productName = it->second.productName;
-                productVersion = it->second.productVersion;
-                productDescription = it->second.productDescription;
-                companyName = it->second.companyName;
-                return;
-            }
+            s.resize(quote);
         }
-        VersionFields fields;
-        readVersionFields(path, fields);
-        productName = fields.productName;
-        productVersion = fields.productVersion;
-        productDescription = fields.productDescription;
-        companyName = fields.companyName;
-        if (cache)
+    }
+    wchar_t expanded[MAX_PATH] = {};
+    const DWORD n = ::ExpandEnvironmentStringsW(s.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+    if (n == 0 || n > std::size(expanded))
+    {
+        return {};
+    }
+    if (std::wcschr(expanded, L'\\') != nullptr)
+    {
+        wchar_t longPath[MAX_PATH] = {};
+        const DWORD m = ::GetLongPathNameW(expanded, longPath, static_cast<DWORD>(std::size(longPath)));
+        if (m == 0 || m >= std::size(longPath))
         {
-            cache->emplace(std::move(lower), std::move(fields));
+            return {};
+        }
+        return longPath;
+    }
+    static const std::wstring sysDir = []
+    {
+        wchar_t d[MAX_PATH] = {};
+        const UINT len = ::GetSystemDirectoryW(d, MAX_PATH);
+        return std::wstring(d, len < MAX_PATH ? len : 0);
+    }();
+    if (sysDir.empty() || sysDir.size() + std::wcslen(expanded) + 1 >= MAX_PATH)
+    {
+        return {};
+    }
+    return sysDir.back() == L'\\' ? sysDir + expanded : sysDir + L"\\" + expanded;
+}
+
+namespace
+{
+    void readTypeVersionInfo(FileType& ft, VersionCache* cache)
+    {
+        const std::wstring path = TypeVersionFile(ft.defaultIcon);
+        if (!path.empty())
+        {
+            readVersionCached(path, ft.productName, ft.productVersion, ft.productDescription, ft.companyName, cache);
         }
     }
 
@@ -350,8 +421,7 @@ namespace
 
         if (loadVersion && !ft.defaultIcon.empty())
         {
-            readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription, ft.companyName,
-                            versions);
+            readTypeVersionInfo(ft, versions);
         }
     }
 } // namespace
@@ -457,8 +527,7 @@ std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt)
             readClassFields(k, ft);
             if (opt.loadVersionInfo && !ft.defaultIcon.empty())
             {
-                readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription,
-                                ft.companyName, &versions);
+                readTypeVersionInfo(ft, &versions);
             }
             out.push_back(std::move(ft));
         }
@@ -493,8 +562,7 @@ std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt)
                 readClassFields(appKey, ft); // Description = app key default value, no owner read
                 if (opt.loadVersionInfo && !ft.defaultIcon.empty())
                 {
-                    readVersionInfo(ft.defaultIcon, ft.productName, ft.productVersion, ft.productDescription,
-                                    ft.companyName, &versions);
+                    readTypeVersionInfo(ft, &versions);
                 }
                 out.push_back(std::move(ft));
             }

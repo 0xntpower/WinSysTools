@@ -14,7 +14,11 @@
 # export are the same as the original's in all formats but Tabular, once the
 # credit link is normalised. The markup formats are UTF-16 with a BOM and hold no
 # raw <x-inj. The splitter bar is 4 pixels and the upper pane fills from the
-# worker scan. Exit 0 on pass or skip, 1 on fail.
+# worker scan. Since F3b (2026-11-22) also: the whole types list in comma and
+# Tabular form, a two-key sort and the .reg actions in Tabular are line for line
+# the original's apart from the long MIME types, and with the config cleared the
+# frame, toolbar, both panes and row count match the original and the toolbar
+# band reads 240,240,240. Exit 0 on pass or skip, 1 on fail.
 param(
     [string]$Root = (Join-Path $env:TEMP 'rews-tests'),
     [switch]$Elevated
@@ -65,7 +69,15 @@ try {
             $lines += "run|120|$d|`"$exe`" /SelectedExt .txt /$f `"$d\act-txt.$x`""
             $lines += "run|120|$d|`"$exe`" /SelectedExt .rewsg5 /$f `"$d\act-g5.$x`""
         }
+        $lines += "run|120|$d|`"$exe`" /stabular `"$d\types.tabular`""
+        $lines += "run|120|$d|`"$exe`" /SelectedExt .reg /stabular `"$d\act-reg.tabular`""
+        $lines += "run|120|$d|`"$exe`" /sort 11 /sort ~1 /scomma `"$d\types-sort.csv`""
         $lines += "measure|$exe|$d|20000"
+        # A folder with no .cfg is the cleared config, the geometry the guide asks for.
+        $g = Join-Path $work "$k-gui"
+        New-Item -ItemType Directory -Force $g | Out-Null
+        Copy-Item $sides[$k] (Join-Path $g 'FileTypesMan.exe')
+        $lines += "measure|$(Join-Path $g 'FileTypesMan.exe')|$g|30000|-"
     }
     $list = Join-Path $work 'batch.txt'
     [IO.File]::WriteAllText($list, ($lines -join "`r`n"), [Text.UTF8Encoding]::new($false))
@@ -120,13 +132,55 @@ foreach ($x in $fmts.Values) {
     Write-Host ('{0} FileTypesMan /s{1}: {2}' -f ($(if ($ok) { 'PASS' } else { 'FAIL' })), $x, $(if ($ok) { $(if ($orig) { 'same as the original' } else { 'rebuild only' }) } else { $why -join ', ' }))
 }
 
-$m = @($logText | Where-Object { $_ -match '^measure gap=' })
+# The whole types list, every row against the original's (F3b). The one allowed
+# difference is the MIME type the original leaves empty when it is longer than
+# its 63-character field (deliberate deviation in the note). In Tabular that
+# field is the fourth one, 20 characters from offset 63.
+function Get-Lines([string]$path) { $t = Get-Text $path; if ($null -eq $t) { return @() }; @($t -split "`r`n") }
+function Test-MimeOnly([string]$o, [string]$n, [string]$x) {
+    if ($x -eq 'tabular') {
+        if ($o.Length -ne $n.Length -or $o.Length -lt 84) { return $false }
+        return $o.Substring(63, 20).Trim() -eq '' -and $o.Remove(63, 20) -ceq $n.Remove(63, 20)
+    }
+    foreach ($tok in ($n -split ',')) { if ($tok.Length -gt 63 -and ($n.Replace(",$tok,", ',,') -ceq $o)) { return $true } }
+    return $false
+}
+if ($orig) {
+    foreach ($f in 'types.csv', 'types.tabular', 'types-sort.csv', 'act-reg.tabular', 'act-txt.tab') {
+        $x = [IO.Path]::GetExtension($f).TrimStart('.')
+        $o = Get-Lines (Join-Path $work "orig\$f"); $n = Get-Lines (Join-Path $work "new\$f")
+        $bad = 0; $mime = 0
+        for ($i = 0; $i -lt [Math]::Max($o.Count, $n.Count); $i++) {
+            if ($i -ge $o.Count -or $i -ge $n.Count) { $bad++; continue }
+            if ($o[$i] -ceq $n[$i]) { continue }
+            if (Test-MimeOnly $o[$i] $n[$i] $x) { $mime++ } else { $bad++ }
+        }
+        $ok = $o.Count -gt 1 -and $bad -eq 0
+        if (-not $ok) { $fail++ }
+        Write-Host ('{0} FileTypesMan {1}: {2} lines, {3} differ, {4} only by the long MIME type' -f ($(if ($ok) { 'PASS' } else { 'FAIL' })), $f, $o.Count, $bad, $mime)
+    }
+}
+
+# The GUI: the splitter bar, the rows, and with the config cleared the pane
+# layout and toolbar against the original's, and the light toolbar band.
+$m = @($logText | Where-Object { $_ -match '^measure ' })
+$geo = @{}
 foreach ($line in $m) {
-    $gap = if ($line -match 'gap=(-?\d+)') { [int]$Matches[1] } else { -1 }
-    $rows = if ($line -match 'rows=(\d+)') { [int]$Matches[1] } else { -1 }
-    $isNew = $line -match [regex]::Escape((Join-Path $work 'new'))
-    $ok = $gap -eq 4 -and (-not $isNew -or $rows -gt 100)
+    $v = @{}
+    foreach ($kv in [regex]::Matches($line, '(\w+)=(-?[\d,]+)')) { $v[$kv.Groups[1].Value] = $kv.Groups[2].Value }
+    $side = if ($line -match [regex]::Escape((Join-Path $work 'new'))) { 'new' } else { 'orig' }
+    $cleared = $line -match '-gui\\FileTypesMan\.exe'
+    $gap = [int]$v['gap']; $rows = [int]$v['rows']
+    $ok = $gap -eq 4 -and ($side -ne 'new' -or $rows -gt 100)
+    if ($side -eq 'new' -and $v['toolbarRGB'] -ne '240,240,240') { $ok = $false }
+    if ($cleared) { $geo[$side] = $v }
     if (-not $ok) { $fail++ }
-    Write-Host ('{0} FileTypesMan GUI {1}: splitter bar {2} px, {3} rows in the upper pane' -f ($(if ($ok) { 'PASS' } else { 'FAIL' })), $(if ($isNew) { 'new' } else { 'orig' }), $gap, $rows)
+    Write-Host ('{0} FileTypesMan GUI {1}{2}: splitter bar {3} px, {4} rows, panes {5}/{6} px, toolbar {7} px {8}' -f ($(if ($ok) { 'PASS' } else { 'FAIL' })), $side, $(if ($cleared) { ' cleared config' } else { ' /nosaveload' }), $gap, $rows, $v['upperH'], $v['lowerH'], $v['toolbarH'], $v['toolbarRGB'])
+}
+if ($geo.orig -and $geo.new) {
+    $why = @()
+    foreach ($k in 'frameW', 'frameH', 'toolbarH', 'upperTop', 'upperH', 'lowerH', 'lowerBottom', 'rows') { if ($geo.orig[$k] -ne $geo.new[$k]) { $why += "$k $($geo.orig[$k]) against $($geo.new[$k])" } }
+    if ($why.Count) { $fail++ }
+    Write-Host ('{0} FileTypesMan GUI cleared config: {1}' -f ($(if ($why.Count) { 'FAIL' } else { 'PASS' })), $(if ($why.Count) { $why -join ', ' } else { 'frame, toolbar, both panes and rows the same as the original' }))
 }
 exit [int]($fail -ne 0)

@@ -94,7 +94,6 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     m_split.SetSplitterExtendedStyle(m_split.GetSplitterExtendedStyle() | SPLIT_FIXEDBARSIZE);
     m_split.m_cxySplitBar = kSplitBarPixels;
     m_split.SetSplitterPanes(m_types, m_actions);
-    m_split.SetSplitterPosPct(33); // VerSplitLoc 21844/65535
 
     m_images.Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
     if (HICON hi = (HICON)::LoadImageW(ModuleHelper::GetResourceInstance(), MAKEINTRESOURCEW(IDI_SMALL), IMAGE_ICON, 16,
@@ -126,10 +125,42 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     return 0;
 }
 
+// sub_1400106C4 and sub_14001B458: the panes start one pixel below the toolbar
+// and end one pixel above the status bar. The bar top sits at area * VerSplitLoc
+// / 0x7FFF, recomputed at every size. A drag sets VerSplitLoc from where the bar
+// was left, and once used it is kept between 2000 and 30000, as the original
+// does.
+void CMainFrame::UpdateLayout(BOOL bResizeBars)
+{
+    RECT rc{};
+    GetClientRect(&rc);
+    RECT bars = rc;
+    UpdateBarsPosition(bars, bResizeBars);
+    if (!m_split.IsWindow())
+    {
+        return;
+    }
+    const int top = bars.top + 1;
+    const int area = std::max(1, static_cast<int>(bars.bottom - bars.top) - 2);
+    if (m_splitPosSet >= 0 && m_splitArea > 0 && m_split.GetSplitterPos() != m_splitPosSet)
+    {
+        m_splitLoc = static_cast<int>(static_cast<long long>(kSplitLocScale) * m_split.GetSplitterPos() / m_splitArea);
+    }
+    const long long loc = std::max(0, m_splitLoc);
+    const int pos = static_cast<int>(std::min<long long>(area * loc / kSplitLocScale, area));
+    m_splitLoc = std::clamp(m_splitLoc, kSplitLocMin, kSplitLocMax);
+    m_split.SetWindowPos(nullptr, rc.left, top, rc.right - rc.left, area, SWP_NOZORDER | SWP_NOACTIVATE);
+    m_split.SetSplitterPos(pos);
+    m_splitPosSet = m_split.GetSplitterPos();
+    m_splitArea = area;
+}
+
 void CMainFrame::CreateToolbar()
 {
     CToolBarCtrl tb;
-    tb.Create(m_hWnd, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS | CCS_NODIVIDER, 0,
+    // The original's CreateToolbarEx style 0x50010900 has no CCS_NODIVIDER, so the
+    // band carries the two-pixel divider at its top.
+    tb.Create(m_hWnd, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS, 0,
               IDC_TOOLBAR);
     tb.SetButtonStructSize(sizeof(TBBUTTON));
     PinToolbarLight(tb);
@@ -315,45 +346,16 @@ void CMainFrame::RefreshActions(int typeIndex)
     UpdateStatus();
 }
 
-namespace
-{
-    // Stable sort on a column's text, formatted once per row instead of twice per
-    // comparison (N-M3). Same comparison, so the same order as before.
-    template <class T>
-    void SortByColumn(std::vector<T>& rows, int col, bool asc)
-    {
-        std::vector<std::wstring> keys;
-        keys.reserve(rows.size());
-        for (const T& r : rows)
-        {
-            keys.push_back(r.column(col));
-        }
-        std::vector<size_t> order(rows.size());
-        std::iota(order.begin(), order.end(), size_t{0});
-        std::stable_sort(order.begin(), order.end(),
-                         [&](size_t a, size_t b)
-                         {
-                             const int c = _wcsicmp(keys[a].c_str(), keys[b].c_str());
-                             return asc ? (c < 0) : (c > 0);
-                         });
-        std::vector<T> sorted;
-        sorted.reserve(rows.size());
-        for (size_t i : order)
-        {
-            sorted.push_back(std::move(rows[i]));
-        }
-        rows.swap(sorted);
-    }
-}
-
+// The column text is formatted once per row instead of twice per comparison
+// (N-M3). The order is the original's qsort order (Columns.h).
 void CMainFrame::SortTypes()
 {
-    SortByColumn(m_items, m_typeSort, m_typeAsc);
+    SortRowsLikeOriginal(m_items, {SortKey{m_typeSort, m_typeAsc}}, kTypeTimeColumn);
 }
 
 void CMainFrame::SortActions()
 {
-    SortByColumn(m_acts, m_actSort, m_actAsc);
+    SortRowsLikeOriginal(m_acts, {SortKey{m_actSort, m_actAsc}}, kActionTimeColumn);
 }
 
 void CMainFrame::SelectExt(const std::wstring& ext)
@@ -1178,6 +1180,7 @@ void CMainFrame::LoadConfig()
     m_opt.dontLoadIcons = iniInt(L"DontLoadIcons", 0) != 0;
     m_opt.blackBackground = iniInt(L"BlackBackground", 0) != 0;
     m_opt.dontLoadHang = iniInt(L"DontLoadHangIcons", 1) != 0;
+    m_splitLoc = iniInt(L"VerSplitLoc", kSplitLocDefault);
     m_opt.markDisabled = iniInt(L"MarkDisabledActions", 1) != 0;
     m_opt.autoDeskRefresh = iniInt(L"AutoDesktopRefresh", 1) != 0;
     m_opt.showUrl = iniInt(L"ShowURLProtocols", 0) != 0;
@@ -1217,6 +1220,7 @@ void CMainFrame::SaveConfig()
     iniSetInt(L"DontLoadIcons", m_opt.dontLoadIcons);
     iniSetInt(L"BlackBackground", m_opt.blackBackground);
     iniSetInt(L"DontLoadHangIcons", m_opt.dontLoadHang);
+    iniSetInt(L"VerSplitLoc", m_splitLoc);
     iniSetInt(L"MarkDisabledActions", m_opt.markDisabled);
     iniSetInt(L"AutoDesktopRefresh", m_opt.autoDeskRefresh);
     iniSetInt(L"ShowURLProtocols", m_opt.showUrl);

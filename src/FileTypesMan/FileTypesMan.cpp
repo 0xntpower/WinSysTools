@@ -98,15 +98,17 @@ namespace
         return -1;
     }
 
-    // Apply the /sort switches (multiple, '~' prefix = descending) and /nosort.
+    // Apply the /sort switches (multiple, '~' prefix = descending) and /nosort,
+    // in the original's comparison order and with its qsort (Columns.h).
     template <class T>
-    void applySort(const std::vector<std::wstring>& a, std::vector<T>& rows, const ColumnDef* defs, int count)
+    void applySort(const std::vector<std::wstring>& a, std::vector<T>& rows, const ColumnDef* defs, int count,
+                   int timeColumn)
     {
         if (indexOf(a, L"/nosort") >= 0)
         {
             return;
         }
-        std::vector<std::pair<int, bool>> keys; // column, ascending
+        std::vector<SortKey> keys;
         for (size_t i = 0; i + 1 < a.size(); ++i)
         {
             if (_wcsicmp(a[i].c_str(), L"/sort") == 0)
@@ -121,26 +123,15 @@ namespace
                 int col = columnFromToken(tok, defs, count);
                 if (col >= 0)
                 {
-                    keys.emplace_back(col, asc);
+                    keys.push_back(SortKey{col, asc});
                 }
             }
         }
         if (keys.empty())
         {
-            keys.emplace_back(0, true);
+            keys.push_back(SortKey{0, true});
         }
-        // Stable-sort from the last key to the first so earlier keys dominate.
-        for (auto it = keys.rbegin(); it != keys.rend(); ++it)
-        {
-            int col = it->first;
-            bool asc = it->second;
-            std::stable_sort(rows.begin(), rows.end(),
-                             [&](const T& x, const T& y)
-                             {
-                                 int c = _wcsicmp(x.column(col).c_str(), y.column(col).c_str());
-                                 return asc ? (c < 0) : (c > 0);
-                             });
-        }
+        SortRowsLikeOriginal(rows, keys, timeColumn);
     }
 
     // /s* <file>: export and quit. With /SelectedExt, export that extension's actions.
@@ -183,7 +174,7 @@ namespace
             {
                 acts = EnumerateActions(*match, true, true);
             }
-            applySort(a, acts, kActionColumns, kActionColumnCount);
+            applySort(a, acts, kActionColumns, kActionColumnCount, kActionTimeColumn);
             ExportRequest r;
             r.colDefs = kActionColumns;
             r.columns = allColumns(kActionColumnCount);
@@ -199,7 +190,7 @@ namespace
         }
 
         auto types = EnumerateFileTypes(optsFromArgs(a));
-        applySort(a, types, kTypeColumns, kTypeColumnCount);
+        applySort(a, types, kTypeColumns, kTypeColumnCount, kTypeTimeColumn);
         ExportRequest r;
         r.colDefs = kTypeColumns;
         r.columns = allColumns(kTypeColumnCount);

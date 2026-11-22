@@ -10,11 +10,11 @@
 //             for an empty cell, & < > " escaped
 //   XML       <?xml version="1.0" ?>, the root from the title, one element per
 //             field named after its lowercased title with spaces as '_'
+//   Tabular   each field cut and padded to its column's fixed width plus a space,
+//             the widths from the original's column tables (Columns.h)
 //
 // Both panes export with the title "File Types List", as in the original. The
 // credit line links to this repository instead of nirsoft.net (analysis note).
-// Tabular keeps the rebuild's own column widths: the original uses fixed widths
-// per column that are not recovered yet (analysis note).
 //
 // The markup formats used to be narrowed to the ANSI code page after escaping, so
 // best-fit mapping could turn a fullwidth '<' into a real one (S-M16). The
@@ -157,20 +157,17 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     }
     case ExportFormat::Tabular:
     {
-        // Fixed per-column character widths derived from the pixel widths, each value
-        // truncated to width-1 then padded. No header row.
+        // sub_14000DD2C: every field is "%-W.Ws " with the column's own width W, so
+        // a value is cut at W characters, padded to W and followed by one space.
+        // No header row.
         for (int r = 0; r < req.rowCount; ++r)
         {
             for (int c : cols)
             {
-                int w = std::max(10, req.colDefs[c].width / 7);
+                const size_t w = static_cast<size_t>(std::max(0, req.colDefs[c].tabular));
                 std::wstring v = cell(r, c);
-                if ((int)v.size() > w - 1)
-                {
-                    v.resize(w - 1);
-                }
                 v.resize(w, L' ');
-                out += v;
+                out += v + L" ";
             }
             out += L"\r\n";
         }

@@ -354,7 +354,8 @@ Fidelity restored (2026-11-22): the encodings, the Text, Tab, HTML and XML layou
 actions report title now match the original. Before this pass only the comma format had been
 compared.
 
-Not fixed, recorded. The whole types export of 2026-11-22 against the original's, row by row
+Not fixed, recorded (all of it settled in the F3b cleanup pass below, the MIME rows as a
+deliberate deviation). The whole types export of 2026-11-22 against the original's, row by row
 (same 1209 rows, same order for every row with an extension), differs in 72 rows, all of them
 the same in the build from before this pass:
 - 42 rows with no extension (the Applications and perceived types) are the same set in
@@ -379,3 +380,89 @@ dialog, no timeout):
   4 pixels on both, and the rebuild's worker scan fills 1209 rows.
 - The comma export of the whole list is line for line the same as the pre-change build's,
   the seeded row's time aside.
+
+## Cleanup pass (2026-11-22, F3b): the 72 rows, Tabular and the pane split
+
+IDA on `FileTypesMan.exe` (a copy of the database, the shipped one has a stale unpacked set
+beside it). Captured from the original in one elevated batch on a private desktop, with
+synthetic `.rewsf3b` and `.rewsf3c` associations under `HKCU\Software\Classes`, removed
+afterwards.
+
+- **Sort and the 42 tied rows.** `sub_14000F1B8` sorts with the msvcrt `qsort` over the
+  records in their current order. `CompareFunction` tries each sort key in turn
+  (`sub_14000F080`): the record compare at vtable slot 1 first, which is `CompareFileTime`
+  for the Modified Time column of types (11) and the Last Modified column of actions (4), and
+  `_wcsicmp` on the column text otherwise, negated for a descending key. Rows that tie on
+  every key are left where `qsort` puts them, which is why the 42 rows with no extension came
+  out in another order from the rebuild's stable sort. `SortRowsLikeOriginal` (`Columns.h`)
+  now does the same with `qsort_s`. FileTypesManTests checks it against the `qsort` exported
+  by `msvcrt.dll` on tie-heavy lists of up to 1209 rows. The export, the GUI sort and `/sort`
+  all go through it, and the time columns now sort by time instead of by their text.
+- **Product columns, the 22 rows.** In `sub_140003018` the Default Icon names a file only when
+  it has a comma: it is cut at the last comma, a leading quote drops the text from the last
+  quote on, the environment strings are expanded, a path with a backslash goes through
+  `GetLongPathNameW`, and a bare name is put in the system folder only, existing or not. The
+  `zipfldr.dll` types have `C:\WINDOWS\system32\zipfldr.dll` with no comma, so the original
+  reads no version info for them. The rebuild stripped a numeric index if there was one and
+  tried the Windows folder after the system folder. `TypeVersionFile` now follows the
+  original for type rows. Action rows keep their own path (the process filename), which
+  already matched.
+- **Tabular.** `sub_14000DD2C` writes each field as `%-W.Ws ` with W from the +36 field of
+  the 48-byte column entries (`unk_140023230`, `dword_1400235F0`): 20 for every types column,
+  and for actions 20, except Command-Line, Icon and Process Filename 100, the four DDE
+  columns 32, and In SystemFileAssociations, Registry Key and Extended 10. A value is cut at W
+  characters, padded to W and followed by one space. `ColumnDef::tabular` carries the widths.
+- **MIME type, the 8 rows.** `sub_140007BCC` reads `Content Type` (and `PerceivedType`) into
+  a 63-character field, so a longer value fails the read and the column stays empty.
+  Deliberate deviation (2026-11-22): the rebuild keeps the full value, as the guide allows
+  for a fixed-buffer truncation. This is the only difference left in the whole types list.
+- **The split between the panes.** `sub_14001B458` puts the bar top at
+  `area * VerSplitLoc / 0x7FFF`, where the area is the client height less the toolbar and
+  the status bar and one pixel for each (`sub_1400106C4` leaves a one-pixel gap under the
+  toolbar and over the status bar). With the default 21844 the upper pane gets two thirds.
+  After a layout or a drag the value is kept between 2000 and 30000. The rebuild used a fixed
+  33 percent, so its upper pane got one third, and it neither read nor wrote `VerSplitLoc`.
+  It now lays the panes out the same way (`CMainFrame::UpdateLayout`), loads and saves
+  `VerSplitLoc` in `[General]` after `DontLoadHangIcons`, as the original's serializer
+  `sub_140001F84` orders it, and takes a drag into the value.
+- **Toolbar divider.** The original's `CreateToolbarEx` style is `0x50010900`, without
+  `CCS_NODIVIDER`, so its band is two pixels taller and draws the divider. The rebuild had
+  `CCS_NODIVIDER`. It now uses the original's style.
+- **`/nosaveload`.** `sub_140015148` skips the whole config load, and the settings object
+  (`operator new` of 0xAA0 bytes in `sub_140016F94`) is never initialised apart from
+  `DontLoadHangIcons`. In practice the fresh heap is zero, so the original runs with
+  `VerSplitLoc` 0 (the upper pane 0 pixels tall), `ShowApplicationsTypes` 0 (1179 rows
+  instead of 1210, no Applications), `ShowInfoTip`, `MarkDisabledActions`,
+  `AutoDesktopRefresh` and `ExtractResourceCaption` 0. Deliberate deviation (2026-11-22): the
+  rebuild uses the documented defaults under `/nosaveload`, since the original's values are
+  uninitialised memory. With the config cleared (no `.cfg`), the original uses the defaults
+  and its panes are 245 and 119 pixels.
+
+Observed and left: when `GetLongPathNameW` fails for a Default Icon path that does not exist,
+the original reads the version info of whatever its stack buffer held from the previous row.
+The rebuild reads none. None of the rows on this machine hit it.
+
+Validation:
+
+- The elevated batch, original against the HEAD build and the changed build: the types list
+  in comma (default sort, `/nosort`, `/sort 11`, `/sort ~2 /sort 1`) and Tabular, and the
+  `.txt`, `.reg` and `.rewsf3b` actions in Tabular. The HEAD build differed in 74, 32, 1210,
+  655 and 1210 lines of the types exports and in every Tabular action line. The changed build
+  differs only in the 9 rows whose MIME type is longer than 63 characters (8 real ones and
+  the seed), in every export, and is identical in every actions export. The seeds pin the two
+  version-info rules: `.rewsf3b` has a Default Icon without a comma (no Product columns),
+  `.rewsf3c` has `explorer.exe,0`, which the original looks for in the system folder only.
+- `integration.ps1 -Elevated` with REWS_TARGETS, extended in this pass: every earlier check
+  passes, the whole types list in comma, Tabular and `/sort 11 /sort ~1` form is the
+  original's line for line apart from the 8 long MIME types, the `.reg` actions in Tabular are
+  identical, and with the config cleared both tools measure frame 640 x 480, toolbar 28
+  pixels, upper pane from y 29, panes 245 and 119 pixels, lower pane ending at y 397, 1209
+  rows, toolbar band 240,240,240. Before this pass the rebuild's toolbar was 26 pixels and its
+  panes 121 and 247. Under `/nosaveload` the original measures 0 and 364 with 1178 rows, the
+  rebuild 245 and 119 with 1209 (the deviation above).
+- `tests\FileTypesManTests`: Debug, Release and Asan x64 pass, Analyze builds. New:
+  `SortRowsLikeOriginal` against `msvcrt.dll`'s `qsort`, the time column, `TypeVersionFile`
+  on the comma, quote, bare-name, missing-file and overlong cases, and the Tabular layout and
+  width table. The batch runner's `measure` takes the tool's arguments and logs the toolbar
+  height and colour and the pane positions.
+- `tests\build-matrix.ps1 -Only FileTypesMan` 2 of 2 clean, hardening 2 binaries clean.

@@ -134,6 +134,10 @@ struct EnumOptions
 };
 std::vector<FileType> EnumerateFileTypes(const EnumOptions& opt);
 
+// The file whose version info fills the Product columns of a type row, from its
+// Default Icon value, or empty when the original reads none (sub_140003018).
+[[nodiscard]] std::wstring TypeVersionFile(const std::wstring& defaultIcon);
+
 // Read one extension or pseudo-type key into out, for the update after an edit.
 // False when the key does not exist.
 [[nodiscard]] bool ReadFileType(const std::wstring& name, const EnumOptions& opt, FileType& out);

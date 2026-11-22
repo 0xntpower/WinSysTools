@@ -57,7 +57,16 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     DECLARE_FRAME_WND_CLASS(L"FileTypesMan", IDR_MAIN_MENU)
 
     static constexpr int kSplitBarPixels = 4; // the original's bar, measured (O-H3)
+    // VerSplitLoc: the bar top as a share of 0x7FFF of the area between the bars,
+    // kept between 2000 and 30000 once used (sub_14001B458).
+    static constexpr int kSplitLocDefault = 21844;
+    static constexpr int kSplitLocMin = 2000;
+    static constexpr int kSplitLocMax = 30000;
+    static constexpr int kSplitLocScale = 0x7FFF;
     CHorSplitterWindow m_split;
+    int m_splitLoc = kSplitLocDefault;
+    int m_splitPosSet = -1; // the bar position the last layout set, to notice a drag
+    int m_splitArea = 0;    // the area height of that layout
     CListViewCtrl m_types, m_actions;
     CImageList m_images;
 
@@ -144,6 +153,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
+    void UpdateLayout(BOOL bResizeBars = TRUE);
     void CreateToolbar();
     void UpdateMenuChecks();
 

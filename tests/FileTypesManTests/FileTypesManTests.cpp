@@ -11,8 +11,9 @@
 //   --batch <list> <log>     run each line of list on a private desktop and log
 //                            the result. A line is
 //                              run|<timeout s>|<work folder>|<command line>
-//                              measure|<exe>|<work folder>[|<settle ms>]
-//                            measure starts the tool, waits for both list panes,
+//                              measure|<exe>|<work folder>[|<settle ms>[|<args>]]
+//                            measure starts the tool (with /nosaveload, or with
+//                            args, "-" for none), waits for both list panes,
 //                            logs the gap between them (the splitter bar) and the
 //                            row count of the upper pane, then ends the tool, so
 //                            it never saves a config.
@@ -91,6 +92,58 @@ namespace
         return TRUE;
     }
 
+    // The toolbar's height and the colour of its empty area, a few pixels in
+    // from the right edge at mid height, captured with PrintWindow.
+    struct ToolbarProbe
+    {
+        int height = -1;
+        std::string rgb = "none";
+    };
+
+    ToolbarProbe ProbeToolbar(HWND frame)
+    {
+        ToolbarProbe out;
+        const HWND tb = ::FindWindowExW(frame, nullptr, TOOLBARCLASSNAMEW, nullptr);
+        RECT r{};
+        if (tb == nullptr || !::GetWindowRect(tb, &r))
+        {
+            return out;
+        }
+        const int w = r.right - r.left;
+        const int h = r.bottom - r.top;
+        out.height = h;
+        if (w <= 10 || h <= 0)
+        {
+            return out;
+        }
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        const HDC dc = ::CreateCompatibleDC(nullptr);
+        const HBITMAP bmp = dc ? ::CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        if (bmp != nullptr)
+        {
+            const HGDIOBJ old = ::SelectObject(dc, bmp);
+            if (::PrintWindow(tb, dc, 0))
+            {
+                const COLORREF c = ::GetPixel(dc, w - 5, h / 2);
+                out.rgb = std::to_string(GetRValue(c)) + "," + std::to_string(GetGValue(c)) + "," +
+                          std::to_string(GetBValue(c));
+            }
+            ::SelectObject(dc, old);
+            ::DeleteObject(bmp);
+        }
+        if (dc != nullptr)
+        {
+            ::DeleteDC(dc);
+        }
+        return out;
+    }
+
     bool Start(const std::wstring& cmd, const std::wstring& cwd, PROCESS_INFORMATION& pi)
     {
         STARTUPINFOW si{};
@@ -125,6 +178,11 @@ namespace
         {
             log << "desktop failed " << ::GetLastError() << "\r\n";
             return 2;
+        }
+        // On the private desktop too, so PrintWindow reaches the tools' windows.
+        if (!::SetThreadDesktop(reinterpret_cast<HDESK>(desk.get())))
+        {
+            log << "setthreaddesktop failed " << ::GetLastError() << "\r\n";
         }
         std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         std::wstring text(raw.size(), L'\0');
@@ -170,14 +228,22 @@ namespace
             }
             else if (line.rfind(L"measure|", 0) == 0)
             {
-                const auto p = Split(line, L'|', 4);
+                const auto p = Split(line, L'|', 5);
                 if (p.size() < 3)
                 {
                     continue;
                 }
                 const DWORD settle = p.size() > 3 ? static_cast<DWORD>(_wtoi(p[3].c_str())) : kScanSettleMs;
+                // The tool's arguments, /nosaveload unless a fifth field says
+                // otherwise. "-" starts it with none, so a work folder without a
+                // .cfg is the cleared config.
+                std::wstring toolArgs = L" /nosaveload";
+                if (p.size() > 4)
+                {
+                    toolArgs = p[4] == L"-" ? std::wstring() : L" " + p[4];
+                }
                 PROCESS_INFORMATION pi{};
-                if (!Start(rews::test::QuoteArg(p[1]) + L" /nosaveload", p[2], pi))
+                if (!Start(rews::test::QuoteArg(p[1]) + toolArgs, p[2], pi))
                 {
                     log << "start-failed " << ::GetLastError() << " " << Narrow(p[1]) << "\r\n";
                     continue;
@@ -209,10 +275,17 @@ namespace
                     const HWND top = a.top <= b.top ? lists[0] : lists[1];
                     RECT frame{};
                     ::GetWindowRect(f.frame, &frame);
+                    RECT client{};
+                    ::GetClientRect(f.frame, &client);
+                    POINT origin{0, 0};
+                    ::ClientToScreen(f.frame, &origin);
                     const LRESULT rows = ::SendMessageW(top, LVM_GETITEMCOUNT, 0, 0);
-                    log << "measure gap=" << (lower.top - upper.bottom) << " upperH=" << (upper.bottom - upper.top)
+                    const ToolbarProbe tb = ProbeToolbar(f.frame);
+                    log << "measure toolbarH=" << tb.height << " toolbarRGB=" << tb.rgb << " gap=" << (lower.top - upper.bottom) << " upperH=" << (upper.bottom - upper.top)
                         << " lowerH=" << (lower.bottom - lower.top) << " frameW=" << (frame.right - frame.left)
-                        << " frameH=" << (frame.bottom - frame.top) << " rows=" << rows << " " << Narrow(p[1]) << "\r\n";
+                        << " frameH=" << (frame.bottom - frame.top) << " rows=" << rows
+                        << " upperTop=" << (upper.top - origin.y) << " lowerBottom=" << (lower.bottom - origin.y)
+                        << " clientH=" << client.bottom << " " << Narrow(p[1]) << "\r\n";
                 }
                 else
                 {
@@ -377,6 +450,16 @@ namespace
                      L"bgcolor=#FFFFFF nowrap>open\r\n<tr><td bgcolor=\"E0E0E0\" nowrap><b>Command-Line</b><td "
                      L"bgcolor=#FFFFFF nowrap>&quot;a.exe&quot; &quot;%1&quot;\r\n</table><p>\r\n\r\n</body></html>");
 
+        // Tabular: "%-W.Ws " per field with the column's width (sub_14000DD2C).
+        CHECK(BuildReport(Request({{L"open", std::wstring(25, L'x')}}), ExportFormat::Tabular) ==
+              L"open" + std::wstring(17, L' ') + std::wstring(20, L'x') + L" \r\n");
+        CHECK(kActionColumns[5].tabular == 100 && kActionColumns[7].tabular == 32 &&
+              kActionColumns[13].tabular == 10 && kActionColumns[19].tabular == 20);
+        for (const ColumnDef& c : kTypeColumns)
+        {
+            CHECK(c.tabular == 20);
+        }
+
         // Every format but Comma is UTF-16LE with a BOM, Comma is ANSI.
         const fs::path tab = dir / L"one.tab";
         CHECK(WriteReport(tab.wstring(), one, ExportFormat::Tab));
@@ -426,8 +509,122 @@ namespace
         }
     }
 
+    // ---- the sort order (the 42 tied rows) -------------------------------------------
+    // The oracle is the qsort the original imports from msvcrt.dll, run on the same
+    // index array with the same _wcsicmp comparison.
+    struct SortRow
+    {
+        std::wstring key;
+        std::wstring second;
+        size_t tag = 0;
+        FILETIME modifiedTime{};
+        std::wstring column(int col) const
+        {
+            return col == 0 ? key : second;
+        }
+    };
+
+    thread_local const std::vector<SortRow>* g_oracleRows = nullptr;
+
+    int __cdecl OracleCompare(const void* a, const void* b)
+    {
+        const SortRow& x = (*g_oracleRows)[*static_cast<const size_t*>(a)];
+        const SortRow& y = (*g_oracleRows)[*static_cast<const size_t*>(b)];
+        const int c = _wcsicmp(x.key.c_str(), y.key.c_str());
+        return c != 0 ? c : -_wcsicmp(x.second.c_str(), y.second.c_str());
+    }
+
+    void TestSort()
+    {
+        using QsortFn = void(__cdecl*)(void*, size_t, size_t, int(__cdecl*)(const void*, const void*));
+        const HMODULE crt = ::LoadLibraryExW(L"msvcrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        CHECK(crt != nullptr);
+        const auto msvcrtQsort = crt ? reinterpret_cast<QsortFn>(::GetProcAddress(crt, "qsort")) : nullptr;
+        CHECK(msvcrtQsort != nullptr);
+        if (msvcrtQsort == nullptr)
+        {
+            return;
+        }
+        const wchar_t* const keys[] = {L"", L"", L"", L".a", L".B", L".b", L".c", L"x"};
+        unsigned seed = 7;
+        auto next = [&seed]
+        {
+            seed = seed * 1103515245u + 12345u;
+            return (seed >> 16) & 0x7FFF;
+        };
+        int mismatches = 0;
+        for (size_t n : {size_t{0}, size_t{1}, size_t{2}, size_t{7}, size_t{8}, size_t{9}, size_t{40}, size_t{300},
+                         size_t{1209}})
+        {
+            for (int round = 0; round < 4; ++round)
+            {
+                std::vector<SortRow> rows(n);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    rows[i].key = keys[next() % std::size(keys)];
+                    rows[i].second = (round & 1) ? keys[next() % std::size(keys)] : L"";
+                    rows[i].tag = i;
+                }
+                std::vector<size_t> expected(n);
+                std::iota(expected.begin(), expected.end(), size_t{0});
+                g_oracleRows = &rows;
+                msvcrtQsort(expected.data(), n, sizeof(size_t), OracleCompare);
+                g_oracleRows = nullptr;
+
+                std::vector<SortRow> sorted = rows;
+                SortRowsLikeOriginal(sorted, {SortKey{0, true}, SortKey{1, false}}, kTypeTimeColumn);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    mismatches += sorted[i].tag != expected[i] ? 1 : 0;
+                }
+            }
+        }
+        CHECK(mismatches == 0);
+
+        // The time column compares the FILETIME, not the text.
+        std::vector<SortRow> timed(3);
+        timed[0].modifiedTime.dwLowDateTime = 30;
+        timed[1].modifiedTime.dwLowDateTime = 10;
+        timed[2].modifiedTime.dwLowDateTime = 20;
+        for (size_t i = 0; i < timed.size(); ++i)
+        {
+            timed[i].tag = i;
+        }
+        SortRowsLikeOriginal(timed, {SortKey{1, true}}, 1);
+        CHECK(timed[0].tag == 1 && timed[1].tag == 2 && timed[2].tag == 0);
+        ::FreeLibrary(crt);
+    }
+
+    // ---- the Product columns of a type row (the 22 rows) --------------------------------
+    void TestTypeVersionFile()
+    {
+        wchar_t sys[MAX_PATH] = {};
+        const UINT n = ::GetSystemDirectoryW(sys, MAX_PATH);
+        CHECK(n > 0 && n < MAX_PATH);
+        const std::wstring sysDir(sys);
+        // No comma, no file: zipfldr-style Default Icons read no version info.
+        CHECK(TypeVersionFile(L"%SystemRoot%\\system32\\zipfldr.dll").empty());
+        CHECK(TypeVersionFile(L"\"%SystemRoot%\\system32\\shell32.dll\"").empty());
+        CHECK(TypeVersionFile(L"").empty());
+        // A bare name goes to the system folder only, existing or not.
+        CHECK(_wcsicmp(TypeVersionFile(L"shell32.dll,3").c_str(), (sysDir + L"\\shell32.dll").c_str()) == 0);
+        CHECK(_wcsicmp(TypeVersionFile(L"explorer.exe,0").c_str(), (sysDir + L"\\explorer.exe").c_str()) == 0);
+        // Cut at the last comma, quotes dropped, environment expanded, made long.
+        CHECK(_wcsicmp(TypeVersionFile(L"%SystemRoot%\\system32\\imageres.dll,-68").c_str(),
+                       (sysDir + L"\\imageres.dll").c_str()) == 0);
+        CHECK(_wcsicmp(TypeVersionFile(L"\"%SystemRoot%\\system32\\imageres.dll\",-68").c_str(),
+                       (sysDir + L"\\imageres.dll").c_str()) == 0);
+        // A path that does not exist gives nothing (GetLongPathNameW fails).
+        CHECK(TypeVersionFile(L"C:\\rews-fixture-none\\x.dll,0").empty());
+        // Hostile: overlong and comma-only values stay bounded.
+        CHECK(TypeVersionFile(std::wstring(5000, L'a') + L",0").empty());
+        CHECK(TypeVersionFile(L",") == sysDir + L"\\");
+    }
+
     void RunChecks()
     {
+        TestSort();
+        TestTypeVersionFile();
         const std::wstring sub = L"Software\\rews-g5-ftm-" + std::to_wstring(::GetCurrentProcessId());
         HKEY root = nullptr;
         CHECK(::RegCreateKeyExW(HKEY_CURRENT_USER, sub.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &root, nullptr) ==
