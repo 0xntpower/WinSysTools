@@ -16,8 +16,13 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
 #include "Addin.h"
 #include "Columns.h"
 #include "Export.h"
@@ -25,7 +30,8 @@
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>, public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
 public:
     DECLARE_FRAME_WND_CLASS(L"OfficeIns", IDR_MAIN_MENU)
@@ -71,7 +77,7 @@ public:
     }
 
     BEGIN_MSG_MAP(CMainFrame)
-        MSG_WM_ERASEBKGND(OnEraseBkgnd)
+        CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
         MESSAGE_HANDLER(m_findMsg, OnFindReplace)
@@ -101,7 +107,6 @@ public:
         COMMAND_RANGE_HANDLER(ID_CONNECTED_NO, ID_CONNECTED_YES, OnChangeConnected)
         CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-    LRESULT OnEraseBkgnd(CDCHandle dc) { return FillFrameBtnFace(m_hWnd, dc); }
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT)
@@ -242,11 +247,11 @@ public:
 
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d add-in(s), %d Selected", (int)m_items.size(), sel);
-        else         wsprintfW(buf, L"%d add-in(s)", (int)m_items.size());
-        ::SetWindowTextW(m_hWndStatusBar, buf);
+        const int sel = m_list.GetSelectedCount();
+        const int count = static_cast<int>(m_items.size());
+        const std::wstring text = sel > 0 ? rews::FormatW(L"%d add-in(s), %d Selected", count, sel)
+                                          : rews::FormatW(L"%d add-in(s)", count);
+        ::SetWindowTextW(m_hWndStatusBar, text.c_str());
     }
 
     // ---- selection helpers ---------------------------------------------
@@ -295,7 +300,7 @@ public:
     {
         auto sel = SelectedItems();
         if (sel.empty()) return 0;
-        CopyToClipboard(BuildReport(sel, m_visible, ExportFormat::Tab));
+        (void)rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_visible, ExportFormat::Tab), rews::Privacy::Normal);
         return 0;
     }
 
@@ -332,17 +337,20 @@ public:
 
     void ShowHtmlReport(const std::vector<Addin>& items)
     {
-        wchar_t tmp[MAX_PATH], dir[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        ::GetTempFileNameW(dir, L"ofi", 0, tmp);
-        std::wstring html = tmp; html += L".html";
-        WriteReport(html, items, m_visible, ExportFormat::HtmlHorizontal);
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        // Created link-safe in %TEMP% (S-M7), written, closed, then opened.
+        auto report = rews::CreateTempReport(L"ofi");
+        if (!report) return;
+        const bool written = rews::WriteAll(report->file.get(),
+                                            BuildReportAnsi(items, m_visible, ExportFormat::HtmlHorizontal, CP_ACP));
+        report->file.reset();
+        if (written)
+            ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     LRESULT OnChooseColumns(WORD, WORD, HWND, BOOL&)
     {
-        CColumnsDlg dlg(m_visible);
+        // Widths stay the frame's own: RebuildColumns uses m_width, as before.
+        CColumnsDlg dlg(kColumns, {}, m_visible, {});
         if (dlg.DoModal(m_hWnd) == IDOK)
         {
             m_visible = dlg.m_visible;
@@ -407,7 +415,12 @@ public:
                              static_cast<DWORD>((last.size() + 1) * sizeof(wchar_t)));
             ::RegCloseKey(k);
         }
-        ::ShellExecuteW(nullptr, L"open", L"regedit.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        // By its full Windows-folder path, never through the search path (S-M4).
+        wchar_t windir[MAX_PATH] = {};
+        const UINT n = ::GetWindowsDirectoryW(windir, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return;
+        const std::wstring exe = std::wstring(windir, n) + L"\\regedit.exe";
+        ::ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     // ---- Change Start Mode / Connected ----------------------------------
@@ -431,8 +444,11 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
-        m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        // The dialog deletes itself in OnFinalMessage once it exists. Until
+        // Create succeeds it is owned here, so a failed Create frees it (B-L12).
+        auto dlg = std::make_unique<CFindReplaceDialog>();
+        if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr) return 0;
+        m_pFind = dlg.release();
         return 0;
     }
 
@@ -480,20 +496,6 @@ public:
         return 0;
     }
 
-    void CopyToClipboard(const std::wstring& text)
-    {
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
-    }
-
     // ---- config (.cfg INI, [General], matching the original v1.05+ store) ----
     static std::vector<BYTE> parseHexBytes(const std::wstring& s)
     {
@@ -511,8 +513,7 @@ public:
     {
         const BYTE* p = static_cast<const BYTE*>(data);
         std::wstring s;
-        wchar_t b[4];
-        for (size_t i = 0; i < n; ++i) { wsprintfW(b, i ? L" %02X" : L"%02X", p[i]); s += b; }
+        for (size_t i = 0; i < n; ++i) s += i ? rews::FormatW(L" %02X", p[i]) : rews::FormatW(L"%02X", p[i]);
         return s;
     }
 
@@ -563,9 +564,8 @@ public:
     {
         if (m_noSaveLoad) return;
         ::WritePrivateProfileStringW(L"General", L"ShowGridLines", m_gridLines ? L"1" : L"0", m_cfgPath.c_str());
-        wchar_t num[16];
-        wsprintfW(num, L"%d", m_saveFilterIndex); ::WritePrivateProfileStringW(L"General", L"SaveFilterIndex", num, m_cfgPath.c_str());
-        wsprintfW(num, L"%d", m_sortCol);         ::WritePrivateProfileStringW(L"General", L"Sort", num, m_cfgPath.c_str());
+        ::WritePrivateProfileStringW(L"General", L"SaveFilterIndex", std::to_wstring(m_saveFilterIndex).c_str(), m_cfgPath.c_str());
+        ::WritePrivateProfileStringW(L"General", L"Sort", std::to_wstring(m_sortCol).c_str(), m_cfgPath.c_str());
 
         WINDOWPLACEMENT p{ sizeof(p) };
         GetWindowPlacement(&p);

@@ -123,7 +123,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
     if (runExportCli(a, remote)) return 0;
 
     PinToLightMode(); // keep controls light, matching the original on a dark-mode system
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES };
     ::InitCommonControlsEx(&icc);
 
