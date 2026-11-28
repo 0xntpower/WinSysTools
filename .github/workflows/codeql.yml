@@ -42,7 +42,7 @@ jobs:
           $msb = & $vswhere -latest -version '[17.14,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
           if (-not $msb) { throw 'No VS 2022 17.14 instance with the v143 tools and ATL on this runner' }
           "MSBUILD=$msb" | Out-File $env:GITHUB_ENV -Append
-      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: c-cpp
           build-mode: manual
