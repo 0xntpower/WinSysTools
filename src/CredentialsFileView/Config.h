@@ -10,6 +10,7 @@
 // shared config layer encodes them. The login password is never persisted.
 #pragma once
 #include "Columns.h"
+#include "../common/CfgIni.h"
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -51,17 +52,11 @@ struct Config
         resetColumns();
     }
 
+    // The module path at any length, its extension (never a dot in a folder name)
+    // replaced by .cfg, as sub_140007E14 builds it.
     [[nodiscard]] static std::wstring DefaultPath()
     {
-        wchar_t exe[MAX_PATH]{};
-        ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring p = exe;
-        size_t dot = p.rfind(L'.');
-        if (dot != std::wstring::npos)
-        {
-            p.resize(dot);
-        }
-        return p + L".cfg";
+        return cfgini::DefaultPath();
     }
 
     void resetColumns()
@@ -87,9 +82,7 @@ struct Config
         };
         auto gs = [&](const wchar_t* n)
         {
-            wchar_t buf[1024]{};
-            ::GetPrivateProfileStringW(L"General", n, L"", buf, 1024, f);
-            return std::wstring(buf);
+            return cfgini::GetStr(path, n); // any length, a long folder path is not cut
         };
 
         markOddEvenRows = gi(L"MarkOddEvenRows", markOddEvenRows) != 0;
@@ -179,10 +172,11 @@ struct Config
         ss(L"CredentialsFolders3", credFolder3);
         si(L"Sort", sortAscending ? sortColumn : -sortColumn);
 
-        ss(L"Columns", saveColumns());
+        const std::vector<BYTE> columns = saveColumns();
+        cfgini::PutBlob(p, L"Columns", columns.data(), columns.size(), cfgini::BlobEnd::NoTrailingSpace);
         if (havePlacement)
         {
-            ss(L"WinPos", toHex(&placement, sizeof(placement)));
+            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 
@@ -205,24 +199,9 @@ struct Config
     }
 
   private:
-    // The INI layer encodes a blob as space-separated uppercase hex bytes ("%02X ").
-    [[nodiscard]] static std::wstring toHex(const void* data, size_t bytes)
-    {
-        const BYTE* p = static_cast<const BYTE*>(data);
-        std::wstring s;
-        s.reserve(bytes * 3);
-        static const wchar_t* hx = L"0123456789ABCDEF";
-        for (size_t i = 0; i < bytes; ++i)
-        {
-            if (i)
-            {
-                s += L' ';
-            }
-            s += hx[p[i] >> 4];
-            s += hx[p[i] & 0xF];
-        }
-        return s;
-    }
+    // A blob is uppercase hex bytes separated by one space, with no trailing space:
+    // the original's writer (FUN_140011e64, rea) prints "%2.2X " per byte and then
+    // ends the string on the last space, which is cfgini::BlobEnd::NoTrailingSpace.
     [[nodiscard]] static std::vector<BYTE> fromHex(const std::wstring& s)
     {
         auto nib = [](wchar_t c) -> int
@@ -264,7 +243,7 @@ struct Config
     }
 
     // Columns blob: array of (WORD width, WORD columnIndex), display order.
-    [[nodiscard]] std::wstring saveColumns() const
+    [[nodiscard]] std::vector<BYTE> saveColumns() const
     {
         std::vector<BYTE> blob;
         for (size_t i = 0; i < visibleColumns.size(); ++i)
@@ -276,7 +255,7 @@ struct Config
             blob.push_back(c & 0xFF);
             blob.push_back((c >> 8) & 0xFF);
         }
-        return toHex(blob.data(), blob.size());
+        return blob;
     }
     void loadColumns(const std::wstring& hex)
     {

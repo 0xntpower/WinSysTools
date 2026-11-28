@@ -7,6 +7,8 @@
 #include "Scan.h"
 #include "Usage.h"
 
+#include "../common/AnsiArgs.h"
+
 #include <cstdio>
 #include <cstdlib>
 
@@ -28,9 +30,15 @@ namespace
     }
 } // namespace
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     using namespace strings;
+
+    // Full buffering: on a console or NUL the CRT leaves stdout unbuffered, so
+    // each character of a found string was its own write (C-H1). Every stderr
+    // line below is preceded by a flush, so the order on a shared console holds.
+    static char outBuffer[1 << 16];
+    std::setvbuf(stdout, outBuffer, _IOFBF, sizeof(outBuffer));
 
     const bool noBanner = StripSwitch(argc, argv, "-nobanner", "/nobanner");
     const bool acceptEula = StripSwitch(argc, argv, "-accepteula", "/accepteula");
@@ -82,6 +90,12 @@ int main(int argc, char** argv)
             if (cfg.maxBytes == 0)
             {
                 return PrintUsage(argv[0]);
+            }
+            // The original scans the whole file for any negative value. Taken as a
+            // byte count it became a read of nearly 4 GiB into the 64 KiB buffer (S-L30).
+            if (cfg.maxBytes < 0)
+            {
+                cfg.maxBytes = -1;
             }
         }
         else if (ArgEquals(arg, "-f", "/f"))
@@ -140,6 +154,7 @@ int main(int argc, char** argv)
     }
 
     Walk(resolved, cfg, true);
+    std::fflush(stdout);
 
     if (cfg.filesScanned == 0)
     {
@@ -150,4 +165,11 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "No strings found.\n\n");
     }
     return 0;
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

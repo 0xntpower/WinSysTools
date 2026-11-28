@@ -2,6 +2,9 @@
 // field layout of the original. See analysis/PsService.md for the sub_ map.
 #pragma once
 
+#include <map>
+#include <utility>
+
 #include "ServiceUtil.h"
 
 namespace psservice
@@ -95,7 +98,10 @@ namespace psservice
         }
 
         SERVICE_STATUS status = {};
-        ::QueryServiceStatus(service, &status);
+        if (!::QueryServiceStatus(service, &status))
+        {
+            status = {}; // the fields print as zero, as when the call was ignored
+        }
 
         std::wprintf(L"SERVICE_NAME: %s\n", name);
         std::wprintf(L"DISPLAY_NAME: %s\n", config->lpDisplayName);
@@ -149,11 +155,11 @@ namespace psservice
                                                                                     : L"IGNORES_SHUTDOWN)\n");
         }
 
-        std::wprintf(L"\tWIN32_EXIT_CODE\t  : %-2d (0x%x)\n", status.dwWin32ExitCode, status.dwWin32ExitCode);
-        std::wprintf(L"\tSERVICE_EXIT_CODE : %-2d (0x%x)\n", status.dwServiceSpecificExitCode,
+        std::wprintf(L"\tWIN32_EXIT_CODE\t  : %-2d (0x%x)\n", static_cast<int>(status.dwWin32ExitCode), status.dwWin32ExitCode);
+        std::wprintf(L"\tSERVICE_EXIT_CODE : %-2d (0x%x)\n", static_cast<int>(status.dwServiceSpecificExitCode),
                      status.dwServiceSpecificExitCode);
         std::wprintf(L"\tCHECKPOINT\t  : 0x%x\n", status.dwCheckPoint);
-        std::wprintf(L"\tWAIT_HINT\t  : %d ms\n", status.dwWaitHint);
+        std::wprintf(L"\tWAIT_HINT\t  : %d ms\n", static_cast<int>(status.dwWaitHint));
         std::wprintf(L"\n");
     }
 
@@ -236,13 +242,13 @@ namespace psservice
         {
             std::wprintf(L"\tCOMMAND\t  : %s\n", actions->lpCommand);
         }
-        std::wprintf(L"\tFAIL_RESET_PERIOD : %d seconds\n", actions->dwResetPeriod);
+        std::wprintf(L"\tFAIL_RESET_PERIOD : %d seconds\n", static_cast<int>(actions->dwResetPeriod));
         for (DWORD i = 0; i < actions->cActions; ++i)
         {
             const int type = actions->lpsaActions[i].Type;
             const wchar_t* label = (type >= 0 && type <= 3) ? kActionLabels[type] : L"";
             // The original prints the raw SC_ACTION.Delay without converting its ms unit.
-            const DWORD delay = actions->lpsaActions[i].Delay;
+            const int delay = static_cast<int>(actions->lpsaActions[i].Delay); // %d, as the original
             if (i == 0)
             {
                 std::wprintf(L"\tFAILURE_ACTIONS\t  : %s\tDELAY: %d seconds\n", label, delay);
@@ -257,7 +263,12 @@ namespace psservice
     inline void PrintServiceConfig(SC_HANDLE service, const wchar_t* name)
     {
         DWORD needed = 0;
-        ::QueryServiceConfigW(service, nullptr, 0, &needed);
+        // A size probe: it fails by design and leaves the size in needed. Any other
+        // failure leaves needed at zero, and the real call below reports it.
+        if (::QueryServiceConfigW(service, nullptr, 0, &needed) || ::GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        {
+            needed = 0;
+        }
         std::vector<BYTE> buffer(needed);
         auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer.data());
         if (!::QueryServiceConfigW(service, config, needed, &needed))
@@ -299,7 +310,7 @@ namespace psservice
         PrintErrorControl(config->dwErrorControl);
         std::wprintf(L"\tBINARY_PATH_NAME  : %s\n", config->lpBinaryPathName);
         std::wprintf(L"\tLOAD_ORDER_GROUP  : %s\n", config->lpLoadOrderGroup);
-        std::wprintf(L"\tTAG\t\t  : %d\n", config->dwTagId);
+        std::wprintf(L"\tTAG\t\t  : %d\n", static_cast<int>(config->dwTagId));
         std::wprintf(L"\tDEPENDENCIES\t  : %s\n", config->lpDependencies);
         if (*config->lpDependencies != 0)
         {
@@ -316,7 +327,7 @@ namespace psservice
         std::wprintf(L"\n");
     }
 
-    [[nodiscard]] inline std::wstring AceAccountName(PSID sid)
+    [[nodiscard]] inline std::wstring LookupAceAccount(PSID sid)
     {
         wchar_t name[260] = {};
         wchar_t domain[260] = {};
@@ -340,6 +351,24 @@ namespace psservice
             ::LocalFree(text);
         }
         return result;
+    }
+
+    // The account for an ACE's SID, looked up once per SID and target (C-L3). A
+    // full `security` listing names about ten SIDs across a few hundred ACEs, and
+    // against a remote machine each lookup is an RPC.
+    [[nodiscard]] inline std::wstring AceAccountName(PSID sid)
+    {
+        static std::map<std::pair<std::wstring, std::vector<BYTE>>, std::wstring> cache;
+        const auto* bytes = static_cast<const BYTE*>(sid);
+        std::pair<std::wstring, std::vector<BYTE>> key{g_machine, std::vector<BYTE>(bytes, bytes + ::GetLengthSid(sid))};
+        const auto found = cache.find(key);
+        if (found != cache.end())
+        {
+            return found->second;
+        }
+        std::wstring name = LookupAceAccount(sid);
+        cache.emplace(std::move(key), name);
+        return name;
     }
 
     inline void PrintAceAccess(DWORD mask)
@@ -401,10 +430,53 @@ namespace psservice
         }
     }
 
+    // The ACE list of a service DACL. A null DACL grants everyone everything.
+    inline void PrintDaclEntries(PACL dacl)
+    {
+        if (dacl != nullptr)
+        {
+            for (WORD i = 0; i < dacl->AceCount; ++i)
+            {
+                void* acePtr = nullptr;
+                if (!::GetAce(dacl, i, &acePtr))
+                {
+                    continue;
+                }
+                // The original prints [ALLOW] for type 0 and [DENY] for any other
+                // type, and reads a SID at offset 8 of every ACE (sub_140004450).
+                // Only the allowed and denied ACEs, plain or callback, have their
+                // SID there. An object ACE would hand LookupAccountSid the GUID
+                // bytes, so it is skipped (S-L39).
+                auto* header = static_cast<ACE_HEADER*>(acePtr);
+                const bool allowed =
+                    header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+                const bool denied =
+                    header->AceType == ACCESS_DENIED_ACE_TYPE || header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE;
+                if (!allowed && !denied)
+                {
+                    continue;
+                }
+                std::wprintf(allowed ? L"\t[ALLOW] " : L"\t[DENY]  ");
+                auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(acePtr);
+                std::wprintf(L"%s\n", AceAccountName(&ace->SidStart).c_str());
+                PrintAceAccess(ace->Mask);
+            }
+        }
+        else
+        {
+            std::wprintf(L"\t[ALLOW] Builtin\\Everyone: ALL\n");
+        }
+    }
+
     inline void PrintServiceSecurity(SC_HANDLE service, const wchar_t* name)
     {
         DWORD needed = 0;
-        ::QueryServiceConfigW(service, nullptr, 0, &needed);
+        // A size probe: it fails by design and leaves the size in needed. Any other
+        // failure leaves needed at zero, and the real call below reports it.
+        if (::QueryServiceConfigW(service, nullptr, 0, &needed) || ::GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+        {
+            needed = 0;
+        }
         std::vector<BYTE> configBuffer(needed);
         auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(configBuffer.data());
         if (!::QueryServiceConfigW(service, config, needed, &needed))
@@ -416,7 +488,10 @@ namespace psservice
 
         constexpr SECURITY_INFORMATION kInfo = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         DWORD sdNeeded = 0;
-        ::QueryServiceObjectSecurity(service, kInfo, nullptr, 0, &sdNeeded);
+        if (::QueryServiceObjectSecurity(service, kInfo, nullptr, 0, &sdNeeded))
+        {
+            ::SetLastError(ERROR_INVALID_DATA); // a probe with no buffer cannot succeed
+        }
         if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER)
         {
             std::wprintf(L"Error querying security of %s on %s:\n", name, g_machine.c_str());
@@ -447,26 +522,7 @@ namespace psservice
         std::wprintf(L"\tACCOUNT: %s\n", config->lpServiceStartName);
         std::wprintf(L"\tSECURITY:\n");
 
-        if (dacl != nullptr)
-        {
-            for (WORD i = 0; i < dacl->AceCount; ++i)
-            {
-                void* acePtr = nullptr;
-                if (!::GetAce(dacl, i, &acePtr))
-                {
-                    continue;
-                }
-                auto* header = static_cast<ACE_HEADER*>(acePtr);
-                std::wprintf(header->AceType == ACCESS_ALLOWED_ACE_TYPE ? L"\t[ALLOW] " : L"\t[DENY]  ");
-                auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(acePtr);
-                std::wprintf(L"%s\n", AceAccountName(&ace->SidStart).c_str());
-                PrintAceAccess(ace->Mask);
-            }
-        }
-        else
-        {
-            std::wprintf(L"\t[ALLOW] Builtin\\Everyone: ALL\n");
-        }
+        PrintDaclEntries(dacl);
         std::wprintf(L"\n");
     }
 } // namespace psservice

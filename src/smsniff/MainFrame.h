@@ -21,9 +21,10 @@
 #include <vector>
 #include <string>
 #include <algorithm>
-#include <fstream>
+#include <memory>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "Columns.h"
 #include "Config.h"
 #include "Packet.h"
@@ -33,7 +34,9 @@
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"SmartSniff", IDR_MAIN_MENU)
@@ -48,10 +51,16 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     std::vector<SsPacket> m_packets;
     uint32_t m_captureIp = 0;
     std::vector<Connection> m_all;  // every parsed conversation
-    std::vector<Connection> m_view; // the protocol-filtered, sorted view
+    std::vector<size_t> m_view;     // indices into m_all, protocol-filtered and sorted (2B.S-M1)
+    int m_renderedItem = -1;        // the row the lower pane shows, -1 for none
+
+    const Connection& viewAt(int row) const
+    {
+        return m_all[m_view[static_cast<size_t>(row)]];
+    }
 
     HACCEL m_hAccel = nullptr;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr; // owned by the dialog, which deletes itself
     UINT m_uFindMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
 
     int m_upperH = 0; // upper pane height, drives the splitter
@@ -68,7 +77,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     if (uMsg == m_uFindMsg)
     {
         OnFindReplaceMsg(lParam);
@@ -127,8 +136,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     COMMAND_ID_HANDLER(ID_EXIT, OnExit)
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-
-    LRESULT OnEraseBkgnd(CDCHandle dc);
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
@@ -214,7 +221,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     LRESULT OnExit(WORD, WORD, HWND, BOOL&);
 
     void SyncChecks();
-    void CopyToClipboard(const std::wstring& text);
+    void ShowError(DWORD code);
     void OnDestroy();
 
   private:

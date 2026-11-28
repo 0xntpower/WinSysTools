@@ -6,11 +6,16 @@
 // in little-endian 16-bit fields, one pair per visible column, matching the layout
 // the original stores. The legacy registry root Software\0xntpower\HeapMemView is
 // removed by the /deleteregkey switch.
+//
+// A file the original wrote (tests\fixtures\cfg\HeapMemView_original.cfg) shows the
+// blob bytes joined by single spaces with no trailing space, and the keys in the
+// order SaveSettings uses, WinPos, Columns and Sort last.
 #pragma once
 #include <windows.h>
 #include <string>
 #include <vector>
 #include "Columns.h"
+#include "../common/CfgIni.h"
 
 struct Settings
 {
@@ -67,8 +72,8 @@ inline std::wstring ConfigPath()
 namespace cfgdetail
 {
     // The original stores blob values as uppercase hex bytes separated by a
-    // single space ("%2.2X "), read back by pairing non-space hex characters
-    // (sub_14000DC88 / sub_1400044D8). Match that on-disk format exactly.
+    // single space with none after the last, read back by pairing non-space hex
+    // characters (sub_14000DC88 / sub_1400044D8). Match that on-disk format exactly.
     inline std::vector<BYTE> parseHexBytes(const std::wstring& s)
     {
         std::vector<BYTE> out;
@@ -96,31 +101,16 @@ namespace cfgdetail
         wchar_t b[8] = {};
         for (size_t i = 0; i < n; ++i)
         {
-            swprintf(b, 8, L"%2.2X ", p[i]);
+            swprintf(b, 8, i + 1 < n ? L"%2.2X " : L"%2.2X", p[i]);
             s += b;
         }
         return s;
     }
-    inline int getInt(const wchar_t* key, int def, const std::wstring& path)
-    {
-        return static_cast<int>(::GetPrivateProfileIntW(L"General", key, def, path.c_str()));
-    }
-    inline std::wstring getStr(const wchar_t* key, const std::wstring& path)
-    {
-        wchar_t buf[4096] = {};
-        ::GetPrivateProfileStringW(L"General", key, L"", buf, static_cast<DWORD>(std::size(buf)), path.c_str());
-        return buf;
-    }
-    inline void putInt(const wchar_t* key, int v, const std::wstring& path)
-    {
-        wchar_t b[16] = {};
-        swprintf(b, 16, L"%d", v);
-        ::WritePrivateProfileStringW(L"General", key, b, path.c_str());
-    }
-    inline void putStr(const wchar_t* key, const std::wstring& v, const std::wstring& path)
-    {
-        ::WritePrivateProfileStringW(L"General", key, v.c_str(), path.c_str());
-    }
+    // Section [General] through cfgini, values read at any length (A-H1).
+    inline int getInt(const wchar_t* key, int def, const std::wstring& path) { return cfgini::GetInt(path, key, def); }
+    inline std::wstring getStr(const wchar_t* key, const std::wstring& path) { return cfgini::GetStr(path, key); }
+    inline void putInt(const wchar_t* key, int v, const std::wstring& path) { cfgini::PutInt(path, key, v); }
+    inline void putStr(const wchar_t* key, const std::wstring& v, const std::wstring& path) { cfgini::PutStr(path, key, v); }
 } // namespace cfgdetail
 
 inline void LoadSettings(Settings& s, const std::wstring& path)
@@ -212,7 +202,6 @@ inline void SaveSettings(const Settings& s, const std::wstring& path, const std:
     putStr(L"LastProcess", s.lastProcess, path);
     putInt(L"DisplayMemoryAddress", s.displayMemoryAddress, path);
     putInt(L"AutoSortOnRefresh", s.autoSortOnRefresh, path);
-    putInt(L"Sort", s.sortColumn, path);
 
     if (s.havePlacement)
     {
@@ -230,4 +219,5 @@ inline void SaveSettings(const Settings& s, const std::wstring& path, const std:
         blob.push_back((c >> 8) & 0xFF);
     }
     putStr(L"Columns", hexBytes(blob.data(), blob.size()), path);
+    putInt(L"Sort", s.sortColumn, path);
 }

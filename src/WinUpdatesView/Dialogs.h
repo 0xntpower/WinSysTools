@@ -101,7 +101,7 @@ public:
 
     BOOL OnInitDialog(CWindow, LPARAM)
     {
-        CComboBox combo = GetDlgItem(IDC_ADV_LOADFROM);
+        CComboBox combo{GetDlgItem(IDC_ADV_LOADFROM)};
         combo.AddString(L"This computer, using API");
         combo.AddString(L"This computer, read database file directly");
         combo.AddString(L"External database file");
@@ -115,7 +115,7 @@ public:
 
     LRESULT OnOK(WORD, WORD, HWND, BOOL&)
     {
-        CComboBox combo = GetDlgItem(IDC_ADV_LOADFROM);
+        CComboBox combo{GetDlgItem(IDC_ADV_LOADFROM)};
         m_cfg.loadFrom = combo.GetCurSel() + 1;
         m_cfg.stopWinUpdatesService = IsDlgButtonChecked(IDC_ADV_STOPSVC) == BST_CHECKED;
         m_cfg.externalFilename = getText(IDC_ADV_EXTFILE);

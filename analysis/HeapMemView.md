@@ -26,7 +26,9 @@ selected block as a hex dump.
 - `/nosaveload` -- do not read or write the configuration file.
 - `/savelangfile` -- write the translation template `HeapMemView_lng.ini` and quit.
 - `/deleteregkey` -- `RegDeleteKey HKCU\Software\NirSoft\HeapMemView` and quit. That
-  registry root is the legacy store, the live configuration is an INI file.
+  registry root is the legacy store, the live configuration is an INI file. (Since
+  2026-11-18 the rebuild deletes `HKCU\Software\0xntpower\HeapMemView` instead, see
+  Recreation credit.)
 
 This build has no `/s*` export or action switches. Those were added to other NirSoft
 tools later.
@@ -179,8 +181,9 @@ the first rows match block for block -- header 0x1090740 size 80, 0x10907a0 size
 heap handle 0x1090000 at segment 0. Live heap contents shift between runs, so the exact
 block count drifts by a few blocks and the volatile rows differ, which is why the heap
 list and the column mapping are compared rather than the full row set. The toolbar renders
-its icons rather than a dark box. Screenshot of the top strip at
-`analysis/HeapMemView-gui.png`.
+its icons rather than a dark box. Measured 2026-11-22 with `tests\gui\ui-loop.ps1` on
+quietrun's hidden desktop, config cleared: original and rebuild 640 x 480 at the same
+position, show 1, toolbar empty area 240,240,240 in dark mode.
 
 ## Deviations
 - The recreation is a Unicode build using the W APIs, where the original is ANSI. This
@@ -198,7 +201,7 @@ original keeps settings in `HeapMemView.cfg` next to the executable, section
 `[General]` (ANSI), with the legacy `HKCU\Software\NirSoft\HeapMemView` only cleared by
 `/deleteregkey`. Confirmed again in `sub_14000B114`. The blob hex format was wrong,
 though: the recreation wrote lowercase packed hex (`%02x`), while the original writes
-uppercase bytes separated by one space (`%2.2X `), confirmed in the blob writer
+uppercase bytes separated by one space (superseded 2026-11-22: a file the original wrote no space after the last byte, and its keys end WinPos, Columns, Sort), confirmed in the blob writer
 `sub_14000DC88` through `sub_1400044D8` and the paired reader that skips spaces. The
 recreation `hexBytes` and `parseHexBytes` were changed to the uppercase space-separated
 format and to skip spaces when reading, so `WinPos` and `Columns` are byte-compatible
@@ -241,3 +244,99 @@ ClCompile list. The `OnEraseBkgnd` to `FillFrameBtnFace` hand-off and the
   filled the upper list with 91 heap blocks and set the caption to
   `HeapMemView - Notepad.exe [PID]`. Only the block count was read back, never any heap
   content of the inspected process.
+
+## Elevation
+
+The manifest has no `trustInfo`, so the original and the rebuild run asInvoker. The scan
+opens the target for reading, so it lists the heaps of processes the user's token may
+read. A process of another user or a protected one needs the tool started elevated, as
+with the original.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b put the recreation credit in the About dialog and moved the registry root
+that `/deleteregkey` removes from `HKCU\Software\NirSoft\HeapMemView` to
+`HKCU\Software\0xntpower\HeapMemView`. The live settings are in `HeapMemView.cfg` and did
+not move. The HTML reports carry no link, so no export byte changed.
+
+## Review fix pass (2026-11-22)
+
+Rows N-H1, N-M6, T-H6, Q-M13, B-L5, 1A-L4, S-M7, T-H5, T-M9, B-L12, B-L2, A-H1, A-M5, D-H1,
+D-H4 and D-M11 of the review.
+
+What IDA showed (`sub_140002074` the driver, `sub_140004C68` the NT6+ walker):
+
+- The driver opens the target with `PROCESS_ALL_ACCESS` only and shows an empty list when
+  that fails, with no message.
+- The walker counts a read as good when any byte came back, whatever
+  `ReadProcessMemory` returned, and after a read that returned nothing it steps 4 KiB.
+  Entries are 16-byte aligned, so an entry never crosses a page.
+- It follows the segment list only when the link's low 12 bits are 0x10. On Windows 10
+  and 11 the link at segment offset 0x18 points at the next segment's own link, so its
+  low bits are 0x18 and the original walks the first segment of each heap only. The
+  rebuild keeps that, so both list the same blocks. A heap that grew past its first
+  segment shows only the blocks of that segment in both.
+- A segment header it cannot read makes it read the same address again forever. The
+  rebuild ends that heap instead.
+
+Code:
+- **Walk (N-H1).** The walker reads each readable range of the target in 64 KiB windows
+  and parses the entries out of the window, and takes all the 4 KiB steps over an
+  unreadable range in one move. The memory map is asked once per region, not once per
+  window: `VirtualQueryEx` walks the page tables to the region's end, so a query per
+  window made a large committed range quadratic. The walk stops at the end of the
+  segment's own reservation, before an address would wrap, and at 4,194,304 blocks.
+  It opens the target for `PROCESS_VM_READ` with the query right first and falls back to
+  the original's `PROCESS_ALL_ACCESS` last. The scan runs on a `std::jthread`, hands the
+  result back with `rews::PostOwned`, and a Refresh asked for during a scan runs after it.
+- **Reads (N-M6).** One read handle per selected process (`ProcessMemory`) serves the Data
+  Preview, the lower pane and Export Memory Data, where each read opened and closed the
+  process before. Find reuses one row buffer. The lower pane is rebuilt when the focused
+  row changes, not on every item notification.
+- **Errors (A-M5).** `EnumerateHeapBlocks` returns `rews::ScanResult`. When the process or
+  its heap list cannot be opened, the second status bar part shows where and why.
+- **Output (Q-M13, S-M7, S-L10).** Reports are written through `rews::Utf8FileWriter` and
+  every write is checked. Export Memory Data writes a block only when it can be read in
+  full and deletes a file whose write failed. The HTML report is `hmvXXXX.tmp.html` in
+  `%TEMP%` as before, made with `rews::CreateTempReport`. XML drops C0 controls other than
+  tab, CR and LF. The Data Preview already turns control bytes into dots, so real rows
+  never held one.
+- **Config (T-M9, A-H1).** Values read and written through `cfgini`. The round trip of a
+  file the original wrote found two differences, both fixed: the blobs ended in a space
+  the original does not write, and Sort was written before WinPos and Columns.
+- The pre-Windows 2000 check, the `GetVersionExW` call behind it and the pre-Vista walker
+  are gone (B-L5), the rebuild runs on Windows 10 and later only. `InitCommonControls`
+  removed, `CoInitialize` is `rews::ComInit` STA (B-L2). `CopyToClipboard` is
+  `rews::CopyTextToClipboard` (1A-L4). A Find dialog that fails to open is deleted
+  (B-L12). Every fixed-buffer `swprintf` of a title, status text or path is
+  `rews::FormatW`.
+
+Deliberate deviation (2026-11-22, A-M5): a scan that cannot open the process shows the
+error in the status bar. The original shows an empty list and nothing else. The list and
+every export are still empty.
+
+Deliberate deviation (2026-11-22, N-H1): the target is opened for reading before
+`PROCESS_ALL_ACCESS` is tried, so a process that grants read but not full access is
+listed, where the original lists nothing.
+
+Deliberate deviation (2026-11-22, Q-M13): Export Memory Data skips a block that can no
+longer be read in full, and removes a file whose write failed. The original writes
+whatever it read.
+
+Validation (all through quietrun, no dialog, no timeout, every helper a process the test
+started and killed):
+- `tests\HeapMemViewTests`: Debug, Release and Asan x64 pass, Analyze builds. The walker
+  and the original's algorithm (kept in the test as the oracle) list the same blocks of a
+  helper heap of 20,000 blocks, with and without the size filter, in 52 reads against
+  about 20,000. A helper whose LastValidEntry points far past its segment is scanned in a
+  few milliseconds. A stop request, an unopenable process (`OpenProcess` error), the read
+  handle, export rows with the hostile sentinels (no raw markup, strict XML, no C0 left),
+  failed writes, and the config fixture `tests\fixtures\cfg\HeapMemView_original.cfg`
+  written by the original with invented values, loaded and saved back byte for byte.
+- `tests\HeapMemViewTests\integration.ps1`: the original and the rebuild each pick the
+  same frozen helper in Select Process. Both report 16179 Memory Blocks.
+- `tests\HeapMemViewTests\perf\scan1m.ps1`: a heap of 1,000,000 blocks in 2,093 reads
+  (0.0021 per entry), 0.08 to 0.22 s against 1.1 to 2.2 s for the original algorithm on
+  the same helper, same blocks. The corrupt LastValidEntry case takes under 0.01 s.
+- `tests\gui\ui-loop.ps1 -Case heapmemview`: 640 x 480 at the same position, toolbar
+  240,240,240 on both.

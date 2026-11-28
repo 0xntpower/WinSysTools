@@ -6,8 +6,7 @@ version 3.14, an MFC x64 application. SHA-256
 `e2a2a818ab71c388fa2e4d4af6a1abbeb32c9fcbaa22ec7e7c0cc8a044639662`.
 
 Project at `src/WinObj/`. Built with VS 2022 Community MSBuild, v143, stdcpp20,
-Unicode, static CRT, x64 Debug and Release. Not added to any solution per the
-request.
+Unicode, static CRT, x64 Debug and Release. Built from `sysinternals.sln`.
 
 ## What it does
 
@@ -52,15 +51,13 @@ rendered listing. Session opened and closed cleanly.
   dialogs 100 / 103 / 107 / 226, accelerators 128, the icon set, the version
   block and the string table.
 
-### Manifest note (deliberate deviation)
+### Manifest
 
-The real `Winobj64.exe` manifest is **asInvoker**, not requireAdministrator. The
-binary runs unelevated and offers elevation from inside through the Run As
-Administrator command. The request asked for a requireAdministrator manifest and
-for launching through the elevated launcher, so the recreation ships a
-**requireAdministrator** manifest. This is the one intentional departure from the
-original binary and is recorded here. Flip the manifest to asInvoker to match the
-original byte-for-byte if that is preferred.
+The real `Winobj64.exe` manifest is asInvoker. The recreation embeds the same
+level through `res/WinObj.manifest`. Elevation is offered from inside through Run
+As Administrator, as in the original. An earlier version of this note, the `.rc`
+comments and the project comment claimed a requireAdministrator manifest. That
+was never what the binary carried (2A I-6, 3B D-M10), and all three now say asInvoker.
 
 ## Implementation
 
@@ -86,8 +83,9 @@ original byte-for-byte if that is preferred.
 
 ## Validation
 
-Both the original and the recreation were launched elevated through
-`.tools/launch-elevated.ps1` and captured at the same integrity level. Object
+Both the original and the recreation were launched elevated through the
+elevated launcher kept with the originals (`rews\.tools\launch-elevated.ps1`, not
+part of this repo) and captured at the same integrity level. Object
 counts differ run to run because transient named objects (Jobs, Events, ports)
 come and go, so those were normalized out of the comparison.
 
@@ -147,8 +145,8 @@ MSBuild src\WinObj\WinObj.vcxproj /p:Configuration=Debug   /p:Platform=x64
 MSBuild src\WinObj\WinObj.vcxproj /p:Configuration=Release /p:Platform=x64
 ```
 
-Both configurations build clean. The only warnings are the `/Ob2` to `/Ob3`
-override from the shared `Directory.Build.targets`, shared by every tool.
+Both configurations build with no warnings under the repo policy (`/W4 /WX
+/permissive-`) since the 2026-11-22 review pass, with no opt-out left in the project.
 
 ## Header and unit split (MainFrame.cpp)
 
@@ -159,7 +157,7 @@ The `CMainFrame` method bodies were moved out of `MainFrame.h` into a new
 `WinObj.cpp`. All WinObj sources were re-run through clang-format, and both
 Debug and Release x64 rebuilt clean with only the shared `/Ob3` override note.
 
-Re-validated after the split, elevated through `.tools/launch-elevated.ps1`:
+Re-validated after the split, elevated through the same launcher outside this repo:
 
 - **Opens and populates.** The namespace tree fills from the root with all the
   expected top-level nodes present, among them `\`, `\Device`,
@@ -188,3 +186,68 @@ Re-validated after the split, elevated through `.tools/launch-elevated.ps1`:
   reference, or the map macros fail to bind the handler.
 - Every method moved out here. There were no trivial one-line accessors worth
   keeping inline, so the header is pure declarations.
+
+## Review fix pass (2026-11-22)
+
+Rows from `.full-review\fix-index.md`, group G2. Everything was checked against
+`Winobj64.exe` 3.14 in IDA where the row touches behaviour.
+
+- **Settings file (A-M2).** The finding assumed the original keeps its settings in
+  the registry. IDA shows it does not: `sub_1400310B0` builds
+  `%LOCALAPPDATA%\Sysinternals\WinObj.ini` (CSIDL 28, creating the Sysinternals
+  folder), `sub_14003B980` reads it and `sub_14003BBA0` writes it, all in section
+  `[General]` with `AlwaysOnTop` and `UpdateInterval` as `%d`, `Font` as a 92-byte
+  LOGFONTW struct (all zero when no font was chosen), `WindowPlacement` as a 44-byte
+  struct and `Theme` as a string. The recreation wrote `WinObj.ini` beside the exe
+  in section `[Settings]`, which fails under a read-only folder. It now uses the
+  original's file, section, keys and formats through `Settings.h`, so the two share
+  one settings file. A save of the defaults is byte-identical to the original's
+  file (WinObjTests), and a seeded file gives both binaries the same 900x700 frame
+  at 200,150.
+- **NT structures (A-M8).** `NtObjMgr.cpp` uses `common\NtDefs.h`, whose layouts
+  carry size checks for both architectures. The NTSTATUS constants are now
+  `static_cast` (S-L28).
+- **Overlong paths (S-L28).** A path longer than 32,767 characters no longer wraps
+  in the USHORT byte count. It is refused before any native call, where a
+  65,538-byte name used to open the root.
+- **Security descriptor ownership (S-L28, B-L2).** `QuerySecurity` returns a
+  `UniqueLocal`, handed to ACLUI with `release()`. The Security page object is held
+  by a `CComPtr`, and COM initialisation goes through the `ComInit` guard.
+- **Scan errors (A-M5).** `EnumerateDirectory` returns a `ScanResult`. A directory
+  that cannot be opened or read shows the failing call and the system text in the
+  second status bar part, for example
+  `NtOpenDirectoryObject: The system cannot find the file specified.`, where the
+  recreation showed `0 objects`. The original's own handling of this case was not
+  traced, the lead decision for A-M5 applies.
+- **Refresh (W-L1).** The auto-refresh tick re-reads the directory but leaves the
+  list alone when nothing changed, and keeps the selected object selected by name
+  when something did.
+- **Tree (W-L2).** The tree is filled one level at a time, when a node is first
+  expanded. A node gets its expand button only when it has a child directory, so
+  the tree looks as before. Measured unelevated: 20 nodes at start instead of 33,
+  and 33 after Expand All, the same as the eager walk.
+- **Shared units.** EULA gate through `common\Eula.h` (A-M3), with the original's
+  checks confirmed in `sub_1400032D0` and `sub_140002A30`: HKLM and HKCU
+  `Software\Sysinternals`, then the per-app key, and the per-app flag written on
+  every accepted run. Copy commands through `common\Clipboard.h` (1A-L4). The
+  toolbar erase fix through `common\LightToolbarFrame.h` (A-H1).
+- **Build (B-M2, F0a-7).** The C4100 at `Dialogs.h` is fixed and the
+  `RewsDisableWarnings` opt-out is gone. Debug and Release x64 build with no
+  warnings and pass `check-hardening.ps1`.
+
+Validation: `tests\WinObjTests` (62 checks in Debug, Release and Asan, plus the
+Analyze build) covers the namespace walk against a named event the test owns, the
+failure paths, the overlong path, and the settings file against the original's
+bytes with hostile values. `tests\WinObjTests\ui.cases.psd1` asserts the rebuild's
+toolbar reads 240,240,240 at 1920x1023 in dark mode.
+
+### Deliberate deviation (2026-11-22)
+
+- Settings moved from `WinObj.ini` beside the exe, section `[Settings]`, to the
+  original's `%LOCALAPPDATA%\Sysinternals\WinObj.ini`, section `[General]`.
+  Settings saved by earlier builds of the recreation are not migrated.
+- The default update interval is the original's 2 seconds instead of 5.
+- The tree pane width is no longer saved, as in the original. Each run starts at
+  the default width.
+- A directory that cannot be read shows why in the status bar instead of
+  `0 objects` (A-M5 lead decision).

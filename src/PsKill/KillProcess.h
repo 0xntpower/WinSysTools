@@ -5,7 +5,10 @@
 
 #include "ProcessSnapshot.h"
 
+#include <cstddef>
 #include <cstdio>
+#include <optional>
+#include <span>
 
 namespace pskill
 {
@@ -19,6 +22,10 @@ namespace pskill
 
     // The named-pipe request and response packet is a fixed 0x118 bytes.
     constexpr DWORD kRemotePacketSize = 0x118;
+
+    // How long the client waits for the helper to take the request and to
+    // answer it. The original waits forever (C-L9).
+    constexpr DWORD kRemoteTimeoutMs = 60000;
 
     // The 0x118-byte request and response exchanged with the PSKLLSVC service.
     // The request sets isName, then either name or pid, plus the tree flag. The
@@ -37,22 +44,48 @@ namespace pskill
 #pragma pack(pop)
 
     static_assert(sizeof(RemotePacket) == kRemotePacketSize);
+    static_assert(offsetof(RemotePacket, pid) == 0x108);
+    static_assert(offsetof(RemotePacket, status) == 0x110);
+    static_assert(offsetof(RemotePacket, count) == 0x114);
 
     // Terminate one process by PID. Mirrors sub_140004A10: open with terminate and
     // synchronize rights, confirm the process has not already signalled, then
     // terminate with exit code 1. Returns 0 on success, otherwise the error code.
-    [[nodiscard]] inline DWORD KillProcessById(DWORD pid)
+    //
+    // A PID taken from the snapshot comes with the creation time the snapshot saw.
+    // The handle is then checked against it before the kill, so a PID the system
+    // reused for a new process since the snapshot is reported as gone (code 87)
+    // instead of killed (S-L35).
+    [[nodiscard]] inline DWORD KillProcessById(DWORD pid, std::optional<long long> createTime = std::nullopt)
     {
-        const ProcessHandle process(::OpenProcess(kKillAccess, FALSE, pid));
-        if (!process.Valid())
+        const DWORD access = createTime ? kKillAccess | PROCESS_QUERY_LIMITED_INFORMATION : kKillAccess;
+        const rews::UniqueHandle process(::OpenProcess(access, FALSE, pid));
+        if (!process)
         {
             return ::GetLastError();
         }
-        if (::WaitForSingleObject(process.Get(), 0) != WAIT_TIMEOUT)
+        if (createTime)
+        {
+            FILETIME created = {};
+            FILETIME exited = {};
+            FILETIME kernel = {};
+            FILETIME user = {};
+            if (!::GetProcessTimes(process.get(), &created, &exited, &kernel, &user))
+            {
+                return ::GetLastError();
+            }
+            const long long started =
+                static_cast<long long>((static_cast<ULONGLONG>(created.dwHighDateTime) << 32) | created.dwLowDateTime);
+            if (started != *createTime)
+            {
+                return ERROR_INVALID_PARAMETER;
+            }
+        }
+        if (::WaitForSingleObject(process.get(), 0) != WAIT_TIMEOUT)
         {
             return kAlreadyExited;
         }
-        if (!::TerminateProcess(process.Get(), 1))
+        if (!::TerminateProcess(process.get(), 1))
         {
             return ::GetLastError();
         }
@@ -69,7 +102,7 @@ namespace pskill
     // which is correct for the ordinary case and skips the race rescan.
     [[nodiscard]] inline DWORD KillLocal(const char* name, DWORD pid, bool tree, DWORD& count)
     {
-        EnablePrivilege("SeDebugPrivilege");
+        static_cast<void>(EnablePrivilege("SeDebugPrivilege")); // the original ignores the result too
         count = 0;
 
         if (name == nullptr && !tree)
@@ -88,7 +121,7 @@ namespace pskill
             return ERROR_ACCESS_DENIED;
         }
 
-        std::set<DWORD> targets;
+        KillSet targets;
         if (name != nullptr)
         {
             for (const auto& p : procs)
@@ -101,7 +134,7 @@ namespace pskill
                     }
                     else
                     {
-                        targets.insert(p.pid);
+                        targets.emplace(p.pid, p.createTime);
                     }
                 }
             }
@@ -114,9 +147,9 @@ namespace pskill
         }
 
         DWORD lastError = ERROR_INVALID_PARAMETER;
-        for (const DWORD target : targets)
+        for (const auto& [target, created] : targets)
         {
-            const DWORD err = KillProcessById(target);
+            const DWORD err = KillProcessById(target, created);
             if (err == 0)
             {
                 ++count;
@@ -129,39 +162,149 @@ namespace pskill
         return count != 0 ? 0 : lastError;
     }
 
+    // What the helper sends back in the status and count fields.
+    struct RemoteReply
+    {
+        DWORD status = 0;
+        DWORD count = 0;
+    };
+
+    // Read the helper's answer. Only a whole packet counts, so a short reply can
+    // never leave the request's zero status in place and pass for success (S-M24).
+    [[nodiscard]] inline std::optional<RemoteReply> ParseRemoteReply(std::span<const BYTE> reply)
+    {
+        if (reply.size() != kRemotePacketSize)
+        {
+            return std::nullopt;
+        }
+        const rews::ByteReader reader(reply.data(), reply.size());
+        const auto status = reader.At<DWORD>(offsetof(RemotePacket, status));
+        const auto count = reader.At<DWORD>(offsetof(RemotePacket, count));
+        if (!status || !count)
+        {
+            return std::nullopt;
+        }
+        return RemoteReply{*status, *count};
+    }
+
+    // One read or write on the overlapped helper pipe, given at most timeoutMs.
+    // On a timeout the I/O is cancelled and the last error is WAIT_TIMEOUT.
+    [[nodiscard]] inline bool PipeTransfer(HANDLE pipe, bool write, void* data, DWORD size, DWORD timeoutMs,
+                                           DWORD& moved)
+    {
+        moved = 0;
+        const rews::UniqueHandle done(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!done)
+        {
+            return false;
+        }
+        OVERLAPPED ov = {};
+        ov.hEvent = done.get();
+        const BOOL started =
+            write ? ::WriteFile(pipe, data, size, nullptr, &ov) : ::ReadFile(pipe, data, size, nullptr, &ov);
+        if (!started && ::GetLastError() != ERROR_IO_PENDING)
+        {
+            return false;
+        }
+        if (::WaitForSingleObject(done.get(), timeoutMs) != WAIT_OBJECT_0)
+        {
+            static_cast<void>(::CancelIoEx(pipe, &ov));
+            static_cast<void>(::GetOverlappedResult(pipe, &ov, &moved, TRUE));
+            moved = 0;
+            ::SetLastError(WAIT_TIMEOUT);
+            return false;
+        }
+        return ::GetOverlappedResult(pipe, &ov, &moved, FALSE) != FALSE;
+    }
+
+    enum class Exchange
+    {
+        Ok,
+        WriteFailed,
+        ReadFailed,
+    };
+
+    // Send the request and read the answer. A failed or short read leaves the
+    // reason in the last error (ERROR_INVALID_DATA for a short reply).
+    [[nodiscard]] inline Exchange ExchangePacket(HANDLE pipe, RemotePacket request, DWORD timeoutMs, RemoteReply& reply)
+    {
+        DWORD moved = 0;
+        if (!PipeTransfer(pipe, true, &request, kRemotePacketSize, timeoutMs, moved))
+        {
+            return Exchange::WriteFailed;
+        }
+        RemotePacket answer;
+        if (!PipeTransfer(pipe, false, &answer, kRemotePacketSize, timeoutMs, moved))
+        {
+            return Exchange::ReadFailed;
+        }
+        const auto parsed = ParseRemoteReply(std::span<const BYTE>(reinterpret_cast<const BYTE*>(&answer), moved));
+        if (!parsed)
+        {
+            ::SetLastError(ERROR_INVALID_DATA);
+            return Exchange::ReadFailed;
+        }
+        reply = *parsed;
+        return Exchange::Ok;
+    }
+
     // Terminate on a remote computer through the PSKLLSVC named-pipe service.
     // Mirrors the client half of sub_140004E00. Returns true on success and fills
     // count with the number of processes the service reported killed.
+    //
+    // With -u, a failed IPC$ connect ends the run with the connect error. The
+    // original ignores that failure and carries on as the caller, which acts on
+    // the target under the wrong account (S-L15, a deliberate deviation).
     //
     // ponytail: the original deploys a bundled PSKLLSVC.EXE to the target ADMIN$
     // and drives it through the SCM. That helper is out of scope, so this
     // reproduces the faithful client protocol only and leaves the auto-deploy
     // unreproduced. See analysis/PsKill.md. Validated locally only.
     [[nodiscard]] inline bool KillRemote(const char* computer, const char* name, DWORD pid, bool tree,
-                                         const pstools::Targets& creds, DWORD& count)
+                                         const pstools::Targets& creds, DWORD& count,
+                                         DWORD timeoutMs = kRemoteTimeoutMs)
     {
         bool connected = false;
         if (creds.haveUser)
         {
-            connected = pstools::RemoteConnect(computer, creds.user.c_str(), creds.password.c_str());
+            if (!pstools::RemoteConnect(computer, creds.user.c_str(), creds.password.c_str()))
+            {
+                const DWORD err = ::GetLastError();
+                ClearLine();
+                std::fprintf(stderr, "\rCouldn't access %s:\n", computer);
+                pstools::PrintSystemError(err);
+                std::printf("\n");
+                return false;
+            }
+            connected = true;
         }
+
+        // Every exit below closes the pipe first and then the IPC$ session.
+        struct Disconnect
+        {
+            const char* computer;
+            bool active;
+            ~Disconnect()
+            {
+                if (active)
+                {
+                    pstools::RemoteDisconnect(computer);
+                }
+            }
+        } const disconnect{computer, connected};
 
         std::printf("\rConnecting with pskill service on %s...", computer);
 
         char pipe[MAX_PATH] = {};
         std::snprintf(pipe, std::size(pipe), "\\\\%s\\pipe\\pskllsvc", computer);
-        const HANDLE h = ::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                       pstools::kHelperPipeFlags, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        const rews::UniqueFile h(::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                               pstools::kHelperPipeFlags | FILE_FLAG_OVERLAPPED, nullptr));
+        if (!h)
         {
             ClearLine();
             std::printf("\rError establishing communication with pskill service on %s:\n", computer);
             pstools::PrintSystemError(::GetLastError());
             std::printf("\n");
-            if (connected)
-            {
-                pstools::RemoteDisconnect(computer);
-            }
             return false;
         }
 
@@ -178,40 +321,29 @@ namespace pskill
         }
         packet.tree = tree ? 1 : 0;
 
-        std::printf("\rKilling process%s %d on %s...", tree ? " tree" : "", pid, computer);
+        std::printf("\rKilling process%s %d on %s...", tree ? " tree" : "", static_cast<int>(pid), computer);
 
-        DWORD moved = 0;
-        if (!::WriteFile(h, &packet, kRemotePacketSize, &moved, nullptr))
+        RemoteReply reply;
+        const Exchange step = ExchangePacket(h.get(), packet, timeoutMs, reply);
+        if (step != Exchange::Ok)
         {
             ClearLine();
-            std::printf("\rError communicating with pskill service on %s:\n", computer);
-            pstools::PrintSystemError(::GetLastError());
-            ::CloseHandle(h);
-            std::printf("\n");
-            if (connected)
+            if (step == Exchange::WriteFailed)
             {
-                pstools::RemoteDisconnect(computer);
+                std::printf("\rError communicating with pskill service on %s:\n", computer);
             }
+            else
+            {
+                std::printf("\rError communicating with pskill service on %s. The process may\n"
+                            "not have been killed:\n",
+                            computer);
+            }
+            pstools::PrintSystemError(::GetLastError());
+            std::printf("\n");
             return false;
         }
-        if (!::ReadFile(h, &packet, kRemotePacketSize, &moved, nullptr))
-        {
-            ClearLine();
-            std::printf("\rError communicating with pskill service on %s. The process may\n"
-                        "not have been killed:\n",
-                        computer);
-            pstools::PrintSystemError(::GetLastError());
-            ::CloseHandle(h);
-            std::printf("\n");
-            if (connected)
-            {
-                pstools::RemoteDisconnect(computer);
-            }
-            return false;
-        }
-        ::CloseHandle(h);
 
-        if (packet.status != 0)
+        if (reply.status != 0)
         {
             ClearLine();
             if (name != nullptr)
@@ -220,9 +352,9 @@ namespace pskill
             }
             else
             {
-                std::printf("\rError killing process %d on %s:\n", pid, computer);
+                std::printf("\rError killing process %d on %s:\n", static_cast<int>(pid), computer);
             }
-            if (packet.status == ERROR_INVALID_PARAMETER)
+            if (reply.status == ERROR_INVALID_PARAMETER)
             {
                 if (name != nullptr)
                 {
@@ -230,26 +362,18 @@ namespace pskill
                 }
                 else
                 {
-                    std::printf("Process %d does not exist on %s.\n", pid, computer);
+                    std::printf("Process %d does not exist on %s.\n", static_cast<int>(pid), computer);
                 }
             }
             else
             {
-                pstools::PrintSystemError(packet.status);
+                pstools::PrintSystemError(reply.status);
             }
             std::printf("\n");
-            if (connected)
-            {
-                pstools::RemoteDisconnect(computer);
-            }
             return false;
         }
 
-        count = packet.count;
-        if (connected)
-        {
-            pstools::RemoteDisconnect(computer);
-        }
+        count = reply.count;
         return true;
     }
 } // namespace pskill

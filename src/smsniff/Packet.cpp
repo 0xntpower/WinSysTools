@@ -1,33 +1,46 @@
 // Packet.cpp -- the packet parser, the connection builder, the .ssp reader and writer,
 // and the parser self-check. The offsets and the direction rule follow the original.
+//
+// Trust contract (D-M14): an .ssp file and every packet in it is untrusted input. Every
+// length and offset read from it is checked against the buffer it describes, through
+// rews::ByteReader, before any byte behind it is read.
 #include "Packet.h"
+#include "../common/ByteReader.h"
+#include "../common/FileOut.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <array>
+#include <optional>
 
 namespace
 {
-    inline uint16_t be16(const uint8_t* p)
+    // Network-order reads through the bounds-checked reader (B-H2).
+    std::optional<uint16_t> be16(const rews::ByteReader& r, size_t off)
     {
-        return (uint16_t)((p[0] << 8) | p[1]);
+        const auto v = r.At<uint16_t>(off);
+        if (!v)
+        {
+            return std::nullopt;
+        }
+        return _byteswap_ushort(*v);
     }
-    inline uint32_t be32(const uint8_t* p)
+    std::optional<uint32_t> be32(const rews::ByteReader& r, size_t off)
     {
-        return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        const auto v = r.At<uint32_t>(off);
+        if (!v)
+        {
+            return std::nullopt;
+        }
+        return _byteswap_ulong(*v);
     }
-    inline uint32_t rd32(const uint8_t* p)
-    {
-        uint32_t v;
-        memcpy(&v, p, 4);
-        return v;
-    } // raw dword, memory order
 
     long long filetimeToLL(const FILETIME& ft)
     {
-        ULARGE_INTEGER u;
+        ULARGE_INTEGER u{};
         u.LowPart = ft.dwLowDateTime;
         u.HighPart = ft.dwHighDateTime;
         return (long long)u.QuadPart;
@@ -68,51 +81,62 @@ namespace
 bool ParseIp(const uint8_t* ip, size_t len, ParsedPacket& out)
 {
     out = ParsedPacket{};
-    if (!ip || len < 20)
+    const rews::ByteReader r(ip, ip != nullptr ? len : 0);
+    const auto vihl = r.At<uint8_t>(0);
+    const auto proto = r.At<uint8_t>(9);
+    const auto total = be16(r, 2);
+    const auto src = r.At<uint32_t>(12); // raw dwords, memory order
+    const auto dst = r.At<uint32_t>(16);
+    if (!vihl || !proto || !total || !src || !dst)
     {
-        return false;
+        return false; // shorter than the 20-byte IPv4 header
     }
-    if ((ip[0] & 0xF0) != 0x40)
+    if ((*vihl & 0xF0) != 0x40)
     {
         return false; // IPv4 only
     }
-    uint16_t ihl = (uint16_t)(4 * (ip[0] & 0x0F));
-    if (ihl < 20 || ihl > len)
+    const uint16_t ihl = static_cast<uint16_t>(4 * (*vihl & 0x0F));
+    if (ihl < 20 || ihl > r.Size())
     {
         return false;
     }
 
-    out.protocol = ip[9];
-    out.ipTotalLen = be16(ip + 2);
-    out.srcIp = rd32(ip + 12);
-    out.dstIp = rd32(ip + 16);
+    out.protocol = *proto;
+    out.ipTotalLen = *total;
+    out.srcIp = *src;
+    out.dstIp = *dst;
 
     if (out.protocol == PROTO_TCP)
     {
-        if ((size_t)ihl + 20 > len)
+        // The whole 20-byte TCP header must be present, as before.
+        const auto sport = be16(r, ihl);
+        const auto dport = be16(r, static_cast<size_t>(ihl) + 2);
+        const auto seq = be32(r, static_cast<size_t>(ihl) + 4);
+        const auto doff = r.At<uint8_t>(static_cast<size_t>(ihl) + 12);
+        if (!r.Slice(ihl, 20) || !sport || !dport || !seq || !doff)
         {
             return false;
         }
-        const uint8_t* tcp = ip + ihl;
-        out.srcPort = be16(tcp + 0);
-        out.dstPort = be16(tcp + 2);
-        out.seq = be32(tcp + 4);
-        out.headerLen = (uint16_t)(ihl + 4 * (tcp[12] >> 4));
+        out.srcPort = *sport;
+        out.dstPort = *dport;
+        out.seq = *seq;
+        out.headerLen = static_cast<uint16_t>(ihl + 4 * (*doff >> 4));
     }
     else if (out.protocol == PROTO_UDP)
     {
-        if ((size_t)ihl + 8 > len)
+        const auto sport = be16(r, ihl);
+        const auto dport = be16(r, static_cast<size_t>(ihl) + 2);
+        if (!r.Slice(ihl, 8) || !sport || !dport)
         {
             return false;
         }
-        const uint8_t* udp = ip + ihl;
-        out.srcPort = be16(udp + 0);
-        out.dstPort = be16(udp + 2);
-        out.headerLen = (uint16_t)(ihl + 8);
+        out.srcPort = *sport;
+        out.dstPort = *dport;
+        out.headerLen = static_cast<uint16_t>(ihl + 8);
     }
     else if (out.protocol == PROTO_ICMP)
     {
-        out.headerLen = (uint16_t)(ihl + 8);
+        out.headerLen = static_cast<uint16_t>(ihl + 8);
     }
     else
     {
@@ -245,10 +269,7 @@ bool LoadSspFile(const std::wstring& path, std::vector<SsPacket>& out, uint32_t&
     {
         return false;
     }
-    if (mainHdrSize >= 4)
-    {
-        memcpy(&captureIp, mh.data(), 4);
-    }
+    captureIp = rews::ByteReader(mh.data(), mh.size()).At<uint32_t>(0).value_or(0);
 
     while (true)
     {
@@ -266,22 +287,26 @@ bool LoadSspFile(const std::wstring& path, std::vector<SsPacket>& out, uint32_t&
         {
             break;
         }
-        if (phSize < 24)
+        // A record header shorter than the 24 bytes read below ends the file.
+        const rews::ByteReader h(ph.data(), ph.size());
+        const auto len = h.At<uint32_t>(0);
+        const auto time = h.At<FILETIME>(4);
+        const auto srcMac = h.Slice(12, 6);
+        const auto dstMac = h.Slice(18, 6);
+        if (!len || !time || !srcMac || !dstMac)
         {
             break;
         }
-
-        uint32_t dataLen = 0;
-        memcpy(&dataLen, ph.data(), 4);
+        const uint32_t dataLen = *len;
         if (dataLen > 0xFFE)
         {
             break;
         }
 
         SsPacket sp;
-        memcpy(&sp.time, ph.data() + 4, 8);
-        memcpy(sp.srcMac, ph.data() + 12, 6);
-        memcpy(sp.dstMac, ph.data() + 18, 6);
+        sp.time = *time;
+        memcpy(sp.srcMac, srcMac->data(), sizeof(sp.srcMac));
+        memcpy(sp.dstMac, dstMac->data(), sizeof(sp.dstMac));
         sp.ip.resize(dataLen);
         if (dataLen && !f.read(reinterpret_cast<char*>(sp.ip.data()), dataLen))
         {
@@ -292,32 +317,63 @@ bool LoadSspFile(const std::wstring& path, std::vector<SsPacket>& out, uint32_t&
     return true;
 }
 
+namespace
+{
+    // The SMSNF200 layout, emitted piece by piece to put(data, size).
+    template <class Put>
+    void EmitSsp(const std::vector<SsPacket>& packets, uint32_t captureIp, Put&& put)
+    {
+        put("SMSNF200", 8);
+        const uint16_t mainHdrSize = 4;
+        put(&mainHdrSize, 2);
+        put(&captureIp, 4);
+
+        for (const SsPacket& sp : packets)
+        {
+            const uint16_t phSize = 24;
+            put(&phSize, 2);
+            const uint32_t dataLen = static_cast<uint32_t>(sp.ip.size());
+            put(&dataLen, 4);
+            put(&sp.time, 8);
+            put(sp.srcMac, 6);
+            put(sp.dstMac, 6);
+            put(sp.ip.data(), sp.ip.size());
+        }
+    }
+} // namespace
+
 std::vector<uint8_t> BuildSspBytes(const std::vector<SsPacket>& packets, uint32_t captureIp)
 {
     std::vector<uint8_t> b;
-    auto put = [&](const void* p, size_t n)
-    {
-        const uint8_t* s = (const uint8_t*)p;
-        b.insert(b.end(), s, s + n);
-    };
-
-    put("SMSNF200", 8);
-    uint16_t mainHdrSize = 4;
-    put(&mainHdrSize, 2);
-    put(&captureIp, 4);
-
-    for (const SsPacket& sp : packets)
-    {
-        uint16_t phSize = 24;
-        put(&phSize, 2);
-        uint32_t dataLen = (uint32_t)sp.ip.size();
-        put(&dataLen, 4);
-        put(&sp.time, 8);
-        put(sp.srcMac, 6);
-        put(sp.dstMac, 6);
-        put(sp.ip.data(), sp.ip.size());
-    }
+    EmitSsp(packets, captureIp,
+            [&](const void* p, size_t n)
+            {
+                const auto* s = static_cast<const uint8_t*>(p);
+                b.insert(b.end(), s, s + n);
+            });
     return b;
+}
+
+bool WriteSspFile(HANDLE file, const std::vector<SsPacket>& packets, uint32_t captureIp)
+{
+    // Packet by packet through a 64 KiB buffer and checked writes (2B.S-L1), so a large
+    // save never holds a second copy of the whole capture.
+    constexpr size_t kFlushAt = 64 * 1024;
+    std::vector<uint8_t> buf;
+    buf.reserve(kFlushAt + 4096);
+    bool ok = true;
+    EmitSsp(packets, captureIp,
+            [&](const void* p, size_t n)
+            {
+                const auto* s = static_cast<const uint8_t*>(p);
+                buf.insert(buf.end(), s, s + n);
+                if (buf.size() >= kFlushAt)
+                {
+                    ok = ok && rews::WriteAll(file, buf.data(), buf.size());
+                    buf.clear();
+                }
+            });
+    return ok && rews::WriteAll(file, buf.data(), buf.size());
 }
 
 // ---- formatting ---------------------------------------------------------
@@ -530,6 +586,135 @@ long long Connection::sortKey(int c, bool& numeric) const
     }
 }
 
+// ---- lower pane --------------------------------------------------------
+// The text the lower pane shows for one conversation, split out of the frame so it can be
+// tested. Follows sub_1400198C8 and sub_1400173C8 of the original.
+std::wstring LowerPaneText(const Connection& conn, const LowerPaneOptions& o)
+{
+    const std::vector<uint8_t>& data = conn.payload;
+    constexpr long long kKB = 1024;
+
+    std::wstring text;
+    int mode = o.displayMode;
+
+    // sub_1400198C8: outside URL mode an item larger than MaxDataSizeDisplay KB is not
+    // shown, only STRINGTABLE 10 and 11 (2B.S-M3).
+    if (mode != 4 && conn.dataSize > static_cast<long long>(o.maxDataSizeDisplay) * kKB)
+    {
+        wchar_t limit[96] = {};
+        swprintf_s(limit, L"The data size of this item is larger than %d KB.", o.maxDataSizeDisplay);
+        text = std::wstring(limit) + L"\r\nYou can use the Export option to save this item to file.";
+        return text;
+    }
+
+    if (mode == 1) // Automatic, sub_1400173C8
+    {
+        // Above HexDumpMaxSize KB the data is shown as ascii. Otherwise the first
+        // AutoModeCharsToCheck bytes decide: any control byte other than CR, LF and tab
+        // means hex.
+        bool binary = false;
+        if (static_cast<long long>(data.size()) <= static_cast<long long>(o.hexDumpMaxSize) * kKB)
+        {
+            const size_t check = std::min(data.size(), static_cast<size_t>(std::max(o.autoModeCharsToCheck, 0)));
+            for (size_t i = 0; i < check; ++i)
+            {
+                const uint8_t b = data[i];
+                if (b < 0x20 && b != '\r' && b != '\n' && b != '\t')
+                {
+                    binary = true;
+                    break;
+                }
+            }
+        }
+        mode = binary ? 3 : 2;
+    }
+
+    if (mode == 4) // URL List
+    {
+        std::string s(data.begin(), data.end());
+        for (const char* key : {"http://", "https://"})
+        {
+            size_t p = 0;
+            while ((p = s.find(key, p)) != std::string::npos)
+            {
+                size_t e = p;
+                while (e < s.size() && s[e] > 0x20 && s[e] != '"' && s[e] != '\'')
+                {
+                    ++e;
+                }
+                std::string url = s.substr(p, e - p);
+                text.append(url.begin(), url.end());
+                text += L"\r\n";
+                p = e;
+            }
+        }
+    }
+    else if (mode == 2) // Ascii
+    {
+        for (uint8_t b : data)
+        {
+            if (b == '\r' || b == '\n' || b == '\t')
+            {
+                text += (wchar_t)b;
+            }
+            else if (b >= 0x20 && b < 0x7F)
+            {
+                text += (wchar_t)b;
+            }
+            else
+            {
+                text += L'.';
+            }
+        }
+    }
+    else // Hex dump
+    {
+        // Table-driven, one fixed-size line at a time, the same text as before.
+        static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+        constexpr size_t kLine = 8 + 2 + 16 * 3 + 1 + 16 + 2; // offset, gap, bytes, space, ascii, CRLF
+        text.reserve(text.size() + (data.size() + 15) / 16 * kLine);
+        wchar_t line[kLine] = {};
+        for (size_t off = 0; off < data.size(); off += 16)
+        {
+            size_t p = 0;
+            const auto offset32 = static_cast<unsigned>(off);
+            for (int shift = 28; shift >= 0; shift -= 4)
+            {
+                line[p++] = kHex[(offset32 >> shift) & 0xF];
+            }
+            line[p++] = L' ';
+            line[p++] = L' ';
+            size_t a = 8 + 2 + 16 * 3 + 1;
+            for (size_t i = 0; i < 16; ++i)
+            {
+                if (off + i < data.size())
+                {
+                    const uint8_t b = data[off + i];
+                    line[p++] = kHex[b >> 4];
+                    line[p++] = kHex[b & 0xF];
+                    line[p++] = L' ';
+                    line[a++] = (b >= 0x20 && b < 0x7F) ? static_cast<wchar_t>(b) : L'.';
+                }
+                else
+                {
+                    line[p++] = L' ';
+                    line[p++] = L' ';
+                    line[p++] = L' ';
+                }
+            }
+            line[p++] = L' ';
+            line[a++] = L'\r';
+            line[a++] = L'\n';
+            text.append(line, a);
+        }
+    }
+    if (text.empty())
+    {
+        text = L"(no data in this conversation)";
+    }
+    return text;
+}
+
 // ---- self-check ----------------------------------------------------------
 namespace
 {
@@ -579,16 +764,16 @@ namespace
 
     uint32_t ipv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
     {
-        uint8_t q[4] = {a, b, c, d};
-        uint32_t v;
-        memcpy(&v, q, 4);
+        const uint8_t q[4] = {a, b, c, d};
+        uint32_t v = 0;
+        memcpy(&v, q, sizeof(v));
         return v;
     }
 
     FILETIME mkTime(long long qw)
     {
-        FILETIME ft;
-        ULARGE_INTEGER u;
+        FILETIME ft{};
+        ULARGE_INTEGER u{};
         u.QuadPart = qw;
         ft.dwLowDateTime = u.LowPart;
         ft.dwHighDateTime = u.HighPart;

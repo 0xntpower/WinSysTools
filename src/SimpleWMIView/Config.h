@@ -19,6 +19,9 @@ enum SaveEncoding
     Enc_Utf8 = 3
 };
 
+// The original writes a blob as hex bytes separated by single spaces with none
+// at the end, so the blobs go through cfgini::BlobEnd::NoTrailingSpace.
+
 struct Config
 {
     // WMI query (defaults recovered: root\CIMV2 / Win32_Process)
@@ -146,7 +149,7 @@ struct Config
         cfgini::PutInt(p, L"Sort", sortAscending ? sortColumn : -sortColumn);
         if (havePlacement)
         {
-            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement));
+            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 };

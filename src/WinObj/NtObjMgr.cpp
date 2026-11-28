@@ -1,77 +1,45 @@
 // NtObjMgr.cpp -- native Object Manager access for the WinObj recreation.
 //
-// The native calls are resolved once from ntdll by name. The structures below
-// are the documented native shapes (UNICODE_STRING, OBJECT_ATTRIBUTES,
-// OBJECT_DIRECTORY_INFORMATION, OBJECT_BASIC_INFORMATION) declared locally so
-// the translation unit does not depend on the WDK headers.
+// The native calls are resolved once from ntdll by name. The structures are the
+// documented native shapes from common\NtDefs.h (UnicodeString,
+// ObjectAttributes, ObjectDirectoryInformation, ObjectBasicInformation), which
+// carry size checks for both architectures.
 #include "NtObjMgr.h"
+
+#include "../common/NtDefs.h"
 
 #include <vector>
 
 namespace
 {
-    // ---- native types ----------------------------------------------------
-    using NTSTATUS = LONG;
+    using rews::nt::NTSTATUS;
+    using rews::nt::NtSuccess;
+    using rews::nt::ObjectAttributes;
+    using rews::nt::ObjectBasicInformation;
+    using rews::nt::ObjectDirectoryInformation;
+    using rews::nt::UnicodeString;
 
-    constexpr NTSTATUS kStatusSuccess = 0;
-    constexpr NTSTATUS kStatusMoreEntries = 0x00000105;
-    constexpr NTSTATUS kStatusNoMoreEntries = 0x8000001A;
-    constexpr NTSTATUS kStatusBufferTooSmall = 0xC0000023;
+    constexpr NTSTATUS kStatusMoreEntries = static_cast<NTSTATUS>(0x00000105L);
+    constexpr NTSTATUS kStatusNoMoreEntries = static_cast<NTSTATUS>(0x8000001AL);
 
-    constexpr ULONG kObjInherit = 0x00000002;
+    constexpr ULONG kObjCaseInsensitive = 0x00000040;
     constexpr ULONG kObjPermanent = 0x00000010;
     constexpr ULONG kObjExclusive = 0x00000020;
 
     constexpr ACCESS_MASK kDirectoryQuery = 0x0001;
     constexpr ACCESS_MASK kSymlinkQuery = 0x0001;
 
-    struct UNICODE_STRING
-    {
-        USHORT Length;
-        USHORT MaximumLength;
-        PWSTR Buffer;
-    };
-
-    struct OBJECT_ATTRIBUTES
-    {
-        ULONG Length;
-        HANDLE RootDirectory;
-        UNICODE_STRING* ObjectName;
-        ULONG Attributes;
-        PVOID SecurityDescriptor;
-        PVOID SecurityQualityOfService;
-    };
-
-    struct OBJECT_DIRECTORY_INFORMATION
-    {
-        UNICODE_STRING Name;
-        UNICODE_STRING TypeName;
-    };
-
-    struct OBJECT_BASIC_INFORMATION
-    {
-        ULONG Attributes;
-        ACCESS_MASK GrantedAccess;
-        ULONG HandleCount;
-        ULONG PointerCount;
-        ULONG PagedPoolCharge;
-        ULONG NonPagedPoolCharge;
-        ULONG Reserved[3];
-        ULONG NameInfoSize;
-        ULONG TypeInfoSize;
-        ULONG SecurityDescriptorSize;
-        LARGE_INTEGER CreationTime;
-    };
-
-    constexpr ULONG kObjectBasicInformation = 0;
+    constexpr size_t kDirBufferBytes = 64 * 1024;
+    constexpr size_t kSymlinkChars = 2048;
 
     // ---- function pointers -----------------------------------------------
-    using FnOpenByName = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, OBJECT_ATTRIBUTES*);
+    using FnOpenByName = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, ObjectAttributes*);
     using FnQueryDirectory = NTSTATUS(NTAPI*)(HANDLE, PVOID, ULONG, BOOLEAN, BOOLEAN, PULONG, PULONG);
-    using FnQuerySymlink = NTSTATUS(NTAPI*)(HANDLE, UNICODE_STRING*, PULONG);
+    using FnQuerySymlink = NTSTATUS(NTAPI*)(HANDLE, UnicodeString*, PULONG);
     using FnQueryObject = NTSTATUS(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     using FnQuerySecurity = NTSTATUS(NTAPI*)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, ULONG, PULONG);
     using FnSetSecurity = NTSTATUS(NTAPI*)(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR);
+    using FnStatusToDos = ULONG(NTAPI*)(NTSTATUS);
 
     struct Ntdll
     {
@@ -82,6 +50,7 @@ namespace
         FnQueryObject QueryObject = nullptr;
         FnQuerySecurity QuerySecurity = nullptr;
         FnSetSecurity SetSecurity = nullptr;
+        FnStatusToDos StatusToDos = nullptr;
 
         // Per-type open routines. Every one of these shares the by-name open
         // signature (handle, access, attributes).
@@ -115,6 +84,7 @@ namespace
             QueryObject = reinterpret_cast<FnQueryObject>(get("NtQueryObject"));
             QuerySecurity = reinterpret_cast<FnQuerySecurity>(get("NtQuerySecurityObject"));
             SetSecurity = reinterpret_cast<FnSetSecurity>(get("NtSetSecurityObject"));
+            StatusToDos = reinterpret_cast<FnStatusToDos>(get("RtlNtStatusToDosError"));
             OpenMutant = reinterpret_cast<FnOpenByName>(get("NtOpenMutant"));
             OpenEvent = reinterpret_cast<FnOpenByName>(get("NtOpenEvent"));
             OpenSemaphore = reinterpret_cast<FnOpenByName>(get("NtOpenSemaphore"));
@@ -131,10 +101,31 @@ namespace
         return instance;
     }
 
-    // Fill an OBJECT_ATTRIBUTES for an absolute path. The UNICODE_STRING it
-    // points at must outlive the call, so the caller owns both.
-    void initObjectName(UNICODE_STRING& us, OBJECT_ATTRIBUTES& oa, const std::wstring& path)
+    // Record a failed native call as its Win32 error, so the status bar shows
+    // the system text ("Access is denied.") rather than a bare NTSTATUS.
+    void failNt(rews::ScanResult<nt::ObjEntry>& r, NTSTATUS st, const wchar_t* step)
     {
+        const Ntdll& nt = api();
+        const ULONG code = nt.StatusToDos ? nt.StatusToDos(st) : ERROR_MR_MID_NOT_FOUND;
+        if (code != ERROR_MR_MID_NOT_FOUND)
+        {
+            r.FailWin32(code, step);
+        }
+        else
+        {
+            r.Fail(HRESULT_FROM_NT(st), step);
+        }
+    }
+
+    // Fill an ObjectAttributes for an absolute path. The UnicodeString it points
+    // at must outlive the call, so the caller owns both. Returns false, and fills
+    // nothing, for a path whose byte length does not fit the USHORT count (S-L28).
+    [[nodiscard]] bool initObjectName(UnicodeString& us, ObjectAttributes& oa, const std::wstring& path)
+    {
+        if (path.size() > nt::kMaxPathChars)
+        {
+            return false;
+        }
         us.Buffer = const_cast<PWSTR>(path.c_str());
         us.Length = static_cast<USHORT>(path.size() * sizeof(wchar_t));
         us.MaximumLength = us.Length;
@@ -142,12 +133,13 @@ namespace
         oa.Length = sizeof(oa);
         oa.RootDirectory = nullptr;
         oa.ObjectName = &us;
-        oa.Attributes = 0x00000040; // OBJ_CASE_INSENSITIVE
+        oa.Attributes = kObjCaseInsensitive;
         oa.SecurityDescriptor = nullptr;
         oa.SecurityQualityOfService = nullptr;
+        return true;
     }
 
-    std::wstring fromCounted(const UNICODE_STRING& us)
+    std::wstring fromCounted(const UnicodeString& us)
     {
         if (!us.Buffer || us.Length == 0)
         {
@@ -155,61 +147,66 @@ namespace
         }
         return std::wstring(us.Buffer, us.Length / sizeof(wchar_t));
     }
-
-    bool success(NTSTATUS s)
-    {
-        return s >= 0;
-    }
 } // namespace
 
 namespace nt
 {
-    std::vector<ObjEntry> EnumerateDirectory(const std::wstring& path, bool resolveSymlinks)
+    rews::ScanResult<ObjEntry> EnumerateDirectory(const std::wstring& path, bool resolveSymlinks)
     {
-        std::vector<ObjEntry> out;
+        rews::ScanResult<ObjEntry> result;
+        std::vector<ObjEntry>& out = result.items;
         const Ntdll& nt = api();
         if (!nt.OpenDirectory || !nt.QueryDirectory)
         {
-            return out;
+            result.FailWin32(ERROR_PROC_NOT_FOUND, L"NtQueryDirectoryObject");
+            return result;
         }
 
-        UNICODE_STRING us{};
-        OBJECT_ATTRIBUTES oa{};
-        initObjectName(us, oa, path);
-
-        HANDLE dir = nullptr;
-        if (!success(nt.OpenDirectory(&dir, kDirectoryQuery, &oa)) || !dir)
+        UnicodeString us{};
+        ObjectAttributes oa{};
+        if (!initObjectName(us, oa, path))
         {
-            return out;
+            result.FailWin32(ERROR_FILENAME_EXCED_RANGE, L"NtOpenDirectoryObject");
+            return result;
         }
 
-        std::vector<BYTE> buffer(64 * 1024);
+        HANDLE raw = nullptr;
+        const NTSTATUS openSt = nt.OpenDirectory(&raw, kDirectoryQuery, &oa);
+        rews::UniqueHandle dir(raw);
+        if (!NtSuccess(openSt) || !dir)
+        {
+            failNt(result, openSt, L"NtOpenDirectoryObject");
+            return result;
+        }
+
+        std::vector<BYTE> buffer(kDirBufferBytes);
         ULONG context = 0;
         BOOLEAN restart = TRUE;
 
         for (;;)
         {
             ULONG retLen = 0;
-            NTSTATUS st = nt.QueryDirectory(dir, buffer.data(), static_cast<ULONG>(buffer.size()), FALSE, restart,
-                                            &context, &retLen);
+            const NTSTATUS st = nt.QueryDirectory(dir.get(), buffer.data(), static_cast<ULONG>(buffer.size()), FALSE,
+                                                  restart, &context, &retLen);
             restart = FALSE;
 
             if (st == kStatusNoMoreEntries)
             {
                 break;
             }
-            if (st == kStatusBufferTooSmall || retLen > buffer.size())
+            if (st == rews::nt::kStatusBufferTooSmall || retLen > buffer.size())
             {
                 buffer.resize(retLen ? retLen + 4096 : buffer.size() * 2);
                 restart = (out.empty()) ? TRUE : restart;
                 continue;
             }
-            if (!success(st) && st != kStatusMoreEntries)
+            if (!NtSuccess(st))
             {
+                failNt(result, st, L"NtQueryDirectoryObject");
                 break;
             }
 
-            auto* info = reinterpret_cast<OBJECT_DIRECTORY_INFORMATION*>(buffer.data());
+            auto* info = reinterpret_cast<ObjectDirectoryInformation*>(buffer.data());
             size_t added = 0;
             for (; info->Name.Buffer != nullptr; ++info)
             {
@@ -231,7 +228,7 @@ namespace nt
             }
         }
 
-        ::CloseHandle(dir);
+        dir.reset();
 
         if (resolveSymlinks)
         {
@@ -249,7 +246,20 @@ namespace nt
             }
         }
 
-        return out;
+        return result;
+    }
+
+    bool HasSubdirectory(const std::wstring& path)
+    {
+        const rews::ScanResult<ObjEntry> r = EnumerateDirectory(path, false);
+        for (const ObjEntry& e : r.items)
+        {
+            if (e.isDirectory)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool ResolveSymlink(const std::wstring& path, std::wstring& target)
@@ -260,26 +270,30 @@ namespace nt
             return false;
         }
 
-        UNICODE_STRING us{};
-        OBJECT_ATTRIBUTES oa{};
-        initObjectName(us, oa, path);
-
-        HANDLE link = nullptr;
-        if (!success(nt.OpenSymlink(&link, kSymlinkQuery, &oa)) || !link)
+        UnicodeString us{};
+        ObjectAttributes oa{};
+        if (!initObjectName(us, oa, path))
         {
             return false;
         }
 
-        std::vector<wchar_t> buf(2048);
-        UNICODE_STRING result{};
+        HANDLE raw = nullptr;
+        const NTSTATUS openSt = nt.OpenSymlink(&raw, kSymlinkQuery, &oa);
+        const rews::UniqueHandle link(raw);
+        if (!NtSuccess(openSt) || !link)
+        {
+            return false;
+        }
+
+        std::vector<wchar_t> buf(kSymlinkChars);
+        UnicodeString result{};
         result.Buffer = buf.data();
         result.Length = 0;
         result.MaximumLength = static_cast<USHORT>(buf.size() * sizeof(wchar_t));
 
         ULONG retLen = 0;
-        NTSTATUS st = nt.QuerySymlink(link, &result, &retLen);
-        ::CloseHandle(link);
-        if (!success(st))
+        const NTSTATUS st = nt.QuerySymlink(link.get(), &result, &retLen);
+        if (!NtSuccess(st))
         {
             return false;
         }
@@ -335,12 +349,15 @@ namespace nt
             return nullptr;
         }
 
-        UNICODE_STRING us{};
-        OBJECT_ATTRIBUTES oa{};
-        initObjectName(us, oa, path);
+        UnicodeString us{};
+        ObjectAttributes oa{};
+        if (!initObjectName(us, oa, path))
+        {
+            return nullptr;
+        }
 
         HANDLE h = nullptr;
-        if (!success(open(&h, access, &oa)))
+        if (!NtSuccess(open(&h, access, &oa)))
         {
             return nullptr;
         }
@@ -355,27 +372,30 @@ namespace nt
         if (_wcsicmp(type.c_str(), L"SymbolicLink") == 0)
         {
             d.isSymlink = true;
-            ResolveSymlink(path, d.symlinkTarget);
+            if (!ResolveSymlink(path, d.symlinkTarget))
+            {
+                d.symlinkTarget.clear();
+            }
         }
 
         // READ_CONTROL alone is enough for ObjectBasicInformation. The per-type
         // query access makes the open succeed on types that reject a bare
         // READ_CONTROL request.
-        ACCESS_MASK access = READ_CONTROL | 0x0001;
-        HANDLE h = OpenForQuery(path, type, access);
+        const ACCESS_MASK access = READ_CONTROL | 0x0001;
+        rews::UniqueHandle h(OpenForQuery(path, type, access));
         if (!h)
         {
-            h = OpenForQuery(path, type, READ_CONTROL);
+            h = rews::UniqueHandle(OpenForQuery(path, type, READ_CONTROL));
         }
         if (!h || !nt.QueryObject)
         {
             return d;
         }
 
-        OBJECT_BASIC_INFORMATION obi{};
+        ObjectBasicInformation obi{};
         ULONG retLen = 0;
-        NTSTATUS st = nt.QueryObject(h, kObjectBasicInformation, &obi, sizeof(obi), &retLen);
-        if (success(st))
+        const NTSTATUS st = nt.QueryObject(h.get(), rews::nt::kObjectBasicInformation, &obi, sizeof(obi), &retLen);
+        if (NtSuccess(st))
         {
             d.haveBasic = true;
             d.attributes = obi.Attributes;
@@ -386,35 +406,32 @@ namespace nt
             d.permanent = (obi.Attributes & kObjPermanent) != 0;
             d.exclusive = (obi.Attributes & kObjExclusive) != 0;
         }
-        ::CloseHandle(h);
         return d;
     }
 
-    PSECURITY_DESCRIPTOR QuerySecurity(HANDLE object, SECURITY_INFORMATION si)
+    rews::UniqueLocal QuerySecurity(HANDLE object, SECURITY_INFORMATION si)
     {
         const Ntdll& nt = api();
         if (!object || !nt.QuerySecurity)
         {
-            return nullptr;
+            return {};
         }
 
         ULONG len = 0;
-        NTSTATUS st = nt.QuerySecurity(object, si, nullptr, 0, &len);
+        static_cast<void>(nt.QuerySecurity(object, si, nullptr, 0, &len)); // sizing call, expected to fail
         if (len == 0)
         {
-            return nullptr;
+            return {};
         }
 
-        auto* sd = static_cast<PSECURITY_DESCRIPTOR>(::LocalAlloc(LPTR, len));
+        rews::UniqueLocal sd(::LocalAlloc(LPTR, len));
         if (!sd)
         {
-            return nullptr;
+            return {};
         }
-        st = nt.QuerySecurity(object, si, sd, len, &len);
-        if (!success(st))
+        if (!NtSuccess(nt.QuerySecurity(object, si, sd.get(), len, &len)))
         {
-            ::LocalFree(sd);
-            return nullptr;
+            return {};
         }
         return sd;
     }
@@ -426,24 +443,23 @@ namespace nt
         {
             return false;
         }
-        return success(nt.SetSecurity(object, si, sd));
+        return NtSuccess(nt.SetSecurity(object, si, sd));
     }
 
     bool IsElevated()
     {
-        HANDLE token = nullptr;
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token))
+        HANDLE raw = nullptr;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw))
         {
             return false;
         }
+        const rews::UniqueHandle token(raw);
         TOKEN_ELEVATION elev{};
         DWORD cb = 0;
-        bool result = false;
-        if (::GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &cb))
+        if (::GetTokenInformation(token.get(), TokenElevation, &elev, sizeof(elev), &cb))
         {
-            result = elev.TokenIsElevated != 0;
+            return elev.TokenIsElevated != 0;
         }
-        ::CloseHandle(token);
-        return result;
+        return false;
     }
 } // namespace nt

@@ -8,14 +8,16 @@
 // output goes through wide printf exactly as the original does, so the wide to
 // byte conversion on a redirected stream matches the original byte for byte.
 
+#include "../common/AnsiArgs.h"
+#include "../common/Wipe.h"
 #include "CommandLine.h"
 #include "SystemInfo.h"
 
 namespace
 {
-    // Version-resource fields of PsInfo64.exe v1.79, used for the banner and the
-    // EULA registry key. The original reads these from its own version resource at
-    // run time. Here they are fixed, which does not change the output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsInfo",
         "1.79",
@@ -26,11 +28,22 @@ namespace
     };
 
     constexpr char kApp[] = "PsInfo";
+
+    // A list target (@file, \\*, a comma list) as opposed to one computer. The
+    // original returns 1 for a failed list and -1 for one computer (F0b, IDA on
+    // sub_140003000 and main).
+    [[nodiscard]] bool IsTargetList(const std::string& list)
+    {
+        return (!list.empty() && list[0] == '@') || list == "*" || list.find(',') != std::string::npos;
+    }
 } // namespace
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     using namespace psinfo;
+    const rews::WipeOnExit<std::wstring> wipePassword{g_opt.password};
 
     const bool noBanner = pstools::StripFlag(argc, argv, "-nobanner", "/nobanner");
     pstools::PrintBanner(kBanner, noBanner);
@@ -79,5 +92,14 @@ int main(int argc, char** argv)
                                              {
                                                  return PerComputer(computer, local);
                                              });
-    return ok ? 0 : -1;
+    if (ok)
+    {
+        return 0;
+    }
+    return IsTargetList(t.computerList) ? 1 : -1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

@@ -12,7 +12,11 @@
 //   integers  -- signed decimal, read with GetPrivateProfileInt
 //   strings   -- written directly
 //   blobs     -- uppercase hex bytes separated by one space ("%2.2X "), read back
-//                by pairing consecutive non-space hex characters
+//                by pairing consecutive non-space hex characters. PutBlob ends the
+//                value with that last space by default (BlobEnd::TrailingSpace).
+//                Some originals cut it (CredentialsFileView FUN_140011e64,
+//                WinUpdatesView, TaskSchedulerView, SimpleWMIView), and those
+//                tools pass BlobEnd::NoTrailingSpace. Reading is the same for both.
 #pragma once
 
 #include <windows.h>
@@ -26,11 +30,60 @@ namespace cfgini
 {
     inline constexpr wchar_t kSection[] = L"General";
 
+    namespace detail
+    {
+        // Longest path or value read. Far above any real config, it only stops a
+        // runaway growth loop.
+        inline constexpr DWORD kMaxChars = 1u << 20;
+
+        // The module path at any length. GetModuleFileNameW truncates silently
+        // and reports a full buffer, so grow until the path fits.
+        [[nodiscard]] inline std::wstring ModulePath()
+        {
+            std::wstring buf(MAX_PATH, L'\0');
+            for (;;)
+            {
+                const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+                if (n == 0)
+                {
+                    return {};
+                }
+                if (n < buf.size())
+                {
+                    buf.resize(n);
+                    return buf;
+                }
+                if (buf.size() >= kMaxChars)
+                {
+                    return {};
+                }
+                buf.resize(buf.size() * 2);
+            }
+        }
+
+        // A [General] value at any length. GetPrivateProfileStringW returns
+        // size - 1 when it had to cut the value, so grow until it does not.
+        [[nodiscard]] inline std::wstring ReadValue(const std::wstring& path, const wchar_t* name, const wchar_t* def,
+                                                    DWORD firstSize)
+        {
+            std::wstring buf(firstSize, L'\0');
+            for (;;)
+            {
+                const DWORD n = ::GetPrivateProfileStringW(kSection, name, def, buf.data(),
+                                                           static_cast<DWORD>(buf.size()), path.c_str());
+                if (n + 1 < buf.size() || buf.size() >= kMaxChars)
+                {
+                    buf.resize(n);
+                    return buf;
+                }
+                buf.resize(buf.size() * 2);
+            }
+        }
+    }
+
     [[nodiscard]] inline std::wstring DefaultPath()
     {
-        wchar_t module[MAX_PATH] = {};
-        ::GetModuleFileNameW(nullptr, module, MAX_PATH);
-        std::wstring path = module;
+        std::wstring path = detail::ModulePath();
         const size_t dot = path.find_last_of(L'.');
         const size_t slash = path.find_last_of(L"\\/");
         if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash))
@@ -45,19 +98,35 @@ namespace cfgini
     // original path builder, for example WinUpdatesView sub_140010D38).
     [[nodiscard]] inline std::wstring Resolve(const std::wstring& arg)
     {
-        wchar_t expanded[MAX_PATH] = {};
-        if (::ExpandEnvironmentStringsW(arg.c_str(), expanded, MAX_PATH) == 0)
+        // ExpandEnvironmentStringsW returns the size it needs, terminator
+        // included, so a result larger than the buffer means try again bigger.
+        std::wstring path(MAX_PATH, L'\0');
+        for (;;)
         {
-            return arg;
+            const DWORD n = ::ExpandEnvironmentStringsW(arg.c_str(), path.data(), static_cast<DWORD>(path.size()));
+            if (n == 0 || n > detail::kMaxChars)
+            {
+                return arg;
+            }
+            if (n <= path.size())
+            {
+                path.resize(n - 1);
+                break;
+            }
+            path.resize(n);
         }
-        std::wstring path = expanded;
         if (path.find(L'\\') == std::wstring::npos)
         {
-            wchar_t cwd[MAX_PATH] = {};
-            const DWORD n = ::GetCurrentDirectoryW(MAX_PATH, cwd);
-            if (n != 0 && n < MAX_PATH)
+            const DWORD need = ::GetCurrentDirectoryW(0, nullptr);
+            if (need != 0)
             {
-                path = std::wstring(cwd) + L"\\" + path;
+                std::wstring cwd(need, L'\0');
+                const DWORD n = ::GetCurrentDirectoryW(need, cwd.data());
+                if (n != 0 && n < need)
+                {
+                    cwd.resize(n);
+                    path = cwd + L"\\" + path;
+                }
             }
         }
         return path;
@@ -78,10 +147,7 @@ namespace cfgini
     [[nodiscard]] inline std::wstring GetStr(const std::wstring& path, const wchar_t* name,
                                              const wchar_t* def = L"")
     {
-        wchar_t buf[4096] = {};
-        ::GetPrivateProfileStringW(kSection, name, def, buf,
-                                   static_cast<DWORD>(std::size(buf)), path.c_str());
-        return buf;
+        return detail::ReadValue(path, name, def, 4096);
     }
 
     inline void PutStr(const std::wstring& path, const wchar_t* name, const std::wstring& value)
@@ -89,7 +155,14 @@ namespace cfgini
         ::WritePrivateProfileStringW(kSection, name, value.c_str(), path.c_str());
     }
 
-    inline void PutBlob(const std::wstring& path, const wchar_t* name, const void* data, size_t bytes)
+    enum class BlobEnd
+    {
+        TrailingSpace,  // "AB CD " as "%2.2X " per byte
+        NoTrailingSpace // "AB CD", the last space cut
+    };
+
+    inline void PutBlob(const std::wstring& path, const wchar_t* name, const void* data, size_t bytes,
+                        BlobEnd end = BlobEnd::TrailingSpace)
     {
         const uint8_t* p = static_cast<const uint8_t*>(data);
         std::wstring hex;
@@ -100,24 +173,26 @@ namespace cfgini
             swprintf(cell, std::size(cell), L"%2.2X ", p[i]);
             hex += cell;
         }
+        if (end == BlobEnd::NoTrailingSpace && !hex.empty())
+        {
+            hex.pop_back();
+        }
         ::WritePrivateProfileStringW(kSection, name, hex.c_str(), path.c_str());
     }
 
     [[nodiscard]] inline std::vector<uint8_t> GetBlob(const std::wstring& path, const wchar_t* name)
     {
-        wchar_t buf[8200] = {};
-        ::GetPrivateProfileStringW(kSection, name, L"", buf,
-                                   static_cast<DWORD>(std::size(buf)), path.c_str());
+        const std::wstring buf = detail::ReadValue(path, name, L"", 8200);
         std::vector<uint8_t> out;
         wchar_t pair[3] = {};
         int have = 0;
-        for (const wchar_t* c = buf; *c != L'\0'; ++c)
+        for (const wchar_t c : buf)
         {
-            if (*c == L' ')
+            if (c == L' ')
             {
                 continue;
             }
-            pair[have++] = *c;
+            pair[have++] = c;
             if (have == 2)
             {
                 out.push_back(static_cast<uint8_t>(wcstoul(pair, nullptr, 16)));

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  smsniff tests: the IP parser and the .ssp reader on hostile input, the streaming .ssp
+  writer, the lower pane, the export formats, the config and the Npcap load. smsniff
+  builds x64 only. See tests\README.md.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Asan|x64"><Configuration>Asan</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Analyze|x64"><Configuration>Analyze</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{3C710A69-4479-4434-BEFC-6056AE70E43A}</ProjectGuid>
+    <RootNamespace>smsniffTests</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- smsniff's own defines, so its files compile as they do in the tool. -->
+      <PreprocessorDefinitions>NOMINMAX;STRICT;_WINDOWS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="smsniffTests.cpp" />
+    <!-- The tool's files, compiled unchanged. -->
+    <ClCompile Include="$(RewsSrcDir)smsniff\Packet.cpp" />
+    <ClCompile Include="$(RewsSrcDir)smsniff\Export.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

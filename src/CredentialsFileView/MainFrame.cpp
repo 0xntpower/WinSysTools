@@ -15,10 +15,15 @@
 #include "Config.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "../common/WorkerPost.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -207,7 +212,7 @@ void CMainFrame::OnMouseMove(UINT, CPoint pt)
         SetMsgHandled(FALSE);
         return;
     }
-    int top = clientTopOffset(), bottom = clientBottomOffset();
+    const int top = clientTopOffset();
     m_splitPos = pt.y - top;
     PositionPanes();
 }
@@ -321,18 +326,48 @@ DecodeRequest CMainFrame::request() const
 }
 
 // ---- data -----------------------------------------------------------
+// Decode on a worker so a slow or large folder never blocks the window (Q-M18).
+// A newer Refresh, or the window closing, stops the running scan first.
 void CMainFrame::Refresh()
 {
-    HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-    m_all.clear();
-    DecodeFolders(request(), m_all);
-    ApplyFilterAndSort();
-    ::SetCursor(prev);
+    StopScan();
+    const DecodeRequest req = request();
+    const HWND hwnd = m_hWnd;
+    m_scan = std::jthread(
+        [req, hwnd](std::stop_token stop)
+        {
+            auto result = std::make_unique<rews::ScanResult<CredRecord>>(DecodeFolders(req, stop));
+            if (!stop.stop_requested())
+            {
+                static_cast<void>(rews::PostOwned(hwnd, kScanDoneMsg, 0, std::move(result)));
+            }
+        });
+}
+
+void CMainFrame::StopScan()
+{
+    m_scan.request_stop();
+    if (m_scan.joinable())
+    {
+        m_scan.join();
+    }
+    rews::DrainPosted<rews::ScanResult<CredRecord>>(m_hWnd, kScanDoneMsg);
+}
+
+LRESULT CMainFrame::OnScanDone(UINT, WPARAM, LPARAM lParam, BOOL&)
+{
+    std::unique_ptr<rews::ScanResult<CredRecord>> result = rews::TakePosted<rews::ScanResult<CredRecord>>(lParam);
+    if (result)
+    {
+        m_items = std::move(result->items);
+        m_scanError = result->Describe();
+        ApplyFilterAndSort();
+    }
+    return 0;
 }
 
 void CMainFrame::ApplyFilterAndSort()
 {
-    m_items = m_all;
     SortItems();
     m_list.SetItemCountEx((int)m_items.size(), LVSICF_NOSCROLL);
     m_list.Invalidate();
@@ -417,17 +452,12 @@ LRESULT CMainFrame::OnStateChanged(int, LPNMHDR, BOOL&)
 
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[128];
-    int sel = m_list.GetSelectedCount();
-    if (sel > 0)
-    {
-        wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-    }
-    else
-    {
-        wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-    }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+    const int count = static_cast<int>(m_items.size());
+    const int sel = m_list.GetSelectedCount();
+    const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                      : rews::FormatW(L"%d item(s)", count);
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(m_scanError.c_str()));
 }
 
 // ---- lower pane -----------------------------------------------------
@@ -595,7 +625,13 @@ LRESULT CMainFrame::OnShowTimeGmt(WORD, WORD, HWND, BOOL&)
 {
     m_cfg.showTimeInGmt = !m_cfg.showTimeInGmt;
     SyncMenuChecks();
-    Refresh();
+    // Only the three time columns change, so render them again from the stored
+    // keys instead of decrypting every file a second time (N-L8).
+    for (CredRecord& rec : m_items)
+    {
+        RenderTimes(rec, m_cfg.showTimeInGmt);
+    }
+    ApplyFilterAndSort();
     return 0;
 }
 LRESULT CMainFrame::OnEncoding(WORD, WORD id, HWND, BOOL&)
@@ -649,7 +685,8 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    CopyToClipboard(BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt()));
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt()),
+                                                rews::Privacy::Secret));
     return 0;
 }
 
@@ -681,7 +718,7 @@ LRESULT CMainFrame::OnSaveSelected(WORD, WORD, HWND, BOOL&)
         ExportFormat::HtmlVertical, ExportFormat::Xml, ExportFormat::Csv};
     DWORD fi = dlg.m_ofn.nFilterIndex ? dlg.m_ofn.nFilterIndex - 1 : 0;
     m_cfg.saveFilterIndex = (int)fi;
-    WriteReport(dlg.m_szFileName, items, m_cfg.visibleColumns, byIdx[std::min<DWORD>(fi, 6)], expOpt());
+    static_cast<void>(WriteReport(dlg.m_szFileName, items, m_cfg.visibleColumns, byIdx[std::min<DWORD>(fi, 6)], expOpt()));
     return 0;
 }
 
@@ -699,15 +736,22 @@ LRESULT CMainFrame::OnHtmlSel(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::ShowHtml(const std::vector<CredRecord>& items)
 {
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"cfv", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
+    // Created link-safe (S-M7) and deleted when the tool exits (S-M20).
+    auto report = rews::CreateTempReport(L"cfv");
+    if (!report)
+    {
+        return;
+    }
     ExportOptions o = expOpt();
     o.encoding = 0;
-    WriteReport(html, items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, o);
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const bool written = rews::WriteAll(report->file.get(),
+                                        EncodeReport(items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, o));
+    report->file.reset();
+    m_reports.Add(report->path);
+    if (written)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 LRESULT CMainFrame::OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -766,8 +810,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
-    m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    // WTL's find dialog deletes itself when its window goes, so ownership passes
+    // to the window only once Create has made it.
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0;
+    }
+    m_pFind = dlg.release();
     return 0;
 }
 void CMainFrame::OnFindReplaceMsg(LPARAM lParam)
@@ -837,25 +887,10 @@ LRESULT CMainFrame::OnRClick(int, LPNMHDR p, BOOL&)
     return 0;
 }
 
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
-}
-
 void CMainFrame::OnDestroy()
 {
+    StopScan();
+    static_cast<void>(m_reports.DeleteAll());
     SyncWidths();
     if (m_splitPos > 0)
     {

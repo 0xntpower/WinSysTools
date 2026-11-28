@@ -19,8 +19,13 @@ enum class ExportFormat
 
 std::wstring BuildReport(const std::vector<HeapBlock>& items, const std::vector<int>& cols, ExportFormat fmt);
 
-void WriteReport(const std::wstring& path, const std::vector<HeapBlock>& items, const std::vector<int>& cols,
-                 ExportFormat fmt);
+// Create (or replace) path and write the report as UTF-8. False on any failed write.
+[[nodiscard]] bool WriteReport(const std::wstring& path, const std::vector<HeapBlock>& items, const std::vector<int>& cols,
+                               ExportFormat fmt);
+
+// The same through an open handle (the temp HTML report, S-M7).
+[[nodiscard]] bool WriteReportTo(HANDLE file, const std::vector<HeapBlock>& items, const std::vector<int>& cols,
+                                 ExportFormat fmt);
 
 // Map the 1-based save-dialog filter index to a format and vice versa.
 bool FormatFromFilterIndex(int index, ExportFormat& out);

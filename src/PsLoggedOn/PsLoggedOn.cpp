@@ -32,6 +32,7 @@
 // ConvertStringSidToSidA instead of the original's hand-rolled scanf plus
 // AllocateAndInitializeSid. Well-formed SIDs resolve identically.
 
+#include "../common/AnsiArgs.h"
 #include "../common/PsTools.h"
 
 #include <windows.h>
@@ -41,17 +42,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
+#include <utility>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "netapi32.lib")
 
 namespace
 {
-    // Version-resource fields of PsLoggedon64.exe v1.35, used for the banner and
-    // the EULA registry key HKCU\Software\Sysinternals\PsLoggedon. The original
-    // reads these from its own version resource at run time. Fixed here, which
-    // does not change the printed output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines. The name is also the EULA
+    // key HKCU\Software\Sysinternals\PsLoggedon.
     constexpr pstools::Banner kBanner{
         "PsLoggedon",
         "1.35",
@@ -131,9 +134,9 @@ namespace
     [[nodiscard]] bool IsNanoServer()
     {
         HKEY key = nullptr;
-        if (::RegOpenKeyW(HKEY_LOCAL_MACHINE,
-                          L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Server\\ServerLevels",
-                          &key) != ERROR_SUCCESS)
+        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                            L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Server\\ServerLevels", 0,
+                            KEY_READ, &key) != ERROR_SUCCESS)
         {
             return false;
         }
@@ -158,7 +161,7 @@ namespace
     {
         std::string sub = std::string(sid) + "\\Volatile Environment";
         HKEY key = nullptr;
-        if (::RegOpenKeyA(users, sub.c_str(), &key) != ERROR_SUCCESS)
+        if (::RegOpenKeyExA(users, sub.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS)
         {
             return false;
         }
@@ -206,7 +209,7 @@ namespace
             }
             std::printf("%s", kClearLine);
         }
-        else if (::RegOpenKeyA(HKEY_USERS, nullptr, &users) != ERROR_SUCCESS)
+        else if (::RegOpenKeyExA(HKEY_USERS, nullptr, 0, KEY_READ, &users) != ERROR_SUCCESS)
         {
             const DWORD err = ::GetLastError();
             std::printf("Error opening HKEY_USERS: %s\n", ErrorText(err).c_str());
@@ -312,6 +315,7 @@ namespace
         const std::wstring searchW = Widen(searchUser);
 
         bool printedAny = false;
+        std::map<std::pair<std::wstring, std::wstring>, std::pair<bool, std::wstring>> resolvedCache;
         DWORD resume = 0;
         DWORD status = 0;
         do
@@ -334,7 +338,9 @@ namespace
             }
             if (buffer == nullptr)
             {
-                continue;
+                // A server that answers ERROR_MORE_DATA with no buffer would make
+                // `continue` repeat the call forever (S-L13).
+                break;
             }
 
             for (DWORD i = 0; i < entriesRead; ++i)
@@ -353,20 +359,30 @@ namespace
                 const std::string user = Narrow(userW);
                 const bool matches = searchUser == nullptr
                                      || ::_wcsicmp(searchW.c_str(), userW) == 0;
-
-                BYTE sid[256] = {};
-                DWORD cbSid = sizeof(sid);
-                wchar_t domainW[1024] = {};
-                DWORD cchDomain = static_cast<DWORD>(std::size(domainW));
-                SID_NAME_USE use = SidTypeUnknown;
-                const bool resolved = ::LookupAccountNameW(buffer[i].sesi10_cname, userW, sid, &cbSid,
-                                                           domainW, &cchDomain, &use) != FALSE;
-
                 if (!matches)
                 {
                     continue;
                 }
                 printedAny = true;
+
+                // Resolve only the sessions that print, once per client and user
+                // (C-M6). The original resolves every session before the test.
+                const std::wstring client = buffer[i].sesi10_cname != nullptr ? buffer[i].sesi10_cname : L"";
+                const auto key = std::make_pair(client, std::wstring(userW));
+                auto hit = resolvedCache.find(key);
+                if (hit == resolvedCache.end())
+                {
+                    BYTE sid[256] = {};
+                    DWORD cbSid = sizeof(sid);
+                    wchar_t domainBuf[1024] = {};
+                    DWORD cchDomain = static_cast<DWORD>(std::size(domainBuf));
+                    SID_NAME_USE use = SidTypeUnknown;
+                    const bool ok = ::LookupAccountNameW(buffer[i].sesi10_cname, userW, sid, &cbSid, domainBuf,
+                                                         &cchDomain, &use) != FALSE;
+                    hit = resolvedCache.emplace(key, std::make_pair(ok, std::wstring(ok ? domainBuf : L""))).first;
+                }
+                const bool resolved = hit->second.first;
+                const wchar_t* const domainW = hit->second.second.c_str();
 
                 if (showTimes)
                 {
@@ -441,6 +457,10 @@ namespace
             status = ::NetServerEnum(nullptr, 100, reinterpret_cast<LPBYTE*>(&buffer),
                                      MAX_PREFERRED_LENGTH, &entriesRead, &total, SV_TYPE_NT, nullptr,
                                      &resume);
+            if ((status == NERR_Success || status == ERROR_MORE_DATA) && buffer == nullptr)
+            {
+                break; // the same endless-loop guard as the session walk (S-L13)
+            }
             if (status == NERR_Success || status == ERROR_MORE_DATA)
             {
                 for (DWORD i = 0; i < entriesRead; ++i)
@@ -472,7 +492,9 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     const bool noBanner = pstools::StripFlag(argc, argv, "-nobanner", "/nobanner");
     pstools::PrintBanner(kBanner, noBanner);
@@ -547,4 +569,9 @@ int main(int argc, char** argv)
         static_cast<void>(EnumResourceLogons(showTimes, computer, nullptr));
     }
     return 0;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

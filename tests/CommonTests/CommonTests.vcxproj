@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  CommonTests: checks for the shared units in src\common (F0b). It compiles no
+  tool file. WtlUnits.cpp builds the WTL units conforming, and
+  WtlUnitsPermissive.cpp builds every unit with /permissive, the mode the
+  RewsPermissive projects still use.
+
+  tests\Directory.Build.props and .targets import the root policy. The guarded
+  import below covers a checkout where tests\ has no props of its own or one that
+  skips the root, and CommonTestsRequirePolicy fails the build if the root
+  targets did not load.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Asan|x64"><Configuration>Asan</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Analyze|x64"><Configuration>Analyze</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{6B3F1D2E-5C47-4E8A-9D1B-0F2C3A4B5D6E}</ProjectGuid>
+    <RootNamespace>CommonTests</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(MSBuildThisFileDirectory)..\..\Directory.Build.props" Condition="'$(WtlIncludeDir)'==''" />
+  <PropertyGroup>
+    <PlatformToolset Condition="'$(PlatformToolset)'==''">v143</PlatformToolset>
+    <ConfigurationType>Application</ConfigurationType>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'!='Debug'">false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <!-- WTL is third-party code, so /analyze and the warning level do not apply to it. -->
+    <ExternalIncludePath>$(WtlIncludeDir);$(ExternalIncludePath)</ExternalIncludePath>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <DisableAnalyzeExternal>true</DisableAnalyzeExternal>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\common;$(MSBuildThisFileDirectory)..\..\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NOMINMAX;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>comctl32.lib;version.lib;netapi32.lib;mpr.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="CommonTests.cpp" />
+    <ClCompile Include="WtlUnits.cpp" />
+    <ClCompile Include="WtlUnitsPermissive.cpp">
+      <ConformanceMode>false</ConformanceMode>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="CommonTestsRes.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="CommonTests.rc" />
+  </ItemGroup>
+  <!-- The release and commit go to rc.exe through the root Directory.Build.targets,
+       as /p:RewsVersion and /p:RewsCommit do for a release build. TestVersion
+       reads them back from the exe, so a build that passes other values on the
+       command line fails that check. -->
+  <PropertyGroup>
+    <RewsVersion Condition="'$(RewsVersion)'==''">v1.2.3</RewsVersion>
+    <RewsCommit Condition="'$(RewsCommit)'==''">abc1234</RewsCommit>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!-- Fails the build when the root Directory.Build.targets did not load, since
+       RewsCheckToolchain is defined only there. -->
+  <Target Name="CommonTestsRequirePolicy" BeforeTargets="PrepareForBuild" DependsOnTargets="RewsCheckToolchain" />
+</Project>

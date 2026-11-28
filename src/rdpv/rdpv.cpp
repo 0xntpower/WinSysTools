@@ -1,7 +1,8 @@
 // rdpv.cpp -- entry point. Recreation of RemoteDesktopPassView (x86, v1.02).
-// GUI path mirrors the original WinMain (sub_4070E8). The /s* switches reproduce its
-// command-line "save and quit" mode. /nosaveload, /noreg, /deleteregkey, /savelangfile
-// and a /selftest crypto check are recovered too.
+// GUI path mirrors the original WinMain (sub_4070E8). The /s* switches are vestigial in
+// the original (they open the GUI) and are implemented here, see analysis/rdpv.md.
+// /deleteregkey and /nosaveload are recovered, /selftest is added by the recreation.
+// /noreg and /savelangfile are not parsed, so they open the GUI like any unknown switch.
 #include <atlbase.h>
 #include <atlapp.h>
 #include <vector>
@@ -41,7 +42,7 @@ namespace
                 if (file.empty()) return true;
                 std::vector<int> cols;
                 for (int c = 0; c < kColumnCount; ++c) cols.push_back(c);
-                WriteReport(file, EnumerateRdpPasswords(), cols, fmt);
+                static_cast<void>(WriteReport(file, EnumerateRdpPasswords(), cols, fmt));
                 return true;
             }
         }
@@ -65,14 +66,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
         }
         if (_wcsicmp(s.c_str(), L"/nosaveload") == 0)
             noSaveLoad = true;
-        // /savelangfile and /noreg are recognized switches (see analysis/rdpv.md).
     }
 
     if (runCli(a))
         return 0;
 
     PinToLightMode();
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES };
     ::InitCommonControlsEx(&icc);
 

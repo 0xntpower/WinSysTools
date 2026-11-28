@@ -14,8 +14,12 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
 #include "AttachRecord.h"
 #include "MapiScanner.h"
 #include "Columns.h"
@@ -229,7 +233,9 @@ public:
 
         ScanParams params;
         params.display = disp();
-        params.showInlineAttachments = m_cfg.showInlineAttachment;
+        // Inline rows are always collected and the view filters them, so the Show
+        // Inline Attachments toggle needs no new scan (N-H2).
+        params.showInlineAttachments = true;
 
         ScanResult r = ScanMailbox(params);
         ::SetCursor(prev);
@@ -246,7 +252,9 @@ public:
 
     void ApplyFilterAndSort()
     {
-        m_items = m_all;
+        m_items.clear();
+        for (const AttachRecord& r : m_all)
+            if (m_cfg.showInlineAttachment || !r.inlineAttachment) m_items.push_back(r);
         SortItems();
         m_list.SetItemCount((int)m_items.size());
         m_list.Invalidate();
@@ -300,11 +308,11 @@ public:
 
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d Attachments, %d Selected", (int)m_items.size(), sel);
-        else         wsprintfW(buf, L"%d Attachments", (int)m_items.size());
-        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+        const int count = static_cast<int>(m_items.size());
+        const int sel = m_list.GetSelectedCount();
+        const std::wstring text = sel > 0 ? rews::FormatW(L"%d Attachments, %d Selected", count, sel)
+                                          : rews::FormatW(L"%d Attachments", count);
+        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
     }
 
     // ---- selection helpers ---------------------------------------------
@@ -336,8 +344,20 @@ public:
     LRESULT OnMarkInline(WORD, WORD, HWND, BOOL&) { m_cfg.markInlineAttachments = !m_cfg.markInlineAttachments; m_list.Invalidate(); SyncMenuChecks(); return 0; }
     LRESULT OnBlackBg(WORD, WORD, HWND, BOOL&) { m_cfg.blackBackground = !m_cfg.blackBackground; ApplyColors(); SyncMenuChecks(); return 0; }
     LRESULT OnAddHeader(WORD, WORD, HWND, BOOL&) { m_cfg.addExportHeaderLine = !m_cfg.addExportHeaderLine; SyncMenuChecks(); return 0; }
-    LRESULT OnShowInline(WORD, WORD, HWND, BOOL&) { m_cfg.showInlineAttachment = !m_cfg.showInlineAttachment; SyncMenuChecks(); Refresh(); return 0; }
-    LRESULT OnShowTimeGmt(WORD, WORD, HWND, BOOL&) { m_cfg.showTimeInGmt = !m_cfg.showTimeInGmt; SyncMenuChecks(); Refresh(); return 0; }
+    LRESULT OnShowInline(WORD, WORD, HWND, BOOL&) { m_cfg.showInlineAttachment = !m_cfg.showInlineAttachment; SyncMenuChecks(); ApplyFilterAndSort(); return 0; }
+    // Reformat the two time cells from the stored times instead of scanning again (N-H2).
+    LRESULT OnShowTimeGmt(WORD, WORD, HWND, BOOL&)
+    {
+        m_cfg.showTimeInGmt = !m_cfg.showTimeInGmt;
+        SyncMenuChecks();
+        for (AttachRecord& r : m_all)
+        {
+            r.cells[6] = FormatAttachTime(r.createdKey, m_cfg.showTimeInGmt);
+            r.cells[20] = FormatAttachTime(r.deliveryKey, m_cfg.showTimeInGmt);
+        }
+        ApplyFilterAndSort();
+        return 0;
+    }
     LRESULT OnAlignNumeric(WORD, WORD, HWND, BOOL&) { m_cfg.alignNumbersToRight = !m_cfg.alignNumbersToRight; RebuildColumns(); m_list.Invalidate(); SyncMenuChecks(); return 0; }
     LRESULT OnAlwaysOnTop(WORD, WORD, HWND, BOOL&)
     {
@@ -372,14 +392,14 @@ public:
     {
         auto sel = SelectedItems();
         if (sel.empty()) return 0;
-        CopyToClipboard(BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt()));
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt())));
         return 0;
     }
     LRESULT OnCopyCell(WORD, WORD, HWND, BOOL&)
     {
         if (m_rclickRow >= 0 && m_rclickRow < (int)m_items.size() &&
             m_rclickCol >= 0 && m_rclickCol < (int)m_cfg.visibleColumns.size())
-            CopyToClipboard(m_items[m_rclickRow].column(m_cfg.visibleColumns[m_rclickCol]));
+            static_cast<void>(rews::CopyTextToClipboard(m_hWnd, m_items[m_rclickRow].column(m_cfg.visibleColumns[m_rclickCol])));
         return 0;
     }
 
@@ -401,8 +421,22 @@ public:
             ExportFormat::Csv, ExportFormat::HtmlHorizontal, ExportFormat::HtmlVertical, ExportFormat::Xml };
         DWORD fi = dlg.m_ofn.nFilterIndex ? dlg.m_ofn.nFilterIndex - 1 : 0;
         m_cfg.saveFilterIndex = dlg.m_ofn.nFilterIndex;
-        WriteReport(dlg.m_szFileName, items, m_cfg.visibleColumns, byIdx[std::min<DWORD>(fi, 6)], expOpt());
+        // The original reports a failed save with its "Error %d: %s" box.
+        if (!WriteReport(dlg.m_szFileName, items, m_cfg.visibleColumns, byIdx[std::min<DWORD>(fi, 6)], expOpt()))
+            ShowError(::GetLastError());
         return 0;
+    }
+
+    // The original's shared error box: "Error %d: %s", caption "Error", MB_ICONWARNING.
+    void ShowError(DWORD code)
+    {
+        wchar_t* sys = nullptr;
+        const DWORD n = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                         nullptr, code, 0, reinterpret_cast<LPWSTR>(&sys), 0, nullptr);
+        std::wstring msg = L"Error " + std::to_wstring(static_cast<int>(code)) + L": ";
+        msg += (n != 0 && sys != nullptr) ? sys : L"Unknown Error";
+        if (sys != nullptr) ::LocalFree(sys);
+        MessageBoxW(msg.c_str(), L"Error", MB_OK | MB_ICONWARNING);
     }
 
     LRESULT OnHtmlAll(WORD, WORD, HWND, BOOL&) { ShowHtml(m_items); return 0; }
@@ -410,13 +444,16 @@ public:
 
     void ShowHtml(const std::vector<AttachRecord>& items)
     {
-        wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        ::GetTempFileNameW(dir, L"oav", 0, tmp);
-        std::wstring html = tmp; html += L".html";
+        // Created link-safe in %TEMP% (S-M7) and written through the handle it returns.
         ExportOptions o = expOpt(); o.encoding = 0;
-        WriteReport(html, items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, o);
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        auto report = rews::CreateTempReport(L"oav", L".html");
+        if (!report || !WriteReport(report->file.get(), items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, o))
+        {
+            ShowError(::GetLastError());
+            return;
+        }
+        report->file.reset();
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     // ---- attachment file operations (code path, needs a live Outlook session) --
@@ -432,8 +469,7 @@ public:
         LPITEMIDLIST pidl = ::SHBrowseForFolderW(&bi);
         if (!pidl) return 0;
         bool got = ::SHGetPathFromIDListW(pidl, folder) != FALSE;
-        IMalloc* pm = nullptr;
-        if (SUCCEEDED(::SHGetMalloc(&pm))) { pm->Free(pidl); pm->Release(); }
+        ::CoTaskMemFree(pidl); // the shell allocator is the COM task allocator (B-L5)
         if (!got) return 0;
 
         AttachOpResult r = SaveAttachments(sel, folder);
@@ -515,8 +551,11 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
-        m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        // The dialog deletes itself once its window exists, so it is handed over only
+        // after Create succeeded (B-L12).
+        auto dlg = std::make_unique<CFindReplaceDialog>();
+        if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr) return 0;
+        m_pFind = dlg.release();
         return 0;
     }
     void OnFindReplaceMsg(LPARAM lParam)
@@ -565,20 +604,6 @@ public:
         ::TrackPopupMenu(sub, TPM_LEFTALIGN, pt.x, pt.y, 0, m_hWnd, nullptr);
         ::DestroyMenu(menu);
         return 0;
-    }
-
-    void CopyToClipboard(const std::wstring& text)
-    {
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
     }
 
     void OnDestroy()

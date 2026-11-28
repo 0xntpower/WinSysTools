@@ -1,5 +1,6 @@
 // Des.cpp -- standard DES (ECB) used to deobfuscate VNC passwords.
 #include "Des.h"
+#include <windows.h>
 #include <cstring>
 
 namespace des
@@ -143,17 +144,26 @@ void decryptBlock(const uint8_t key[8], const uint8_t in[8], uint8_t out[8])
 
 std::string vncDecrypt(const uint8_t* cipher, size_t len)
 {
+    // Reserved up front so push_back never leaves a freed copy of the plaintext behind.
     std::string out;
+    out.reserve(len);
+    uint8_t plain[8] = {};
     for (size_t off = 0; off + 8 <= len; off += 8)
     {
-        uint8_t plain[8];
         decryptBlock(kVncKey.data(), cipher + off, plain);
+        bool end = false;
         for (uint8_t c : plain)
         {
-            if (c == 0) return out;   // VNC passwords are NUL-terminated ASCII
+            if (c == 0)   // VNC passwords are NUL-terminated
+            {
+                end = true;
+                break;
+            }
             out.push_back(static_cast<char>(c));
         }
+        if (end) break;
     }
+    ::SecureZeroMemory(plain, sizeof(plain));
     return out;
 }
 

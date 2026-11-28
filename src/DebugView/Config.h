@@ -3,12 +3,15 @@
 // The original keeps a single opaque 400-byte "Settings" blob under
 // HKCU\Software\Sysinternals\DbgView. This recreation keeps the same key but
 // writes readable named values instead, which is a deliberate change noted in
-// analysis/DebugView.md. The Sysinternals EULA flag is handled separately in
-// Eula.h under HKCU\Software\Sysinternals\DebugView.
+// analysis/DebugView.md. The Sysinternals EULA flag is handled separately, by
+// common\Eula.h under HKCU\Software\Sysinternals\DebugView. The key is read and
+// written through the shared rews::RegKey, REG_EXPAND_SZ kept as stored and
+// only REG_DWORD read as a number, as the tool's own copy did.
 #pragma once
 #include <windows.h>
+#include <cstring>
 #include <string>
-#include "RegKey.h"
+#include "../common/RegKey.h"
 #include "Filter.h"
 #include "Columns.h"
 
@@ -40,24 +43,24 @@ struct Config
 
     void load()
     {
-        RegKey k;
+        rews::RegKey k;
         if (!k.open(HKEY_CURRENT_USER, kKey, KEY_READ))
         {
             return;
         }
         auto gb = [&](const wchar_t* n, bool def)
         {
-            auto v = k.queryDword(n);
+            auto v = k.queryDword(n, rews::DwordFrom::Dword);
             return v ? (*v != 0) : def;
         };
         auto gi = [&](const wchar_t* n, int def)
         {
-            auto v = k.queryDword(n);
+            auto v = k.queryDword(n, rews::DwordFrom::Dword);
             return v ? static_cast<int>(*v) : def;
         };
         auto gs = [&](const wchar_t* n, const std::wstring& def)
         {
-            auto v = k.queryString(n);
+            auto v = k.queryString(n, rews::ExpandSz::Keep);
             return v ? *v : def;
         };
 
@@ -78,48 +81,53 @@ struct Config
 
         for (int i = 0; i < kColumnCount; ++i)
         {
-            wchar_t name[16];
-            swprintf(name, 16, L"Col%d", i);
-            colWidth[i] = gi(name, colWidth[i]);
+            const std::wstring name = L"Col" + std::to_wstring(i);
+            colWidth[i] = gi(name.c_str(), colWidth[i]);
         }
 
         if (auto blob = k.queryBinary(L"WinPos"); blob && blob->size() >= sizeof(WINDOWPLACEMENT))
         {
-            memcpy(&placement, blob->data(), sizeof(placement));
+            std::memcpy(&placement, blob->data(), sizeof(placement));
             placement.length = sizeof(placement);
             havePlacement = true;
         }
     }
 
-    void save() const
+    // Returns false when the key cannot be created or any value cannot be written.
+    [[nodiscard]] bool save() const
     {
-        RegKey k;
+        rews::RegKey k;
         if (!k.create(HKEY_CURRENT_USER, kKey, KEY_READ | KEY_WRITE))
         {
-            return;
+            return false;
         }
-        k.setDword(L"CaptureEvents", captureEvents);
-        k.setDword(L"CaptureWin32", captureWin32);
-        k.setDword(L"ClockTime", clockTime);
-        k.setDword(L"ShowMilliseconds", showMs);
-        k.setDword(L"Win32Pids", win32Pids);
-        k.setDword(L"AutoScroll", autoScroll);
-        k.setDword(L"HideToolbar", hideToolbar);
-        k.setDword(L"AlwaysOnTop", alwaysOnTop);
-        k.setDword(L"ForceCR", forceCR);
-        k.setDword(L"HistoryDepth", static_cast<DWORD>(historyDepth));
-        k.setString(L"Include", filter.include);
-        k.setString(L"Exclude", filter.exclude);
-        k.setString(L"Highlight", filter.highlight);
+        bool ok = true;
+        auto sd = [&](const wchar_t* name, DWORD v)
+        {
+            ok = k.setDword(name, v) && ok;
+        };
+        sd(L"CaptureEvents", captureEvents);
+        sd(L"CaptureWin32", captureWin32);
+        sd(L"ClockTime", clockTime);
+        sd(L"ShowMilliseconds", showMs);
+        sd(L"Win32Pids", win32Pids);
+        sd(L"AutoScroll", autoScroll);
+        sd(L"HideToolbar", hideToolbar);
+        sd(L"AlwaysOnTop", alwaysOnTop);
+        sd(L"ForceCR", forceCR);
+        sd(L"HistoryDepth", static_cast<DWORD>(historyDepth));
+        ok = k.setString(L"Include", filter.include) && ok;
+        ok = k.setString(L"Exclude", filter.exclude) && ok;
+        ok = k.setString(L"Highlight", filter.highlight) && ok;
         for (int i = 0; i < kColumnCount; ++i)
         {
-            wchar_t name[16];
-            swprintf(name, 16, L"Col%d", i);
-            k.setDword(name, static_cast<DWORD>(colWidth[i]));
+            const std::wstring name = L"Col" + std::to_wstring(i);
+            sd(name.c_str(), static_cast<DWORD>(colWidth[i]));
         }
         if (havePlacement)
         {
-            k.setBinary(L"WinPos", &placement, sizeof(placement));
+            ok = k.setBinary(L"WinPos", &placement, sizeof(placement)) && ok;
         }
+        return ok;
     }
 };

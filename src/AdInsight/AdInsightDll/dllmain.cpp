@@ -14,6 +14,13 @@
 // analysis/AdInsight.md. This build is driven into a target by the GUI's
 // targeted CreateRemoteThread injection, used only against a benign test
 // process.
+//
+// The DLL reports only to a pipe served by the process that armed it (S-M2):
+// the GUI's own copy is armed by AdmonTraceInit, an injected copy by the
+// AdmonSetServer export the injector calls with the GUI's pid. The pipe is
+// opened at identification level, so its server cannot impersonate the caller.
+// Hooks are installed once, from a thread DllMain starts, never under the
+// loader lock (S-M27). Every formatted field is cut to fit, never overrun (S-M15).
 #include <windows.h>
 #include <psapi.h>
 #include <cstdint>
@@ -65,6 +72,7 @@ namespace
     bool g_lockReady = false;
     volatile LONG g_seq = 0;
     volatile LONG g_capturing = 1; // start reporting as soon as hooks are live
+    volatile LONG g_serverPid = 0; // the pipe server this copy may report to, 0 until armed
     wchar_t g_procName[adin::kProcNameLen] = {};
     LARGE_INTEGER g_qpcFreq = {};
 
@@ -91,16 +99,28 @@ namespace
         {
             return true;
         }
-        HANDLE h = ::CreateFileW(adin::kPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        const DWORD server = static_cast<DWORD>(::InterlockedCompareExchange(&g_serverPid, 0, 0));
+        if (server == 0)
+        {
+            return false; // not armed yet
+        }
+        constexpr DWORD kOpen = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        HANDLE h = ::CreateFileW(adin::kPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, kOpen, nullptr);
         if (h == INVALID_HANDLE_VALUE)
         {
             if (::GetLastError() == ERROR_PIPE_BUSY && ::WaitNamedPipeW(adin::kPipeName, 2000))
             {
-                h = ::CreateFileW(adin::kPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                h = ::CreateFileW(adin::kPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, kOpen, nullptr);
             }
         }
         if (h == INVALID_HANDLE_VALUE)
         {
+            return false;
+        }
+        ULONG serverPid = 0;
+        if (!::GetNamedPipeServerProcessId(h, &serverPid) || serverPid != server)
+        {
+            ::CloseHandle(h); // someone else serves the pipe name
             return false;
         }
         DWORD mode = PIPE_READMODE_MESSAGE;
@@ -230,7 +250,7 @@ namespace
     LDAP_PTR __cdecl Hook_initW(const wchar_t* host, unsigned long port)
     {
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"HostName: %s  PortNumber: %lu", host ? host : L"(null)", port);
+        _snwprintf_s(detail, _TRUNCATE, L"HostName: %s  PortNumber: %lu", host ? host : L"(null)", port);
         const uint32_t seq = LogRequest(L"ldap_initW", host, detail);
         const uint64_t start = Qpc();
         LDAP_PTR r = g_real_initW(host, port);
@@ -251,7 +271,7 @@ namespace
     {
         // The bind password is never captured or forwarded, only its presence.
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"dn: %s  Method: LDAP_AUTH_SIMPLE  Credentials: %s", dn ? dn : L"(null)",
+        _snwprintf_s(detail, _TRUNCATE, L"dn: %s  Method: LDAP_AUTH_SIMPLE  Credentials: %s", dn ? dn : L"(null)",
                    (passwd && passwd[0]) ? L"(present)" : L"(none)");
         const uint32_t seq = LogRequest(L"ldap_simple_bind_sW", dn, detail);
         const uint64_t start = Qpc();
@@ -263,7 +283,7 @@ namespace
     unsigned long __cdecl Hook_bind(LDAP_PTR ld, wchar_t* dn, wchar_t* cred, unsigned long method)
     {
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"dn: %s  Method: %s", dn ? dn : L"(null)", AuthName(method));
+        _snwprintf_s(detail, _TRUNCATE, L"dn: %s  Method: %s", dn ? dn : L"(null)", AuthName(method));
         const uint32_t seq = LogRequest(L"ldap_bind_sW", dn, detail);
         const uint64_t start = Qpc();
         unsigned long r = g_real_bind(ld, dn, cred, method);
@@ -275,7 +295,7 @@ namespace
                                       unsigned long attrsonly, LDAPMsg_PTR* res)
     {
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"base: %s  scope: %s  filter: %s  attrsonly: %lu", base ? base : L"(null)",
+        _snwprintf_s(detail, _TRUNCATE, L"base: %s  scope: %s  filter: %s  attrsonly: %lu", base ? base : L"(null)",
                    ScopeName(scope), filter ? filter : L"(null)", attrsonly);
         const uint32_t seq = LogRequest(L"ldap_search_sW", base, detail);
         const uint64_t start = Qpc();
@@ -289,7 +309,7 @@ namespace
                                           unsigned long sizelimit, LDAPMsg_PTR* res)
     {
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"base: %s  scope: %s  filter: %s  sizelimit: %lu", base ? base : L"(null)",
+        _snwprintf_s(detail, _TRUNCATE, L"base: %s  scope: %s  filter: %s  sizelimit: %lu", base ? base : L"(null)",
                    ScopeName(scope), filter ? filter : L"(null)", sizelimit);
         const uint32_t seq = LogRequest(L"ldap_search_ext_sW", base, detail);
         const uint64_t start = Qpc();
@@ -302,7 +322,7 @@ namespace
                                       LDAPMsg_PTR* res)
     {
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"msgid: %lu  all: %lu", msgid, all);
+        _snwprintf_s(detail, _TRUNCATE, L"msgid: %lu  all: %lu", msgid, all);
         const uint32_t seq = LogRequest(L"ldap_result", nullptr, detail);
         const uint64_t start = Qpc();
         unsigned long r = g_real_result(ld, msgid, all, to, res);
@@ -313,7 +333,7 @@ namespace
     wchar_t** __cdecl Hook_get_values(LDAP_PTR ld, LDAPMsg_PTR entry, wchar_t* attr)
     {
         wchar_t detail[adin::kDetailLen] = {};
-        swprintf_s(detail, L"attr: %s", attr ? attr : L"(null)");
+        _snwprintf_s(detail, _TRUNCATE, L"attr: %s", attr ? attr : L"(null)");
         const uint32_t seq = LogRequest(L"ldap_get_valuesW", attr, detail);
         const uint64_t start = Qpc();
         wchar_t** r = g_real_get_values(ld, entry, attr);
@@ -439,26 +459,32 @@ namespace
         return g_hookCount > 0;
     }
 
-    bool g_installed = false;
+    INIT_ONCE g_installOnce = INIT_ONCE_STATIC_INIT;
 
-    void InstallHooks()
+    BOOL CALLBACK InstallHooksOnce(PINIT_ONCE, PVOID, PVOID*)
     {
-        if (g_installed)
-        {
-            return;
-        }
-        g_installed = true;
-        if (!g_lockReady)
-        {
-            ::InitializeCriticalSection(&g_pipeLock);
-            g_lockReady = true;
-        }
+        ::InitializeCriticalSection(&g_pipeLock);
+        g_lockReady = true;
         ::QueryPerformanceFrequency(&g_qpcFreq);
         InitProcName();
         if (ResolveReals())
         {
             PatchAllModules();
         }
+        return TRUE;
+    }
+
+    // Runs the install exactly once, whichever of the DllMain thread and
+    // AdmonTraceInit gets there first. The other waits until it is done.
+    void InstallHooks()
+    {
+        static_cast<void>(::InitOnceExecuteOnce(&g_installOnce, InstallHooksOnce, nullptr, nullptr));
+    }
+
+    DWORD WINAPI InstallThread(LPVOID)
+    {
+        InstallHooks();
+        return 0;
     }
 } // namespace
 
@@ -466,8 +492,10 @@ namespace
 extern "C" __declspec(dllexport) int __cdecl AdmonTraceInit(void*, void*, void*, int)
 {
     // The original hands back shared trace-buffer pointers here. This core
-    // uses a named pipe instead, so the call just arms the hook machinery.
+    // uses a named pipe instead, so the call arms the hook machinery and lets the
+    // GUI's own copy report to the pipe the GUI serves.
     InstallHooks();
+    ::InterlockedExchange(&g_serverPid, static_cast<LONG>(::GetCurrentProcessId()));
     return 1;
 }
 
@@ -486,16 +514,39 @@ extern "C" __declspec(dllexport) void __cdecl AdmonPingDLL()
     // Heartbeat the original uses to keep the DLL responsive. No-op here.
 }
 
+// Added by the recreation. The injector runs this in the target with the pid of
+// the GUI that serves the pipe, so an injected copy reports only to that GUI.
+extern "C" __declspec(dllexport) DWORD WINAPI AdmonSetServer(LPVOID pid)
+{
+    ::InterlockedExchange(&g_serverPid, static_cast<LONG>(reinterpret_cast<ULONG_PTR>(pid)));
+    if (g_lockReady)
+    {
+        // Drop a connection made to an earlier server so the next record reconnects.
+        ::EnterCriticalSection(&g_pipeLock);
+        if (g_pipe != INVALID_HANDLE_VALUE)
+        {
+            ::CloseHandle(g_pipe);
+            g_pipe = INVALID_HANDLE_VALUE;
+        }
+        ::LeaveCriticalSection(&g_pipeLock);
+    }
+    return 1;
+}
+
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
         ::DisableThreadLibraryCalls(module);
-        // When injected into a target process the DLL arms itself immediately,
-        // so the target needs no cooperation. When the GUI loads the DLL into
-        // its own process it calls AdmonTraceInit explicitly, and a second arm
-        // is harmless.
-        InstallHooks();
+        // When injected into a target process the DLL installs its hooks on its
+        // own, so the target needs no cooperation. The install loads wldap32 and
+        // walks the module list, which must not happen under the loader lock, so
+        // it runs on a thread that starts once DllMain returns. AdmonTraceInit
+        // runs the same install, and only the first caller does the work.
+        if (HANDLE t = ::CreateThread(nullptr, 0, InstallThread, nullptr, 0, nullptr))
+        {
+            ::CloseHandle(t);
+        }
     }
     return TRUE;
 }

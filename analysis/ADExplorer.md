@@ -48,8 +48,11 @@ From `sub_140001F90` (the EULA check):
   `HKCU\Software\Sysinternals\Active Directory Explorer\EulaAccepted`.
 
 Window placement and settings live under `HKCU\Software\MSDART\Active Directory Explorer`
-(created in `WinMain` at `0x140022540`). The recreation keeps placement and splitter width
-in an `ADExplorer.ini` beside the exe, matching the NirSoft tools in this repo.
+(created in `WinMain` at `0x140022540`). The main dialog proc writes `ExplorerPos`
+(REG_BINARY, the 44-byte WINDOWPLACEMENT) and `ExplorerSplit` (REG_DWORD, the splitter
+position) there and reads both back without a type check. Since 2026-11-22 the recreation
+uses the same key and values (`Settings.h`). It used an `ADExplorer.ini` beside the exe
+before, which failed silently under a read-only folder (A-M2).
 
 ### Window and command structure (WinMain 0x140022540)
 
@@ -125,18 +128,20 @@ logic is not implemented. Each shows a short note when invoked.
 - Create and delete of objects.
 - The modify history (Back, Forward, History).
 - Favorites.
-- Attribute **modify**. The write path is reproduced for fidelity as
-  `ad::Client::ModifyAttribute`, which follows the original `sub_1400367E0`
-  (`ldap_initW`, `ldap_set_optionW`, `ldap_connect`, `ldap_bind_sW`, then
-  `ldap_modify_ext_sW`). Per the safety rule it is never wired to the GUI and is never
-  exercised, so no directory object is ever changed by this recreation.
+- Attribute **modify**. The original's write path is `sub_1400367E0` (`ldap_initW`,
+  `ldap_set_optionW`, `ldap_connect`, `ldap_bind_sW`, then `ldap_modify_ext_sW`). An
+  unreachable copy of it, never wired to the GUI, was removed on 2026-11-22 (S-M14), so
+  the recreation has no write path and no WLDAP32 import.
 - Rename (`ldap_rename_ext_sW` in the original).
 
 ## Validation
 
-No Active Directory or LDAP server was available on this workstation, and per the security
-rule none was contacted. No live LDAP target was used. Validation was by inspection against
-the decompile plus a live check of the GUI shell.
+**Inspection only, no directory server.** No Active Directory or LDAP server was available
+on this workstation, and per the security rule none was contacted. No live LDAP target was
+used. Nothing below shows that a browse, an attribute read or a search returns the same rows
+as the original. Validation was by inspection against the decompile plus a live check of
+the GUI shell, and since 2026-11-22 by `tests\ADExplorerTests` for the value formatters,
+the ADsPath building and the settings.
 
 - **LDAP call sequence by inspection.** Connect reads the rootDSE naming contexts, browse
   runs a ONELEVEL `(objectClass=*)` search, attribute read runs a BASE all-attributes
@@ -149,8 +154,10 @@ the decompile plus a live check of the GUI shell.
 - **GUI shell.** The window renders with the File, Edit, Favorites, Search, Compare, History
   and Help menus, the light toolbar, the path band, the tree and attribute-list splitter and
   the status bar. The `ToolbarWindow32` empty area reads `240, 240, 240`.
-- **Geometry.** First launch is `372 x 340` pixels, matching the original MAIN template of
-  `237 x 173` dialog units centered on the work area. Saved placement overrides on later runs.
+- **Geometry.** Superseded 2026-11-22 by the F3a section below. First launch was
+  `372 x 340` pixels, the MAIN template of `237 x 173` dialog units centered on the work
+  area, where the original opens at 1712 x 915 on a 2560 x 1440 screen (G2-N1, now closed).
+  With the same saved placement both open at the same rectangle.
 - **Connect dialog.** Renders `Connect to Active Directory` with the server, user and
   password fields and the snapshot and save controls, matching the original CONNECT template.
 - **About credit.** Renders `Independent source-accurate recreation of AD Explorer by
@@ -161,7 +168,7 @@ the decompile plus a live check of the GUI shell.
 
 ## Refactor: window-class bodies split into .cpp units (2026-11-18)
 
-Behaviour-preserving code motion, matching the WinObj pilot (commit 4a3adc0).
+Behaviour-preserving code motion, matching the WinObj split in commit 47e1349.
 
 - `MainFrame.h` now carries only the class shape, the member variables, the message map,
   `DECLARE_FRAME_WND_CLASS` and the method declarations. Every `CMainFrame` method body
@@ -198,3 +205,83 @@ read-only, the connect fields left blank, and nothing was connected or modified.
 
 Directory contents are sensitive. This recreation browses and reads only, never modifies,
 creates or deletes, and was validated without touching any real directory.
+
+## Review fix pass (2026-11-22)
+
+Rows from `.full-review\fix-index.md`, group G2. No directory server was contacted.
+
+- **Settings (A-M2).** Placement and splitter position move from `ADExplorer.ini` beside
+  the exe to the original's `HKCU\Software\MSDART\Active Directory Explorer`, values
+  `ExplorerPos` and `ExplorerSplit`, through `Settings.h` and the shared `RegKey`. With one
+  seeded key the original and the recreation open at the same 900 x 700 frame at 200,150.
+  The original's `PersistantConnections` value in the same key is left alone.
+- **Bind flags (S-M14).** Both binds add `ADS_USE_SIGNING | ADS_USE_SEALING`, so the
+  rootDSE bind is `0xC1` and the container binds `0xE1` where the original uses `0x1` and
+  `0x21`. Nothing visible changes. The unreachable `ModifyAttribute` and the WLDAP32
+  import are gone.
+- **Paths (S-L7).** ADsPaths are built through ADSI's `IADsPathname`, so a DN holding the
+  ADSI separator binds to itself: `CN=a/b,DC=contoso,DC=com` becomes
+  `LDAP://CN=a\/b,DC=contoso,DC=com` (tested).
+- **SID values (S-L14).** `FormatSid` checks that the value holds the eight-byte header
+  and every sub-authority its count claims before `IsValidSid`, so a short `objectSid`
+  from a rogue server is shown as hex instead of being read past its end (tested on a
+  guarded buffer).
+- **Session bind (X-L1).** The rootDSE object stays bound for the session, so ADSI keeps
+  one connection for the later binds instead of a new connection and bind per click.
+- **Property names (Q-M14).** `IADs::Get` gets a real `CComBSTR` instead of a cast literal.
+- **Passwords (S-M22).** The typed password is read into a buffer that is zeroed, held in
+  the connect dialog and the client in strings that are wiped before they are freed or
+  replaced.
+- **Shared units.** EULA gate through `common\Eula.h` (A-M3), with the original's checks
+  from `sub_140001F90` (HKLM and HKCU `Software\Sysinternals`, then the per-tool key) and
+  the per-tool flag written on every accepted run. COM through `ComInit` (B-L2). Toolbar
+  erase through `LightToolbarFrame` (A-H1).
+
+Validation: `tests\ADExplorerTests` (48 checks in Debug, Release and Asan, plus the Analyze
+build), `tests\ADExplorerTests\ui.cases.psd1` (372 x 340, toolbar 240,240,240 in dark
+mode), build matrix 2 of 2 clean with hardening.
+
+## Deviations
+
+- 2026-11-22: settings live in the original's registry key instead of an INI beside the
+  exe. Settings saved by earlier builds of the recreation are not migrated.
+- 2026-11-22: the binds ask for signing and sealing (`0xC1` and `0xE1` instead of the
+  original's `0x1` and `0x21`). A server that refuses sealing on port 389 would refuse
+  the bind where the original connects in clear.
+- Earlier: snapshots, compare, create, delete, modify, rename, favorites and history are
+  out of scope (see above).
+
+## First-launch placement (F3a, 2026-11-22)
+
+G2-N1 closed. `sub_14001B780` reads `ExplorerPos` in WM_INITDIALOG (`0x14001DDEB`). When the
+read fails it builds a WINDOWPLACEMENT itself (`0x14001DE0F` to `0x14001DEB2`): length 44,
+flags 0, `showCmd` 1, both points -1,-1, and `rcNormalPosition` the rectangle 0, 0,
+`GetSystemMetrics(SM_CXFULLSCREEN)`, `GetSystemMetrics(SM_CYFULLSCREEN)` passed to
+`InflateRect` with each size times -0.166 truncated (the double at `0x1400799B0`). It then
+reads `ExplorerSplit`, and when that fails too the splitter position is the normal width plus
+one, times 0.33 (the double at `0x1400799A8`), truncated. `SetWindowPlacement` applies the
+placement. The splitter (`WinSplitterClass`, `sub_14001A810`) reports and takes its bar's
+left edge in the dialog's client coordinates, the same quantity the recreation keeps as its
+tree width.
+
+The recreation now does the same in `LoadConfig`: `adexplorer::DefaultPlacement` and
+`adexplorer::DefaultSplit` in `Settings.h` fill whatever the key does not hold, and the
+placement is applied in `OnCreate` and shown with its `showCmd`, as a saved one already was.
+The creation rect from the MAIN template is kept, since the original's dialog is created at
+that size before the placement moves it.
+
+Evidence, with the MSDART key exported, cleared for each run and imported back (its values
+compared before and after, unchanged):
+
+- `tests\gui\ui-loop.ps1 -Case adexplorer` with `REWS_TARGETS`: before, rebuild 372 x 340 at
+  1094, 526 and original 1712 x 915 at 424, 227. After, both 1712 x 915 at 424, 227, showCmd
+  1, toolbar 240,240,240. The case now measures the original and compares the position.
+- A child-window probe on the hidden desktop: the original's splitter bar spans x 565 to 568,
+  the rebuild's tree ends and its bar starts at x 565. Both clients are 1696 x 856.
+- `ADExplorerTests` checks the two constants against the original's bit patterns, the
+  2560 by 1369 full-screen case (424, 227, 2136, 1142, split 565), a 1920 by 1017 case and
+  the zero case.
+
+Proven against the original, so no deviation entry. Still different, not changed here: the
+original's toolbar band is 30 px high where the rebuild's is 25, its path row has a `Path:`
+label with the edit from x 38, and its bar is 3 px wide where the rebuild's is 5.

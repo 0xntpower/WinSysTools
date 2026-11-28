@@ -77,14 +77,13 @@ int wmain(int argc, wchar_t** argv)
 
     Config cfg;
     cfg.debuggerBase = "kd";
-    ScopedHandle processHandle;
     HANDLE rawProcess = nullptr;
     bool wantUsage = false;
     if (!ParseArgs(argc, argv, cfg, rawProcess, wantUsage))
     {
         return kExitError;
     }
-    processHandle.Reset(rawProcess);
+    const rews::UniqueHandle processHandle(rawProcess);
     if (wantUsage)
     {
         PrintUsage();
@@ -104,7 +103,7 @@ int wmain(int argc, wchar_t** argv)
     if (cfg.dumpToFile)
     {
         const bool ok =
-            WriteLiveKernelDump(cfg.dumpFile, processHandle.Get(), true, cfg.hypervisorPages, cfg.dumpStorageStack);
+            WriteLiveKernelDump(cfg.dumpFile, processHandle.get(), true, cfg.hypervisorPages, cfg.dumpStorageStack);
         if (!ok)
         {
             std::fprintf(stdout, "Error saving dump %s:\n", cfg.dumpFile.c_str());
@@ -141,5 +140,5 @@ int wmain(int argc, wchar_t** argv)
         return kExitError;
     }
 
-    return LaunchDebugger(cfg, debuggerFull, processHandle.Get());
+    return LaunchDebugger(cfg, debuggerFull, processHandle.get());
 }

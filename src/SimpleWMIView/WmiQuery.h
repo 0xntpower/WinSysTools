@@ -8,6 +8,7 @@
 // BeginEnumeration / Next / EndEnumeration.
 #pragma once
 #include "WmiResult.h"
+#include <stop_token>
 #include <string>
 
 struct WmiQueryParams
@@ -21,4 +22,6 @@ struct WmiQueryParams
 };
 
 // Executes the query. COM must already be initialised on the calling thread.
-WmiResult RunWmiQuery(const WmiQueryParams& p);
+// The objects are read in blocks with a bounded wait, and a stop request ends
+// the read between blocks with hr set to ERROR_CANCELLED (Q-M18).
+[[nodiscard]] WmiResult RunWmiQuery(const WmiQueryParams& p, std::stop_token stop = {});

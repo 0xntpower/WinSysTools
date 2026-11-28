@@ -4,6 +4,8 @@
 // were confirmed by running the original binary. Encoding honours the Save File
 // Encoding option (Default is UTF-16LE with a BOM, matching the original).
 #include "Export.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
 #include <windows.h>
 #include <fstream>
 #include <cstdio>
@@ -14,6 +16,22 @@
 namespace
 {
     const wchar_t* kAppName = L"SimpleWMIView";
+    const wchar_t* kReportTitle = L"WMI Data";
+    const wchar_t* kHomePage = L"https://github.com/0xntpower/WinSysTools";
+    constexpr size_t kTabularWidth = 51;
+
+    void htmlHead(std::wstring& out)
+    {
+        out += L"<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\r\n<html><head><title>";
+        out += kReportTitle;
+        out += L"</title></head>\r\n<body>\r\n <h3>";
+        out += kReportTitle;
+        out += L"</h3>\r\n<br><h4>Created by using <a href=\"";
+        out += kHomePage;
+        out += L"\" target=\"newwin\">";
+        out += kAppName;
+        out += L"</a></h4><p>";
+    }
 
     std::vector<int> effectiveColumns(const WmiResult& res, const ExportOptions& opt)
     {
@@ -29,56 +47,71 @@ namespace
         return all;
     }
 
-    std::wstring cellText(const WmiResult& res, const WmiRow& r, int col, const DisplayOptions& d)
+    std::wstring cellText(const WmiResult&, const WmiRow& r, int col, const DisplayOptions& d)
     {
-        if (col < 0 || col >= (int)r.cells.size())
+        if (col < 0 || col >= static_cast<int>(r.cells.size()))
         {
             return {};
         }
-        return r.cells[col].text(d);
+        return r.cells[static_cast<size_t>(col)].text(d);
     }
 
+    // The original escapes & < > and the double quote in its HTML and XML.
     std::wstring htmlEscape(const std::wstring& s)
     {
-        std::wstring out;
-        out.reserve(s.size());
-        for (wchar_t c : s)
-        {
-            switch (c)
-            {
-            case L'&':
-                out += L"&amp;";
-                break;
-            case L'<':
-                out += L"&lt;";
-                break;
-            case L'>':
-                out += L"&gt;";
-                break;
-            default:
-                out += c;
-                break;
-            }
-        }
-        return out;
+        return rews::EscapeHtml(s, rews::Quotes::Escape);
+    }
+
+    // A data cell: the escaped text, or a non-breaking space when empty.
+    std::wstring htmlCell(const std::wstring& s)
+    {
+        return s.empty() ? std::wstring(L"&nbsp;") : htmlEscape(s);
     }
 
     std::wstring csvField(const std::wstring& s)
     {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos)
+        return rews::CsvField(s);
+    }
+
+    std::wstring fromAnsi(const std::string& s)
+    {
+        if (s.empty())
         {
-            return s;
+            return {};
         }
-        std::wstring out = L"\"";
-        for (wchar_t c : s)
+        const int n = ::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0)
         {
-            if (c == L'"')
+            return {};
+        }
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        if (::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), out.data(), n) != n)
+        {
+            return {};
+        }
+        return out;
+    }
+
+    // For an ANSI file every text cell takes the code page's form first, so a
+    // best-fit character such as a fullwidth less-than sign is escaped like the
+    // real one (S-M16). The final narrowing is then exact.
+    WmiResult narrowedCells(const WmiResult& res)
+    {
+        WmiResult out = res;
+        for (auto& col : out.columns)
+        {
+            col.name = fromAnsi(rews::ToAnsi(col.name, CP_ACP, rews::AnsiMapping::BestFit));
+        }
+        for (auto& row : out.rows)
+        {
+            for (auto& cell : row.cells)
             {
-                out += L'"';
+                if (cell.kind == Cell::Str)
+                {
+                    cell.str = fromAnsi(rews::ToAnsi(cell.str, CP_ACP, rews::AnsiMapping::BestFit));
+                }
             }
-            out += c;
         }
-        out += L'"';
         return out;
     }
 
@@ -104,35 +137,6 @@ namespace
         return out.empty() ? L"field" : out;
     }
 
-    std::string toUtf8(const std::wstring& w, bool bom)
-    {
-        std::string out;
-        if (bom)
-        {
-            out.append("\xEF\xBB\xBF");
-        }
-        if (w.empty())
-        {
-            return out;
-        }
-        int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string body(n, '\0');
-        ::WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), body.data(), n, nullptr, nullptr);
-        out += body;
-        return out;
-    }
-
-    std::string toAnsi(const std::wstring& w)
-    {
-        if (w.empty())
-        {
-            return {};
-        }
-        int n = ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
-        return out;
-    }
 } // namespace
 
 std::wstring BuildReport(const WmiResult& res, ExportFormat format, const ExportOptions& opt)
@@ -191,35 +195,19 @@ std::wstring BuildReport(const WmiResult& res, ExportFormat format, const Export
     }
     case ExportFormat::Tabular:
     {
-        // Fixed-width columns, each padded to its widest value (or header).
-        std::vector<size_t> w(cols.size());
-        for (size_t i = 0; i < cols.size(); ++i)
-        {
-            w[i] = res.columns[cols[i]].name.size();
-        }
-        for (const auto& r : res.rows)
-        {
-            for (size_t i = 0; i < cols.size(); ++i)
-            {
-                w[i] = std::max(w[i], cellText(res, r, cols[i], d).size());
-            }
-        }
-        for (size_t i = 0; i < cols.size(); ++i)
-        {
-            std::wstring h = res.columns[cols[i]].name;
-            h.resize(w[i], L' ');
-            out += h;
-            out += (i + 1 < cols.size()) ? L" " : L"";
-        }
-        out += L"\r\n";
+        // As the original: no header line, every column 51 characters wide, each
+        // cell cut to 50 and padded. Each cell is formatted once (N-L1).
         for (const auto& r : res.rows)
         {
             for (size_t i = 0; i < cols.size(); ++i)
             {
                 std::wstring v = cellText(res, r, cols[i], d);
-                v.resize(w[i], L' ');
+                if (v.size() > kTabularWidth - 1)
+                {
+                    v.resize(kTabularWidth - 1);
+                }
+                v.resize(kTabularWidth, L' ');
                 out += v;
-                out += (i + 1 < cols.size()) ? L" " : L"";
             }
             out += L"\r\n";
         }
@@ -244,86 +232,71 @@ std::wstring BuildReport(const WmiResult& res, ExportFormat format, const Export
     }
     case ExportFormat::HtmlHorizontal:
     {
-        out += L"<html><head><meta http-equiv='content-type' content='text/html;charset=utf-8'>";
-        out += L"<title>";
-        out += kAppName;
-        out += L"</title></head>\r\n<body>\r\n";
-        out += L"<h3>";
-        out += kAppName;
-        out += L"</h3>\r\n";
-        out += L"<br><h4>Created by using ";
-        out += kAppName;
-        out += L"</h4><p>\r\n";
-        out += L"<table border=\"1\" cellpadding=\"5\"><tr>";
+        // The original's layout, captured on Win32_Service (regress.cases.psd1).
+        htmlHead(out);
+        out += L"<table border=\"1\" cellpadding=\"5\"><tr bgcolor=\"E0E0E0\">\r\n";
         for (int c : cols)
         {
-            out += L"<th>" + htmlEscape(res.columns[c].name) + L"</th>";
+            out += L"<th>" + htmlEscape(res.columns[c].name) + L"\r\n";
         }
-        out += L"</tr>\r\n";
         for (const auto& r : res.rows)
         {
             out += L"<tr>";
             for (int c : cols)
             {
-                out += L"<td nowrap>" + htmlEscape(cellText(res, r, c, d)) + L"</td>";
+                out += L"<td bgcolor=#FFFFFF>" + htmlCell(cellText(res, r, c, d));
             }
-            out += L"</tr>\r\n";
+            out += L"\r\n";
         }
-        out += L"</table>\r\n</body></html>\r\n";
+        out += L"</table>\r\n\r\n</body></html>";
         break;
     }
     case ExportFormat::HtmlVertical:
     {
-        out += L"<html><head><meta http-equiv='content-type' content='text/html;charset=utf-8'>";
-        out += L"<title>";
-        out += kAppName;
-        out += L"</title></head>\r\n<body>\r\n";
-        out += L"<h3>";
-        out += kAppName;
-        out += L"</h3>\r\n";
-        out += L"<br><h4>Created by using ";
-        out += kAppName;
-        out += L"</h4><p>\r\n";
+        htmlHead(out);
         for (const auto& r : res.rows)
         {
             out += L"<table border=\"1\" cellpadding=\"5\">\r\n";
             for (int c : cols)
             {
-                out += L"<tr><td nowrap><b>" + htmlEscape(res.columns[c].name) + L"</b></td><td>" +
-                       htmlEscape(cellText(res, r, c, d)) + L"</td></tr>\r\n";
+                out += L"<tr><td bgcolor=\"E0E0E0\" nowrap><b>" + htmlEscape(res.columns[c].name) +
+                       L"</b><td bgcolor=#FFFFFF>" + htmlCell(cellText(res, r, c, d)) + L"\r\n";
             }
-            out += L"</table><br>\r\n";
+            out += L"</table><p>\r\n";
         }
-        out += L"</body></html>\r\n";
+        out += L"\r\n</body></html>";
         break;
     }
     case ExportFormat::Xml:
     {
-        out += L"<?xml version=\"1.0\" encoding=\"ISO-8859-1\" ?>\r\n<simple_wmi_view>\r\n";
+        out += L"<?xml version=\"1.0\" ?>\r\n<wmi_data>\r\n";
         for (const auto& r : res.rows)
         {
             out += L"<item>\r\n";
             for (int c : cols)
             {
                 std::wstring tag = slug(res.columns[c].name);
-                out += L"<" + tag + L">" + htmlEscape(cellText(res, r, c, d)) + L"</" + tag + L">\r\n";
+                // C0 controls other than tab, CR and LF are dropped (S-L10).
+                out += L"<" + tag + L">" +
+                       rews::EscapeXml(cellText(res, r, c, d), rews::Quotes::Escape, rews::Controls::DropC0) +
+                       L"</" + tag + L">\r\n";
             }
             out += L"</item>\r\n";
         }
-        out += L"</simple_wmi_view>\r\n";
+        out += L"</wmi_data>\r\n";
         break;
     }
     case ExportFormat::Json:
     {
-        out += L"[\r\n";
+        // The original escapes the double quote and the backslash.
+        out += L"[\r\n\r\n";
         for (size_t ri = 0; ri < res.rows.size(); ++ri)
         {
             out += L"{\r\n";
             for (size_t i = 0; i < cols.size(); ++i)
             {
-                std::wstring v = cellText(res, res.rows[ri], cols[i], d);
                 std::wstring esc;
-                for (wchar_t ch : v)
+                for (wchar_t ch : cellText(res, res.rows[ri], cols[i], d))
                 {
                     if (ch == L'"' || ch == L'\\')
                     {
@@ -331,27 +304,29 @@ std::wstring BuildReport(const WmiResult& res, ExportFormat format, const Export
                     }
                     esc += ch;
                 }
-                out += L"\t\"" + res.columns[cols[i]].name + L"\": \"" + esc + L"\"" +
+                out += L"\"" + res.columns[cols[i]].name + L"\":\"" + esc + L"\"" +
                        (i + 1 < cols.size() ? L",\r\n" : L"\r\n");
             }
-            out += (ri + 1 < res.rows.size()) ? L"},\r\n" : L"}\r\n";
+            out += L"}\r\n";
+            if (ri + 1 < res.rows.size())
+            {
+                out += L",\r\n";
+            }
         }
-        out += L"]\r\n";
+        out += L"\r\n]\r\n";
         break;
     }
     }
     return out;
 }
 
-bool WriteReport(const std::wstring& path, const WmiResult& res, ExportFormat format, const ExportOptions& opt)
+std::string ReportBytes(const WmiResult& res, ExportFormat format, const ExportOptions& opt)
 {
-    std::wstring body = BuildReport(res, format, opt);
-
     // Encoding. The original's Default is UTF-16LE with a BOM for every format
     // except the comma-delimited file, which defaults to ANSI with no BOM.
     // ANSI and UTF-8 are byte streams, Unicode is UTF-16LE with a BOM.
     int enc = opt.encoding;
-    bool utf16;
+    bool utf16 = false;
     if (enc == Enc_Default)
     {
         utf16 = (format != ExportFormat::Csv);
@@ -365,26 +340,34 @@ bool WriteReport(const std::wstring& path, const WmiResult& res, ExportFormat fo
         enc = Enc_Ansi;
     }
 
-    std::string bytes;
     if (utf16)
     {
-        bytes.append("\xFF\xFE");
+        const std::wstring body = BuildReport(res, format, opt);
+        std::string bytes("\xFF\xFE");
         bytes.append(reinterpret_cast<const char*>(body.data()), body.size() * sizeof(wchar_t));
+        return bytes;
     }
-    else if (enc == Enc_Utf8)
+    if (enc == Enc_Utf8)
     {
-        bytes = toUtf8(body, true);
+        return std::string("\xEF\xBB\xBF") +
+               rews::ToAnsi(BuildReport(res, format, opt), CP_UTF8, rews::AnsiMapping::BestFit);
     }
-    else // ANSI
-    {
-        bytes = toAnsi(body);
-    }
+    // ANSI: narrow every cell first, then build and narrow the report.
+    return rews::ToAnsi(BuildReport(narrowedCells(res), format, opt), CP_ACP, rews::AnsiMapping::BestFit);
+}
+
+bool WriteReport(const std::wstring& path, const WmiResult& res, ExportFormat format, const ExportOptions& opt)
+{
+    const std::string bytes = ReportBytes(res, format, opt);
 
     if (path.empty())
     {
         // Send to stdout (binary), as the original does with an empty filename.
-        int fd = _fileno(stdout);
-        _setmode(fd, _O_BINARY);
+        const int fd = _fileno(stdout);
+        if (fd < 0 || _setmode(fd, _O_BINARY) == -1)
+        {
+            return false;
+        }
         return fwrite(bytes.data(), 1, bytes.size(), stdout) == bytes.size();
     }
 
@@ -393,8 +376,8 @@ bool WriteReport(const std::wstring& path, const WmiResult& res, ExportFormat fo
     {
         return false;
     }
-    f.write(bytes.data(), (std::streamsize)bytes.size());
-    return f.good();
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return rews::FlushOk(f);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

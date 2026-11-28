@@ -15,7 +15,9 @@
 #include "TaskRecord.h"
 #include "TaskEnumerator.h"
 #include "Export.h"
+#include "Sort.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -37,8 +39,6 @@ namespace
         }
         return result;
     }
-
-    struct SortSpec { int col; bool asc; };
 
     std::wstring stripSpaces(std::wstring s)
     {
@@ -76,36 +76,6 @@ namespace
         return cols;
     }
 
-    std::vector<TaskRecord> filterItems(const std::vector<TaskRecord>& all, const Config& cfg)
-    {
-        std::vector<TaskRecord> out;
-        for (const auto& r : all)
-        {
-            if (cfg.hideDisabledTasks && r.cells[1] == L"Disabled") continue;
-            if (cfg.hideHiddenTasks && r.cells[2] == L"Yes") continue;
-            if (cfg.showOnlyRunningTasks && r.cells[1] != L"Running") continue;
-            if (cfg.hideMicrosoftTasks && r.cells[7].rfind(L"\\Microsoft", 0) == 0) continue;
-            out.push_back(r);
-        }
-        return out;
-    }
-
-    void applySorts(std::vector<TaskRecord>& items, const std::vector<SortSpec>& sorts)
-    {
-        for (auto it = sorts.rbegin(); it != sorts.rend(); ++it)
-        {
-            int col = it->col; bool asc = it->asc;
-            std::stable_sort(items.begin(), items.end(), [&](const TaskRecord& a, const TaskRecord& b) {
-                bool na = false, nb = false;
-                long long ka = a.sortKey(col, na), kb = b.sortKey(col, nb);
-                int c;
-                if (na && nb) c = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
-                else          c = _wcsicmp(a.column(col).c_str(), b.column(col).c_str());
-                return asc ? (c < 0) : (c > 0);
-            });
-        }
-    }
-
     // Returns true if a headless command (export or a task action) was handled.
     bool runCommandLine(int& exitCode)
     {
@@ -120,7 +90,7 @@ namespace
         ExportFormat fmt{};
         std::wstring outFile;
         bool haveExport = false;
-        std::vector<SortSpec> sorts;
+        std::vector<SortKey> sorts;
         bool noSort = false;
         std::vector<int> cliColumns;
         std::vector<std::pair<TaskOp, std::wstring>> actions;
@@ -161,43 +131,51 @@ namespace
 
         if (!haveExport && actions.empty()) return false;
 
-        HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
         // Task actions (/Disable, /Enable, /StopTask, /RunNow) by task path or name.
+        // The original exits 0 even when an action fails. The recreation exits 1
+        // when any action failed, so a script sees it (Q-M22, deliberate deviation).
         std::wstring comp = cfg.loadFrom == 2 ? cfg.computerName : std::wstring();
+        bool actionFailed = false;
         for (auto& [op, name] : actions)
         {
             std::wstring path = name;
             if (!path.empty() && path[0] != L'\\') path = L"\\" + path;  // bare name -> root task
-            TaskOperation(op, path, comp);
+            bool ok = false;
+            (void)TaskOperation(op, path, comp, &ok);
+            actionFailed = actionFailed || !ok;
         }
+        exitCode = actionFailed ? 1 : 0;
 
         if (haveExport)
         {
-            HRESULT q = S_OK;
             DisplayOptions d; d.showTimeInGmt = cfg.showTimeInGmt;
-            std::vector<TaskRecord> all = EnumerateTasks(d, comp, &q);
-            std::vector<TaskRecord> items = filterItems(all, cfg);
+            std::vector<TaskRecord> all = EnumerateTasks(d, comp);
 
+            // The original's /s* export ignores the Hide... and Show Only Running
+            // options and sorts the whole list once.
+            std::vector<size_t> order = AllRowIndices(all.size());
+            // Without /sort the original sorts by Task Name ascending whatever the
+            // .cfg Sort value says (run with Sort=7, 8, 23 and -7, 2026-11-22).
             if (!noSort)
             {
-                if (sorts.empty()) sorts.push_back({ cfg.sortColumn, cfg.sortAscending });
-                applySorts(items, sorts);
+                if (sorts.empty()) sorts.push_back({ 0, true });
+                SortRows(all, order, sorts);
             }
+            std::vector<TaskRecord> items;
+            items.reserve(order.size());
+            for (size_t i : order) items.push_back(std::move(all[i]));
 
             std::vector<int> columns = cliColumns.empty() ? cfg.visibleColumns : cliColumns;
-            ExportOptions opt; opt.addHeaderLine = cfg.addExportHeaderLine; opt.encoding = cfg.saveFileEncoding;
-            bool ok = WriteReport(outFile, items, columns, fmt, opt);
-            exitCode = ok ? 0 : 1;
+            // The original's /s* export ignores SaveFileEncoding (0 to 3 all give
+            // UTF-8 CSV and UTF-16 for the rest), so the CLI keeps the defaults.
+            ExportOptions opt; opt.addHeaderLine = cfg.addExportHeaderLine; opt.encoding = 0;
+            if (!WriteReport(outFile, items, columns, fmt, opt)) exitCode = 1;
         }
-
-        if (SUCCEEDED(hr)) ::CoUninitialize();
         return true;
     }
 
     int runGui(int nCmdShow)
     {
-        ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         CMessageLoop loop;
         _Module.AddMessageLoop(&loop);
 
@@ -205,16 +183,12 @@ namespace
         if (std::wstring cp = cfgPathArg(); !cp.empty()) frame.m_cfg.setCfgPath(cp);
         // Original CreateWindowExW passes CW_USEDEFAULT for X, Y, width and height, so let WTL use its default rect.
         if (frame.CreateEx(nullptr) == nullptr)
-        {
-            ::CoUninitialize();
             return 0;
-        }
         frame.ShowWindow(frame.m_cfg.havePlacement ? frame.m_cfg.placement.showCmd : nCmdShow);
         frame.UpdateWindow();
 
         int ret = loop.Run();
         _Module.RemoveMessageLoop();
-        ::CoUninitialize();
         return ret;
     }
 }
@@ -230,6 +204,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     }
 
     _Module.Init(nullptr, hInstance);
+
+    // As the original wWinMain: one multithreaded apartment for both paths, and
+    // the process security blanket (packet privacy, impersonate) when it is the
+    // first initialisation (IDA, B-L1 and B-L2).
+    const rews::ComInit com(COINIT_MULTITHREADED);
+    if (com.Result() == S_OK)
+        (void)::CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+                                     RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr);
 
     int exitCode = 0;
     if (runCommandLine(exitCode))

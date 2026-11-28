@@ -17,8 +17,13 @@
 #include "Export.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "../common/WorkerPost.h"
 
 #include <algorithm>
+#include <optional>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -323,6 +328,8 @@ HeapScanOptions CMainFrame::ScanOptions() const
     return o;
 }
 
+// The scan runs on a worker (N-H1) and hands its result back with PostOwned. A
+// Refresh asked for while one runs is done once that one is in.
 void CMainFrame::Refresh()
 {
     if (m_pid == 0)
@@ -333,6 +340,49 @@ void CMainFrame::Refresh()
         UpdateStatus();
         return;
     }
+    if (m_scan.joinable())
+    {
+        m_rescan = true;
+        return;
+    }
+    const DWORD pid = m_pid;
+    const HeapScanOptions opt = ScanOptions();
+    const HWND hwnd = m_hWnd;
+    const WPARAM number = ++m_scanNumber;
+    m_scan = std::jthread(
+        [pid, opt, hwnd, number](std::stop_token stop)
+        {
+            auto result = std::make_unique<rews::ScanResult<HeapBlock>>(EnumerateHeapBlocks(pid, opt, stop));
+            if (!stop.stop_requested())
+            {
+                static_cast<void>(rews::PostOwned(hwnd, WM_APP_SCANDONE, number, std::move(result)));
+            }
+        });
+}
+
+void CMainFrame::StopScan()
+{
+    if (m_scan.joinable())
+    {
+        m_scan.request_stop();
+        m_scan.join();
+    }
+    rews::DrainPosted<rews::ScanResult<HeapBlock>>(m_hWnd, WM_APP_SCANDONE);
+    m_rescan = false;
+}
+
+LRESULT CMainFrame::OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
+{
+    std::unique_ptr<rews::ScanResult<HeapBlock>> result = rews::TakePosted<rews::ScanResult<HeapBlock>>(lParam);
+    if (m_scan.joinable())
+    {
+        m_scan.join();
+    }
+    if (!result || wParam != m_scanNumber)
+    {
+        return 0;
+    }
+    m_scanError = result->Describe();
 
     // Keep the previous (heap, header) keys to mark newly appeared blocks.
     std::unordered_set<uint64_t> previous;
@@ -344,9 +394,7 @@ void CMainFrame::Refresh()
         }
     }
 
-    HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-    auto fresh = EnumerateHeapBlocks(m_pid, ScanOptions());
-    ::SetCursor(prev);
+    std::vector<HeapBlock> fresh = std::move(result->items);
 
     if (m_s.markNew && !m_firstLoad)
     {
@@ -367,6 +415,12 @@ void CMainFrame::Refresh()
     m_list.Invalidate();
     UpdateStatus();
     UpdateLowerPane();
+    if (m_rescan)
+    {
+        m_rescan = false;
+        Refresh();
+    }
+    return 0;
 }
 
 void CMainFrame::SortItems()
@@ -416,7 +470,7 @@ void CMainFrame::EnsurePreview(HeapBlock& b)
         return;
     }
     std::vector<BYTE> buf(n);
-    SIZE_T got = ReadProcessBytes(m_pid, b.dataAddress() + (uint32_t)m_s.dataPreviewStartByte, buf.data(), n);
+    SIZE_T got = m_mem.Read(b.dataAddress() + (uint32_t)m_s.dataPreviewStartByte, buf.data(), n);
     buf.resize(got);
     b.preview = BuildPreview(buf, static_cast<PreviewMode>(m_s.dataPreviewMode), m_s.displayAbove127);
 }
@@ -467,28 +521,28 @@ LRESULT CMainFrame::OnCustomDraw(int, LPNMHDR p, BOOL&)
     return CDRF_DODEFAULT;
 }
 
-LRESULT CMainFrame::OnItemChanged(int, LPNMHDR, BOOL&)
+// The status bar follows every change, the lower pane (up to 64 KiB of hex) only
+// a change of the focused row (N-M6).
+LRESULT CMainFrame::OnItemChanged(int, LPNMHDR p, BOOL&)
 {
     UpdateStatus();
-    UpdateLowerPane();
+    const auto* nm = reinterpret_cast<const NMLISTVIEW*>(p);
+    if (nm->iItem < 0 ||
+        ((nm->uChanged & LVIF_STATE) && ((nm->uNewState ^ nm->uOldState) & LVIS_FOCUSED) && (nm->uNewState & LVIS_FOCUSED)))
+    {
+        UpdateLowerPane();
+    }
     return 0;
 }
 
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[64];
-    swprintf(buf, 64, L"%d Memory Blocks", (int)m_items.size());
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
-    int sel = m_list.GetSelectedCount();
-    if (sel > 0)
-    {
-        swprintf(buf, 64, L"%d Selected", sel);
-    }
-    else
-    {
-        buf[0] = 0;
-    }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, (LPARAM)buf);
+    const std::wstring blocks = rews::FormatW(L"%d Memory Blocks", static_cast<int>(m_items.size()));
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(blocks.c_str()));
+    const int sel = m_list.GetSelectedCount();
+    // A scan error shows where the selection count goes (A-M5).
+    const std::wstring second = sel > 0 ? rews::FormatW(L"%d Selected", sel) : m_scanError;
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(second.c_str()));
 }
 
 // ---- lower pane -----------------------------------------------------
@@ -506,7 +560,7 @@ void CMainFrame::UpdateLowerPane()
     uint32_t len = header ? b.rawSize : b.blockSize();
     len = std::min<uint32_t>(len, 0x10000); // cap the dump at 64 KB
     std::vector<BYTE> buf(len);
-    SIZE_T got = ReadProcessBytes(m_pid, base, buf.data(), len);
+    SIZE_T got = m_mem.Read(base, buf.data(), len);
     buf.resize(got);
     std::wstring dump = BuildHexDump(buf, base, m_s.bytesPerLine, m_s.displayMemoryAddress, m_s.displayAbove127);
     m_edit.SetWindowTextW(dump.c_str());
@@ -555,7 +609,9 @@ LRESULT CMainFrame::OnSelectProcess(WORD, WORD, HWND, BOOL&)
     dlg.m_sortCol = m_s.selectProcessSort;
     if (dlg.DoModal(m_hWnd) == IDOK && dlg.m_pid)
     {
+        StopScan();
         m_pid = dlg.m_pid;
+        static_cast<void>(m_mem.Open(m_pid)); // a failure shows as the scan's error
         m_s.selectProcessSort = dlg.m_sortCol;
         m_firstLoad = true;
         for (const auto& pr : dlg.m_procs)
@@ -567,11 +623,7 @@ LRESULT CMainFrame::OnSelectProcess(WORD, WORD, HWND, BOOL&)
                 break;
             }
         }
-        std::wstring title = L"HeapMemView - " + m_procName;
-        wchar_t pidtxt[32];
-        swprintf(pidtxt, 32, L" [%u]", m_pid);
-        title += pidtxt;
-        SetWindowTextW(title.c_str());
+        SetWindowTextW(rews::FormatW(L"HeapMemView - %s [%u]", m_procName.c_str(), m_pid).c_str());
         Refresh();
     }
     return 0;
@@ -694,7 +746,7 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    CopyToClipboard(BuildReport(sel, m_s.visible, ExportFormat::Tab));
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_s.visible, ExportFormat::Tab)));
     return 0;
 }
 
@@ -724,7 +776,7 @@ LRESULT CMainFrame::OnSave(WORD, WORD, HWND, BOOL&)
     {
         fmt = ExportFormat::Text;
     }
-    WriteReport(dlg.m_szFileName, sel, m_s.visible, fmt);
+    static_cast<void>(WriteReport(dlg.m_szFileName, sel, m_s.visible, fmt)); // the original shows no error either
     return 0;
 }
 
@@ -740,9 +792,9 @@ LRESULT CMainFrame::OnExportData(WORD, WORD, HWND, BOOL&)
     if (idx.size() == 1)
     {
         const HeapBlock& b = m_items[idx[0]];
-        wchar_t name[64];
-        swprintf(name, 64, L"%016llx.%s", (unsigned long long)b.dataAddress(), m_s.defaultExportExt.c_str());
-        CFileDialog dlg(FALSE, m_s.defaultExportExt.c_str(), name, OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY,
+        const std::wstring name = rews::FormatW(L"%016llx.%s", static_cast<unsigned long long>(b.dataAddress()),
+                                                m_s.defaultExportExt.c_str());
+        CFileDialog dlg(FALSE, m_s.defaultExportExt.c_str(), name.c_str(), OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY,
                         L"Memory Binary File (*.bin)\0*.bin\0All Files (*.*)\0*.*\0", m_hWnd);
         dlg.m_ofn.lpstrTitle = L"Select a filename to export the selected memory block";
         if (dlg.DoModal() == IDOK)
@@ -767,10 +819,10 @@ LRESULT CMainFrame::OnExportData(WORD, WORD, HWND, BOOL&)
             for (int i : idx)
             {
                 const HeapBlock& b = m_items[i];
-                wchar_t path[MAX_PATH];
-                swprintf(path, MAX_PATH, L"%s\\%016llx.%s", folder, (unsigned long long)b.dataAddress(),
-                         m_s.defaultExportExt.c_str());
-                DumpBlock(b, path);
+                const std::wstring path = rews::FormatW(L"%s\\%016llx.%s", folder,
+                                                        static_cast<unsigned long long>(b.dataAddress()),
+                                                        m_s.defaultExportExt.c_str());
+                DumpBlock(b, path.c_str());
             }
         }
         ::CoTaskMemFree(pidl);
@@ -784,13 +836,24 @@ void CMainFrame::DumpBlock(const HeapBlock& b, const wchar_t* path)
     uint64_t base = header ? b.header : b.dataAddress();
     uint32_t len = header ? b.rawSize : b.blockSize();
     std::vector<BYTE> buf(len);
-    SIZE_T got = ReadProcessBytes(m_pid, base, buf.data(), len);
-    HANDLE h = ::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (h != INVALID_HANDLE_VALUE)
+    // A block that can no longer be read in full (freed since the scan) is not
+    // written, so no cut .bin is left behind (Q-M13).
+    if (m_mem.Read(base, buf.data(), len) != len)
     {
-        DWORD w;
-        ::WriteFile(h, buf.data(), (DWORD)got, &w, nullptr);
-        ::CloseHandle(h);
+        return;
+    }
+    bool ok = false;
+    {
+        const rews::UniqueFile h(::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
+        if (!h)
+        {
+            return;
+        }
+        ok = rews::WriteAll(h.get(), buf.data(), buf.size());
+    }
+    if (!ok)
+    {
+        ::DeleteFileW(path); // the file this call created, cut by a failed write
     }
 }
 
@@ -811,13 +874,19 @@ LRESULT CMainFrame::OnHtmlSel(WORD, WORD, HWND, BOOL&)
 }
 void CMainFrame::ShowHtmlReport(const std::vector<HeapBlock>& items, bool horizontal)
 {
-    wchar_t tmp[MAX_PATH], dir[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"hmv", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
-    WriteReport(html, items, m_s.visible, horizontal ? ExportFormat::HtmlHorizontal : ExportFormat::HtmlVertical);
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // hmvXXXX.tmp.html in %TEMP% as before, created link-safe (S-M7).
+    std::optional<rews::TempReport> report = rews::CreateTempReport(L"hmv", L".html");
+    if (!report)
+    {
+        return;
+    }
+    const bool ok = WriteReportTo(report->file.get(), items, m_s.visible,
+                                  horizontal ? ExportFormat::HtmlHorizontal : ExportFormat::HtmlVertical);
+    report->file.reset();
+    if (ok)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 LRESULT CMainFrame::OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -885,8 +954,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
+    // WTL's CFindReplaceDialog deletes itself when its window closes, so only a
+    // dialog that failed to open is deleted here (B-L12).
     m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    if (!m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd))
+    {
+        delete m_pFind;
+        m_pFind = nullptr;
+    }
     return 0;
 }
 LRESULT CMainFrame::OnFindReplace(UINT, WPARAM, LPARAM lParam, BOOL&)
@@ -913,17 +988,21 @@ void CMainFrame::FindNext(const std::wstring& needle, bool down)
     int n = (int)m_items.size();
     std::wstring low = needle;
     std::transform(low.begin(), low.end(), low.begin(), towlower);
+    // One buffer for every candidate row, so a miss over a million rows does not
+    // allocate a million strings (N-M6). Previews read through the open handle.
+    std::wstring row;
     for (int step = 1; step <= n; ++step)
     {
         int i = down ? (start + step) % n : (start - step + n) % n;
-        std::wstring row;
+        row.clear();
         for (int c : m_s.visible)
         {
             if (c == 6)
             {
                 EnsurePreview(m_items[i]);
             }
-            row += m_items[i].column(c) + L" ";
+            row += m_items[i].column(c);
+            row += L' ';
         }
         std::transform(row.begin(), row.end(), row.begin(), towlower);
         if (row.find(low) != std::wstring::npos)
@@ -934,23 +1013,6 @@ void CMainFrame::FindNext(const std::wstring& needle, bool down)
             return;
         }
     }
-}
-
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
 }
 
 // ---- config ---------------------------------------------------------
@@ -995,6 +1057,7 @@ void CMainFrame::SaveConfig()
 
 void CMainFrame::OnDestroy()
 {
+    StopScan();
     SaveConfig();
     PostQuitMessage(0);
 }

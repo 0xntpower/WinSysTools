@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ProcessExplorerTests. Compiles the tool's MainFrame.cpp and headers unchanged,
+  with ProcessExplorerTestsSeam.h forced in first so the handle snapshot is
+  counted (T-H6). The tool's resources are linked so the frame can be created on
+  the hidden desktop. x64 only, like the tool.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Asan|x64"><Configuration>Asan</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Analyze|x64"><Configuration>Analyze</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{3E6B1A0D-5C2F-4F7A-9B1E-6D8C4A2F1B07}</ProjectGuid>
+    <RootNamespace>ProcessExplorerTests</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <!-- WTL is third-party code, so /analyze and the warning level do not apply to it. -->
+    <ExternalIncludePath>$(WtlIncludeDir);$(ExternalIncludePath)</ExternalIncludePath>
+    <GenerateManifest>false</GenerateManifest>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <DisableAnalyzeExternal>true</DisableAnalyzeExternal>
+      <!-- The tool's own defines, so its files compile as they do in the tool. -->
+      <PreprocessorDefinitions>STRICT;WIN32_LEAN_AND_MEAN;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ForcedIncludeFiles>$(MSBuildThisFileDirectory)ProcessExplorerTestsSeam.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+    </ClCompile>
+    <Link>
+      <AdditionalDependencies>comctl32.lib;shell32.lib;advapi32.lib;comdlg32.lib;ole32.lib;gdi32.lib;user32.lib;psapi.lib;shlwapi.lib;uxtheme.lib;version.lib;iphlpapi.lib;ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="ProcessExplorerTests.cpp" />
+    <!-- The tool's files, compiled unchanged. -->
+    <ClCompile Include="$(RewsSrcDir)ProcessExplorer\MainFrame.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="ProcessExplorerTestsSeam.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="$(RewsSrcDir)ProcessExplorer\res\ProcessExplorer.rc" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

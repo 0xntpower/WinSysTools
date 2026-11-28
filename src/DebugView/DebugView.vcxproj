@@ -31,17 +31,14 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
-    <IncludePath>C:\WTL10_10320_Release\Include;$(VCToolsInstallDir)atlmfc\include;$(IncludePath)</IncludePath>
-    <LibraryPath>$(VCToolsInstallDir)atlmfc\lib\$(PlatformTarget);$(LibraryPath)</LibraryPath>
+    <IncludePath>$(WtlIncludeDir);$(IncludePath)</IncludePath>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <WarningLevel>Level3</WarningLevel>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <ConformanceMode>false</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NOMINMAX;STRICT;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;STRICT;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
@@ -70,18 +67,18 @@
     <ClInclude Include="Capture.h" />
     <ClInclude Include="Config.h" />
     <ClInclude Include="Filter.h" />
-    <ClInclude Include="Eula.h" />
     <ClInclude Include="Export.h" />
     <ClInclude Include="Columns.h" />
     <ClInclude Include="DbgRow.h" />
-    <ClInclude Include="RegKey.h" />
+    <ClInclude Include="LineStore.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="res\DebugView.rc" />
   </ItemGroup>
   <ItemGroup>
-    <Manifest Include="DebugView.manifest" />
+    <Manifest Include="DebugView.manifest" Condition="'$(Platform)'=='x64'" />
+    <Manifest Include="DebugView.Win32.manifest" Condition="'$(Platform)'=='Win32'" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

@@ -1,0 +1,58 @@
+# CodeQL with a real MSBuild build, so every translation unit is extracted with its
+# real include path, the vendored WTL included. Two cells because iconsext, rdpv and
+# VNCPassView exist only as Win32. Kept off the per-push path of ci.yml, since a cell
+# takes 15 to 30 minutes. Free while the repo is public.
+name: codeql
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'third_party/**', '*.sln', 'Directory.Build.*', '.github/workflows/codeql.yml']
+  pull_request:
+    paths: ['src/**', 'third_party/**', '*.sln', 'Directory.Build.*', '.github/workflows/codeql.yml']
+  schedule:
+    - cron: '41 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: analyze (${{ matrix.platform }})
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      security-events: write # upload of the results to code scanning
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x64, Win32]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain (VS 2022 17.14 with v143 and ATL)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msb = & $vswhere -latest -version '[17.14,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msb) { throw 'No VS 2022 17.14 instance with the v143 tools and ATL on this runner' }
+          "MSBUILD=$msb" | Out-File $env:GITHUB_ENV -Append
+      - uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+      - name: Build Release under the CodeQL tracer
+        run: |
+          foreach ($sln in 'rews.sln', 'sysinternals.sln') {
+            & $env:MSBUILD $sln /nologo /m /nr:false /p:Configuration=Release "/p:Platform=${{ matrix.platform }}"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        with:
+          category: /platform:${{ matrix.platform }}

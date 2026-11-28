@@ -1,9 +1,12 @@
-// LiveKd shared primitives: the base includes, the error exit code, the RAII
-// Win32 handle (shared shape with ProcDump), the Config record, and the small
-// argument and narrow-conversion helpers. See analysis/LiveKd.md for the sub_ map.
+// LiveKd shared primitives: the base includes, the error exit code, the Config
+// record, and the small argument and narrow-conversion helpers. Handles are the
+// common UniqueHandle types. See analysis/LiveKd.md for the sub_ map.
 #pragma once
 
+#include "../common/UniqueHandle.h"
+
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 #include <tlhelp32.h>
 
@@ -17,62 +20,6 @@
 namespace livekd
 {
     constexpr int kExitError = -1;
-
-    // RAII wrapper around a Win32 handle (shared shape with ProcDump).
-    class ScopedHandle
-    {
-      public:
-        ScopedHandle() noexcept = default;
-        explicit ScopedHandle(HANDLE handle) noexcept
-            : handle_(handle)
-        {
-        }
-        ~ScopedHandle()
-        {
-            Close();
-        }
-        ScopedHandle(const ScopedHandle&) = delete;
-        ScopedHandle& operator=(const ScopedHandle&) = delete;
-        ScopedHandle(ScopedHandle&& other) noexcept
-            : handle_(other.handle_)
-        {
-            other.handle_ = nullptr;
-        }
-        ScopedHandle& operator=(ScopedHandle&& other) noexcept
-        {
-            if (this != &other)
-            {
-                Close();
-                handle_ = other.handle_;
-                other.handle_ = nullptr;
-            }
-            return *this;
-        }
-        void Reset(HANDLE handle) noexcept
-        {
-            Close();
-            handle_ = handle;
-        }
-        [[nodiscard]] HANDLE Get() const noexcept
-        {
-            return handle_;
-        }
-        [[nodiscard]] bool Valid() const noexcept
-        {
-            return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
-        }
-
-      private:
-        void Close() noexcept
-        {
-            if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
-            {
-                CloseHandle(handle_);
-            }
-            handle_ = nullptr;
-        }
-        HANDLE handle_ = nullptr;
-    };
 
     struct Config
     {

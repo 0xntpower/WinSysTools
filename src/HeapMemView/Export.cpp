@@ -2,7 +2,9 @@
 // (string 8) and footer "Created by using" (string 6) match the original.
 #include "Export.h"
 #include "Columns.h"
-#include <fstream>
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 #include <algorithm>
 
 namespace
@@ -10,27 +12,10 @@ namespace
     const wchar_t* kTitle = L"Memory Blocks List";
     const wchar_t* kFooter = L"Created by using HeapMemView";
 
+    // The & < > escapes in HTML, and an empty cell as the nbsp entity.
     std::wstring esc_html(const std::wstring& s)
     {
-        std::wstring o;
-        for (wchar_t c : s)
-        {
-            switch (c)
-            {
-            case L'&':
-                o += L"&amp;";
-                break;
-            case L'<':
-                o += L"&lt;";
-                break;
-            case L'>':
-                o += L"&gt;";
-                break;
-            default:
-                o += c;
-                break;
-            }
-        }
+        std::wstring o = rews::EscapeHtml(s, rews::Quotes::Keep);
         if (o.empty())
         {
             o = L"&nbsp;";
@@ -38,31 +23,11 @@ namespace
         return o;
     }
 
+    // The & < > " escapes in XML. C0 controls other than tab, CR and LF are
+    // dropped, since XML 1.0 has no form for them (S-L10).
     std::wstring esc_xml(const std::wstring& s)
     {
-        std::wstring o;
-        for (wchar_t c : s)
-        {
-            switch (c)
-            {
-            case L'&':
-                o += L"&amp;";
-                break;
-            case L'<':
-                o += L"&lt;";
-                break;
-            case L'>':
-                o += L"&gt;";
-                break;
-            case L'"':
-                o += L"&quot;";
-                break;
-            default:
-                o += c;
-                break;
-            }
-        }
-        return o;
+        return rews::EscapeXml(s, rews::Quotes::Escape, rews::Controls::DropC0);
     }
 
     std::wstring textReport(const std::vector<HeapBlock>& items, const std::vector<int>& cols)
@@ -252,18 +217,24 @@ std::wstring BuildReport(const std::vector<HeapBlock>& items, const std::vector<
     return L"";
 }
 
-void WriteReport(const std::wstring& path, const std::vector<HeapBlock>& items, const std::vector<int>& cols,
+bool WriteReportTo(HANDLE file, const std::vector<HeapBlock>& items, const std::vector<int>& cols, ExportFormat fmt)
+{
+    // UTF-8 without a BOM, streamed, every write checked (Q-M13).
+    rews::Utf8FileWriter out(file);
+    out.Put(BuildReport(items, cols, fmt));
+    return out.Finish();
+}
+
+bool WriteReport(const std::wstring& path, const std::vector<HeapBlock>& items, const std::vector<int>& cols,
                  ExportFormat fmt)
 {
-    std::wstring w = BuildReport(items, cols, fmt);
-    int len = ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string a(len > 0 ? len - 1 : 0, '\0');
-    if (len > 1)
+    const rews::UniqueFile f(::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!f)
     {
-        ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, a.data(), len, nullptr, nullptr);
+        return false;
     }
-    std::ofstream f(path, std::ios::binary);
-    f.write(a.data(), static_cast<std::streamsize>(a.size()));
+    return WriteReportTo(f.get(), items, cols, fmt);
 }
 
 bool FormatFromFilterIndex(int index, ExportFormat& out)

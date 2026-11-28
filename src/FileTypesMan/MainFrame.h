@@ -17,6 +17,7 @@
 #include <atldlgs.h>
 #include <atlmisc.h>
 #include <shellapi.h>
+#include <thread>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -29,6 +30,8 @@
 #include "Dialogs.h"
 
 extern CAppModule _Module;
+
+constexpr UINT WM_APP_TYPES = WM_APP + 1; // wParam scan number, lParam owned vector of FileType
 
 struct AppOptions
 {
@@ -53,7 +56,17 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
   public:
     DECLARE_FRAME_WND_CLASS(L"FileTypesMan", IDR_MAIN_MENU)
 
+    static constexpr int kSplitBarPixels = 4; // the original's bar, measured (O-H3)
+    // VerSplitLoc: the bar top as a share of 0x7FFF of the area between the bars,
+    // kept between 2000 and 30000 once used (sub_14001B458).
+    static constexpr int kSplitLocDefault = 21844;
+    static constexpr int kSplitLocMin = 2000;
+    static constexpr int kSplitLocMax = 30000;
+    static constexpr int kSplitLocScale = 0x7FFF;
     CHorSplitterWindow m_split;
+    int m_splitLoc = kSplitLocDefault;
+    int m_splitPosSet = -1; // the bar position the last layout set, to notice a drag
+    int m_splitArea = 0;    // the area height of that layout
     CListViewCtrl m_types, m_actions;
     CImageList m_images;
 
@@ -74,6 +87,9 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     HACCEL m_hAccel = nullptr;
     CFindReplaceDialog* m_pFind = nullptr;
     UINT m_findMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
+    WPARAM m_scanNumber = 0;      // results of an older scan are dropped
+    bool m_rescan = false;        // Refresh asked for while a scan ran
+    std::jthread m_scan;          // last, so it is joined first
 
     CMainFrame();
 
@@ -86,6 +102,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MESSAGE_HANDLER(m_findMsg, OnFindReplace)
+    MESSAGE_HANDLER(WM_APP_TYPES, OnTypesScanned)
     NOTIFY_HANDLER(IDC_LIST_TYPES, LVN_GETDISPINFO, OnTypesDispInfo)
     NOTIFY_HANDLER(IDC_LIST_TYPES, LVN_COLUMNCLICK, OnTypesColumnClick)
     NOTIFY_HANDLER(IDC_LIST_TYPES, LVN_ITEMCHANGED, OnTypesChanged)
@@ -136,6 +153,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
+    void UpdateLayout(BOOL bResizeBars = TRUE);
     void CreateToolbar();
     void UpdateMenuChecks();
 
@@ -150,6 +168,10 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     // ---- data -----------------------------------------------------------
     EnumOptions enumOpts() const;
     void Refresh();
+    LRESULT OnTypesScanned(UINT, WPARAM wParam, LPARAM lParam, BOOL&);
+    void ShowTypes();
+    void UpdateTypes(const std::vector<std::wstring>& keys);
+    void ShowWriteError(const wchar_t* verb, const std::wstring& name, LSTATUS error);
     void RefreshActions(int typeIndex);
     void SortTypes();
     void SortActions();
@@ -223,7 +245,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     LRESULT OnFind(WORD, WORD, HWND, BOOL&);
     LRESULT OnFindReplace(UINT, WPARAM, LPARAM lParam, BOOL&);
     void FindNext(const std::wstring& needle, bool down);
-    void CopyToClipboard(const std::wstring& text);
 
     // ---- config (.cfg INI [General]) ------------------------------------
     int iniInt(const wchar_t* key, int def);

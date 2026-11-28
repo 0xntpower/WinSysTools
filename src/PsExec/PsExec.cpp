@@ -17,14 +17,16 @@
 // name, hidden password prompt, IPC$ credentials, target iteration) lives in
 // ../common/PsTools.h and is reused read-only.
 
+#include "../common/AnsiArgs.h"
 #include "CommandLine.h"
 #include "LocalExec.h"
 #include "ServiceExec.h"
 
 namespace
 {
-    // Version-resource fields of PsExec v2.43, used for the banner and the EULA
-    // registry key. Verified byte-identical against the original banner on stderr.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsExec",
         "2.43",
@@ -35,9 +37,17 @@ namespace
     };
 
     constexpr char kApp[] = "PsExec";
+
+    // A list target (@file, \\*, a comma list) as opposed to one computer.
+    [[nodiscard]] bool IsTargetList(const std::string& list)
+    {
+        return (!list.empty() && list[0] == '@') || list == "*" || list.find(',') != std::string::npos;
+    }
 } // namespace
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     using namespace psexec;
 
@@ -52,6 +62,7 @@ int main(int argc, char** argv)
     }
 
     Options o;
+    const rews::WipeOnExit<std::string> wipePassword{o.password};
     bool needsService = false;
     if (!ParseCommandLine(argc, argv, o, needsService))
     {
@@ -84,15 +95,36 @@ int main(int argc, char** argv)
 
     if (localDirect)
     {
+        // The local path restricts the caller's own token for -l, so -u would be
+        // dropped and the program would run as the caller. The original does that
+        // silently. Refuse the pair in the style of its -l -h message (S-M10).
+        if (o.limited && o.haveUser)
+        {
+            std::fprintf(stderr, "Run as a different user and limited user options are not compatible.\n\n");
+            return -1;
+        }
         return RunLocal(o);
     }
 
+    // The original's main returns the target loop's result (Ghidra on main at
+    // 0x14001A670 and the shared loop sub_140003800): one computer gives the
+    // per-computer result, a list gives 0 or 1, and an @file that cannot be
+    // opened gives 1. The list fold keeps all-succeeded (PsTools.h, 1B-L4).
     int last = 0;
-    pstools::ForEachComputer(target, true,
-                             [&](const char* computer) -> bool
-                             {
-                                 last = RunViaService(computer, o);
-                                 return last == 0;
-                             });
-    return last;
+    const bool ok = pstools::ForEachComputer(target, true,
+                                             [&](const char* computer) -> bool
+                                             {
+                                                 last = RunViaService(computer, o);
+                                                 return last == 0;
+                                             });
+    if (!IsTargetList(target))
+    {
+        return last;
+    }
+    return ok ? 0 : 1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

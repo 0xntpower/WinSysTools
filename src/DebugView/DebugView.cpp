@@ -15,13 +15,32 @@
 #include "Config.h"
 #include "Capture.h"
 #include "Export.h"
-#include "Eula.h"
+#include "../common/Eula.h"
 #include "MainFrame.h"
 
 CAppModule _Module;
 
 namespace
 {
+    // The tool's gate as it stood, now through common\Eula.h: only
+    // HKCU\Software\Sysinternals\DebugView counts, only as a REG_DWORD, and the flag
+    // is written when the switch or the prompt accepted and none was there.
+    constexpr rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\DebugView",
+        L"DebugView License Agreement",
+        L"DebugView captures debug output from the local system.\n\n"
+        L"This is an independent source-accurate recreation of the "
+        L"Sysinternals DebugView utility. The Sysinternals Software License "
+        L"Terms apply to the original.\n\n"
+        L"You can also use the /accepteula command-line switch to accept the "
+        L"license.\n\nDo you accept the license terms?",
+        rews::eula::Checks::AppOnly,
+        0,
+        true,
+        rews::eula::Record::WhenNew,
+        rews::eula::Prompt::MessageBox,
+    };
+
     bool ieq(const std::wstring& a, const wchar_t* b)
     {
         return _wcsicmp(a.c_str(), b) == 0;
@@ -93,7 +112,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         return 1;
     }
 
-    _Module.Init(nullptr, hInstance);
+    if (FAILED(_Module.Init(nullptr, hInstance)))
+    {
+        return 1;
+    }
 
     CmdLine cmd = parseCommandLine();
     if (cmd.showHelp)
@@ -107,7 +129,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         return 0;
     }
 
-    if (!Eula::EnsureAccepted(nullptr, cmd.acceptEula))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, cmd.acceptEula))
     {
         _Module.Term();
         return 0;

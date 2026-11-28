@@ -33,12 +33,12 @@ namespace livekd
         }
         else
         {
-            ScopedHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-            if (snap.Valid())
+            const rews::UniqueFile snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+            if (snap)
             {
                 PROCESSENTRY32W entry{};
                 entry.dwSize = sizeof(entry);
-                if (Process32FirstW(snap.Get(), &entry))
+                if (Process32FirstW(snap.get(), &entry))
                 {
                     const std::string wantExe = token + ".exe";
                     do
@@ -49,7 +49,7 @@ namespace livekd
                             pid = entry.th32ProcessID;
                             break;
                         }
-                    } while (Process32NextW(snap.Get(), &entry));
+                    } while (Process32NextW(snap.get(), &entry));
                 }
             }
         }

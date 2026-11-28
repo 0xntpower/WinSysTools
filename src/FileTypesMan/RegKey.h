@@ -56,6 +56,10 @@ class RegKey
     }
 
     // Read a named REG_SZ / REG_EXPAND_SZ value. Empty name reads the default value.
+    // Most values fit a stack buffer, so one call reads them and only a longer value
+    // takes the sized second read (N-L6). An odd byte count keeps its last byte as
+    // one more character, and an unterminated value ends at its stored length, as
+    // the sized read always did.
     std::optional<std::wstring> queryString(const std::wstring& name) const
     {
         if (!key_)
@@ -63,17 +67,25 @@ class RegKey
             return std::nullopt;
         }
         const wchar_t* n = name.empty() ? nullptr : name.c_str();
-        DWORD type = 0, bytes = 0;
-        if (::RegQueryValueExW(key_, n, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS)
+        DWORD type = 0;
+        wchar_t stack[kStackChars + 1] = {};
+        DWORD cb = kStackChars * sizeof(wchar_t);
+        LSTATUS st = ::RegQueryValueExW(key_, n, nullptr, &type, reinterpret_cast<LPBYTE>(stack), &cb);
+        if (st == ERROR_SUCCESS && cb % sizeof(wchar_t) == 0)
+        {
+            if (type != REG_SZ && type != REG_EXPAND_SZ)
+            {
+                return std::nullopt;
+            }
+            return std::wstring(stack, wcsnlen(stack, (cb + 1) / sizeof(wchar_t)));
+        }
+        // A longer value, or an odd byte count, which the sized read keeps whole.
+        if ((st != ERROR_MORE_DATA && st != ERROR_SUCCESS) || (type != REG_SZ && type != REG_EXPAND_SZ))
         {
             return std::nullopt;
         }
-        if (type != REG_SZ && type != REG_EXPAND_SZ)
-        {
-            return std::nullopt;
-        }
-        std::wstring buf(bytes / sizeof(wchar_t) + 1, L'\0');
-        DWORD cb = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+        std::wstring buf(cb / sizeof(wchar_t) + 1, L'\0');
+        cb = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
         if (::RegQueryValueExW(key_, n, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &cb) != ERROR_SUCCESS)
         {
             return std::nullopt;
@@ -90,9 +102,17 @@ class RegKey
     {
         return queryStringOr(L"");
     }
+    // A string value of that name exists. Asks for the type only, no data (N-L6).
     bool hasValue(const std::wstring& name) const
     {
-        return queryString(name).has_value();
+        if (!key_)
+        {
+            return false;
+        }
+        DWORD type = 0;
+        return ::RegQueryValueExW(key_, name.empty() ? nullptr : name.c_str(), nullptr, &type, nullptr, nullptr) ==
+                   ERROR_SUCCESS &&
+               (type == REG_SZ || type == REG_EXPAND_SZ);
     }
 
     std::optional<DWORD> queryDword(const std::wstring& name) const
@@ -196,5 +216,6 @@ class RegKey
     }
 
   private:
+    static constexpr DWORD kStackChars = 256;
     HKEY key_ = nullptr;
 };

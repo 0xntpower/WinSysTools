@@ -53,7 +53,7 @@ class CSearchPanel : public CDialogImpl<CSearchPanel>
 
     BOOL OnInitDialog(CWindow, LPARAM)
     {
-        CComboBox depth = GetDlgItem(IDC_SRCH_DEPTH);
+        CComboBox depth{GetDlgItem(IDC_SRCH_DEPTH)};
         depth.AddString(L"Unlimited");
         for (int i = 1; i < 20; ++i)
         {
@@ -61,7 +61,7 @@ class CSearchPanel : public CDialogImpl<CSearchPanel>
         }
         depth.SetCurSel(0);
 
-        CComboBox mode = GetDlgItem(IDC_SRCH_MODE);
+        CComboBox mode{GetDlgItem(IDC_SRCH_MODE)};
         mode.AddString(L"Find all file copies");
         mode.AddString(L"Find all file copies with different size/write time");
         mode.AddString(L"Find only the latest file version");
@@ -74,7 +74,7 @@ class CSearchPanel : public CDialogImpl<CSearchPanel>
 
     void FillShadows()
     {
-        CComboBox shadow = GetDlgItem(IDC_SRCH_SHADOW);
+        CComboBox shadow{GetDlgItem(IDC_SRCH_SHADOW)};
         shadow.ResetContent();
         for (const auto& s : EnumerateShadowCopies())
         {
@@ -121,7 +121,7 @@ class CSearchPanel : public CDialogImpl<CSearchPanel>
 
     std::wstring SelectedShadow()
     {
-        CComboBox shadow = GetDlgItem(IDC_SRCH_SHADOW);
+        CComboBox shadow{GetDlgItem(IDC_SRCH_SHADOW)};
         wchar_t buf[600]{};
         shadow.GetWindowTextW(buf, 600);
         return buf;

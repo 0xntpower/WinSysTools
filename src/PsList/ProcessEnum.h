@@ -2,10 +2,12 @@
 // the one-shot snapshot collection. See analysis/PsList.md for the data-source notes.
 #pragma once
 
+#include "../common/NtDefs.h"
 #include "../common/PsTools.h"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,78 +16,10 @@
 
 namespace pslist
 {
-    using NtStatus = LONG;
-    inline constexpr NtStatus kStatusInfoLengthMismatch = static_cast<NtStatus>(0xC0000004);
-    inline constexpr ULONG kSystemProcessInformation = 5;
-
-    struct UnicodeStr
-    {
-        USHORT Length = 0;
-        USHORT MaximumLength = 0;
-        PWSTR Buffer = nullptr;
-    };
-
-    struct ClientId
-    {
-        HANDLE UniqueProcess = nullptr;
-        HANDLE UniqueThread = nullptr;
-    };
-
-    struct SystemThreadInfo
-    {
-        LARGE_INTEGER KernelTime;
-        LARGE_INTEGER UserTime;
-        LARGE_INTEGER CreateTime;
-        ULONG WaitTime;
-        PVOID StartAddress;
-        ClientId Cid;
-        LONG Priority;
-        LONG BasePriority;
-        ULONG ContextSwitches;
-        ULONG ThreadState;
-        ULONG WaitReason;
-    };
-
-    struct SystemProcessInfo
-    {
-        ULONG NextEntryOffset;
-        ULONG NumberOfThreads;
-        LARGE_INTEGER WorkingSetPrivateSize;
-        ULONG HardFaultCount;
-        ULONG NumberOfThreadsHighWatermark;
-        ULONGLONG CycleTime;
-        LARGE_INTEGER CreateTime;
-        LARGE_INTEGER UserTime;
-        LARGE_INTEGER KernelTime;
-        UnicodeStr ImageName;
-        LONG BasePriority;
-        HANDLE UniqueProcessId;
-        HANDLE InheritedFromUniqueProcessId;
-        ULONG HandleCount;
-        ULONG SessionId;
-        ULONG_PTR UniqueProcessKey;
-        SIZE_T PeakVirtualSize;
-        SIZE_T VirtualSize;
-        ULONG PageFaultCount;
-        SIZE_T PeakWorkingSetSize;
-        SIZE_T WorkingSetSize;
-        SIZE_T QuotaPeakPagedPoolUsage;
-        SIZE_T QuotaPagedPoolUsage;
-        SIZE_T QuotaPeakNonPagedPoolUsage;
-        SIZE_T QuotaNonPagedPoolUsage;
-        SIZE_T PagefileUsage;
-        SIZE_T PeakPagefileUsage;
-        SIZE_T PrivatePageCount;
-        LARGE_INTEGER ReadOperationCount;
-        LARGE_INTEGER WriteOperationCount;
-        LARGE_INTEGER OtherOperationCount;
-        LARGE_INTEGER ReadTransferCount;
-        LARGE_INTEGER WriteTransferCount;
-        LARGE_INTEGER OtherTransferCount;
-    };
-
-    using NtQuerySystemInformationFn = NtStatus(NTAPI*)(ULONG systemInformationClass, PVOID systemInformation,
-                                                        ULONG systemInformationLength, PULONG returnLength);
+    // The NT layouts come from common\NtDefs.h, which asserts their size and field
+    // offsets for both architectures (A-M8).
+    using SystemThreadInfo = rews::nt::SystemThreadInformation;
+    using SystemProcessInfo = rews::nt::SystemProcessInformation;
 
     struct Process
     {
@@ -132,41 +66,20 @@ namespace pslist
         return name;
     }
 
+    // One process snapshot. The size the last snapshot needed is the first guess
+    // for the next, so a -s task-manager refresh makes one call per tick instead of
+    // two (C-L6). An error gives an empty buffer, as before.
     [[nodiscard]] inline std::vector<BYTE> QueryProcesses()
     {
-        const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-        if (ntdll == nullptr)
-        {
-            return {};
-        }
-        const auto query =
-            reinterpret_cast<NtQuerySystemInformationFn>(::GetProcAddress(ntdll, "NtQuerySystemInformation"));
-        if (query == nullptr)
-        {
-            return {};
-        }
-        ULONG size = 0x20000;
+        static ULONG lastSize = 0x20000;
         std::vector<BYTE> buffer;
-        for (int attempt = 0; attempt < 16; ++attempt)
+        if (!rews::nt::NtSuccess(rews::nt::QuerySystem(rews::nt::kSystemProcessInformation, buffer, lastSize)))
         {
-            buffer.resize(size);
-            ULONG needed = 0;
-            const NtStatus status = query(kSystemProcessInformation, buffer.data(), size, &needed);
-            if (status == kStatusInfoLengthMismatch)
-            {
-                size = needed != 0 ? needed + 0x10000 : size * 2;
-                continue;
-            }
-            if (status < 0)
-            {
-                return {};
-            }
-            buffer.resize(needed);
-            return buffer;
+            return {};
         }
-        return {};
+        lastSize = std::max<ULONG>(lastSize, static_cast<ULONG>(buffer.size()) + 0x10000);
+        return buffer;
     }
-
     [[nodiscard]] inline std::vector<Process> CollectProcesses(const std::vector<BYTE>& raw)
     {
         std::vector<Process> result;

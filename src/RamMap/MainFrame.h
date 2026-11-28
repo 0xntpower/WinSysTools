@@ -25,7 +25,8 @@
 #include "../common/UiUtil.h"
 #include "MemInfo.h"
 #include "Dialogs.h"
-#include "Eula.h"
+#include "Settings.h"
+#include <optional>
 
 extern CAppModule _Module;
 
@@ -431,40 +432,25 @@ public:
         }
     }
 
-    // ---- config (registry) ---------------------------------------------
-    static constexpr const wchar_t* kKey = L"Software\\Sysinternals\\RamMap";
+    // ---- config (registry, see Settings.h) ------------------------------
     void LoadConfig()
     {
-        HKEY k = nullptr;
-        if (::RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        if (const std::optional<WINDOWPLACEMENT> wp = ram::LoadPlacement())
         {
-            return;
-        }
-        WINDOWPLACEMENT wp{};
-        DWORD cb = sizeof(wp);
-        DWORD type = 0;
-        if (::RegQueryValueExW(k, L"WindowPlacement", nullptr, &type, reinterpret_cast<LPBYTE>(&wp), &cb) == ERROR_SUCCESS
-            && cb == sizeof(wp) && wp.length == sizeof(wp))
-        {
-            m_placement = wp;
+            m_placement = *wp;
             m_havePlacement = true;
         }
-        ::RegCloseKey(k);
     }
     void SaveConfig()
     {
-        HKEY k = nullptr;
-        if (::RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-        {
-            return;
-        }
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(wp);
-        if (GetWindowPlacement(&wp))
+        // The window is going away, so a failed write has nowhere to show. The
+        // result is still checked and the next run starts at the default size.
+        if (GetWindowPlacement(&wp) && !ram::SavePlacement(wp))
         {
-            ::RegSetValueExW(k, L"WindowPlacement", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&wp), sizeof(wp));
+            ::OutputDebugStringW(L"RamMap: the window placement could not be saved\n");
         }
-        ::RegCloseKey(k);
     }
 
     void OnDestroy()

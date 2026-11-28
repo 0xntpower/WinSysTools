@@ -21,13 +21,15 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <thread>
 #include "resource.h"
 #include "../common/UiUtil.h"
 #include "../common/CfgIni.h"
+#include "../common/FileOut.h"
+#include "../common/LightToolbarFrame.h"
 #include "ProductKey.h"
 #include "Columns.h"
 #include "Export.h"
-#include "RegKey.h"
 #include "Dialogs.h"
 #include "Scanner.h"
 
@@ -38,7 +40,9 @@ constexpr UINT WM_APP_SCANDONE = WM_APP + 1;
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"ProductKeyScanner", IDR_MAIN_MENU)
@@ -52,30 +56,33 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     ScanOptions m_opts;
     int m_sortCol = 0; // default sort on Product ID (matches the original)
     bool m_sortAsc = true;
-    bool m_gridLines = true;
+    // Defaults from the original's settings table (sub_1400021BC).
+    bool m_gridLines = false;   // ShowGridLines
     bool m_showInfoTip = true;  // ShowInfoTip
     bool m_markOddEven = false; // MarkOddEvenRows
-    bool m_addHeader = false;   // AddExportHeaderLine
+    bool m_addHeader = true;    // AddExportHeaderLine
     bool m_noSaveLoad = false;  // /nosaveload
     int m_saveFilterIndex = 1;  // SaveFilterIndex
     int m_startShowCmd = SW_SHOWNORMAL;
     HACCEL m_hAccel = nullptr;
+    HMENU m_sortMenu = nullptr; // Sort By popup, owned by the View menu once inserted
+    static constexpr int kViewMenuPos = 2;
     HFONT m_font = nullptr;
     LOGFONTW m_logFont{};
     bool m_haveFont = false;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr; // owned by its window, it deletes itself
+    rews::TempReportList m_reports;        // the HTML report, deleted at exit (S-M20)
     UINT m_findMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
 
-    std::atomic<bool> m_stop{false};
     std::atomic<bool> m_scanning{false};
-    HANDLE m_thread = nullptr;
+    std::jthread m_scan; // the scan worker, stopped by Esc, Stop and OnDestroy
 
     CMainFrame();
 
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MESSAGE_HANDLER(WM_APP_SCANDONE, OnScanDone)
@@ -86,6 +93,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     NOTIFY_HANDLER(IDC_LISTVIEW, NM_RCLICK, OnRClick)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_ITEMCHANGED, OnItemChanged)
     NOTIFY_HANDLER(IDC_LISTVIEW, NM_CUSTOMDRAW, OnCustomDraw)
+    NOTIFY_HANDLER(IDC_TOOLBAR, TBN_DROPDOWN, OnToolbarDropDown)
+    COMMAND_RANGE_HANDLER(ID_SORTBY_BASE, ID_SORTBY_BASE + kColumnCount - 1, OnSortBy)
     COMMAND_ID_HANDLER(ID_FILE_SCANOPTIONS, OnScanOptions)
     COMMAND_ID_HANDLER(ID_VIEW_REFRESH, OnRefresh)
     COMMAND_ID_HANDLER(ID_STOP, OnStop)
@@ -111,11 +120,12 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     COMMAND_ID_HANDLER(ID_FILE_EXIT, OnExit)
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-    LRESULT OnEraseBkgnd(CDCHandle dc);
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
     void CreateToolbar();
+    void CreateSortMenu();
+    LRESULT OnToolbarDropDown(int, LPNMHDR p, BOOL&);
     void UpdateMenuChecks();
 
     // ---- columns --------------------------------------------------------
@@ -124,20 +134,15 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void ApplyFont();
 
     // ---- scanning (worker thread) --------------------------------------
-    struct ScanArg
-    {
-        CMainFrame* self;
-        ScanOptions opts;
-    };
-
-    static DWORD WINAPI ScanProc(LPVOID p);
     void StartScan();
     LRESULT OnScanDone(UINT, WPARAM, LPARAM lParam, BOOL&);
-    void WaitThread();
+    void StopScan();
 
     // ---- sorting --------------------------------------------------------
     void SortItems();
+    void SortByColumn(int column);
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&);
+    LRESULT OnSortBy(WORD, WORD id, HWND, BOOL&);
 
     // ---- owner-data feed ------------------------------------------------
     LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL&);
@@ -180,7 +185,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void FindNext(const std::wstring& needle, bool down);
     LRESULT OnDblClk(int, LPNMHDR, BOOL&);
     LRESULT OnRClick(int, LPNMHDR, BOOL&);
-    void CopyToClipboard(const std::wstring& text);
 
     // ---- config ---------------------------------------------------------
     void SetCfgPath(const std::wstring& arg);

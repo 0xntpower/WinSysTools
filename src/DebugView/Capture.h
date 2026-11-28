@@ -8,13 +8,30 @@
 // process raises from inside OutputDebugStringA after copying its line, reads
 // the record, then signals buffer-ready again. A permissive security
 // descriptor, matching the original, lets writers of any integrity level reach
-// the objects.
+// the objects. Any process in the session can therefore write a record with
+// any pid.
+//
+// Like the original, an existing DBWinMutex or DBWIN_BUFFER is opened rather
+// than refused (sub_140005710 calls OpenMutexA first and never checks
+// ERROR_ALREADY_EXISTS), so a second monitor in the session shares the objects.
+//
+// Lines reach the window in batches (2B.D-H1): the reader queues each line and
+// posts one wake-up only when the queue goes from empty to non-empty, so a
+// flood costs one message per batch instead of one heap copy and one message
+// per line, and the window's queue quota is never reached.
 #pragma once
 #include <windows.h>
 #include <sddl.h>
+#include <cstring>
+#include <memory>
+#include <stop_token>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include "DbgRow.h"
+#include "../common/UniqueHandle.h"
+#include "../common/WorkerPost.h"
 
 #pragma comment(lib, "advapi32.lib")
 
@@ -29,57 +46,53 @@ class DbwinCapture
         stop();
     }
 
-    bool running() const noexcept
+    [[nodiscard]] bool running() const noexcept
     {
-        return thread_ != nullptr;
+        return thread_.joinable();
     }
 
-    // Create the shared objects and start the reader thread. Each captured line
-    // is posted to hwnd as msg with lParam a heap DbgRow the window takes over.
-    bool start(HWND hwnd, UINT msg)
+    // Create the shared objects and start the reader thread. The window gets msg
+    // (wParam and lParam zero) whenever new lines are waiting, and calls take()
+    // to collect them.
+    [[nodiscard]] bool start(HWND hwnd, UINT msg)
     {
-        if (thread_)
+        if (running())
         {
             return true;
         }
 
-        hwnd_ = hwnd;
-        msg_ = msg;
-        ::QueryPerformanceFrequency(&freq_);
-
+        PSECURITY_DESCRIPTOR raw = nullptr;
         SECURITY_ATTRIBUTES sa{};
-        PSECURITY_DESCRIPTOR sd = nullptr;
         if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 L"D:(A;;GRGWGX;;;WD)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;AN)"
                 L"(A;;GRGWGX;;;RC)(A;;GRGWGX;;;S-1-15-2-1)S:(ML;;NW;;;LW)",
-                SDDL_REVISION_1, &sd, nullptr))
+                SDDL_REVISION_1, &raw, nullptr))
         {
             sa.nLength = sizeof(sa);
-            sa.lpSecurityDescriptor = sd;
+            sa.lpSecurityDescriptor = raw;
             sa.bInheritHandle = FALSE;
         }
-        SECURITY_ATTRIBUTES* psa = sd ? &sa : nullptr;
-
-        bool ok = createObjects(psa);
-        if (sd)
-        {
-            ::LocalFree(sd);
-        }
+        const rews::UniqueLocal sd(raw);
+        const bool ok = createObjects(sd ? &sa : nullptr);
         if (!ok)
         {
             cleanup();
             return false;
         }
 
-        stopEvent_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        stopEvent_.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
         if (!stopEvent_)
         {
             cleanup();
             return false;
         }
 
-        thread_ = ::CreateThread(nullptr, 0, &DbwinCapture::threadEntry, this, 0, nullptr);
-        if (!thread_)
+        batch_ = std::make_unique<rews::PostBatch<DbgRow>>(hwnd, msg);
+        try
+        {
+            thread_ = std::jthread([this](std::stop_token token) { readerLoop(token); });
+        }
+        catch (const std::system_error&)
         {
             cleanup();
             return false;
@@ -87,105 +100,87 @@ class DbwinCapture
         return true;
     }
 
+    // Stop the reader and wait for it, however long a writer flood keeps it busy,
+    // so the buffer is never unmapped under it (S-L26).
     void stop()
     {
-        if (thread_)
+        if (thread_.joinable())
         {
-            if (stopEvent_)
-            {
-                ::SetEvent(stopEvent_);
-            }
-            ::WaitForSingleObject(thread_, 2000);
-            ::CloseHandle(thread_);
-            thread_ = nullptr;
+            thread_.request_stop(); // the stop callback signals stopEvent_
+            thread_.join();
         }
         cleanup();
     }
 
-  private:
-    bool createObjects(SECURITY_ATTRIBUTES* psa)
+    // UI side: every line captured since the last call, in order.
+    [[nodiscard]] std::vector<DbgRow> take()
     {
-        // A named mutex marks the single live monitor, exactly as the original.
-        hMutex_ = ::CreateMutexW(psa, FALSE, L"DBWinMutex");
+        return batch_ ? batch_->TakeAll() : std::vector<DbgRow>{};
+    }
 
-        hMap_ = ::CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE, 0, kBufferSize, L"DBWIN_BUFFER");
+  private:
+    [[nodiscard]] bool createObjects(SECURITY_ATTRIBUTES* psa)
+    {
+        // A named mutex marks the live monitor, exactly as the original. An
+        // existing one is shared, as the original does.
+        hMutex_.reset(::CreateMutexW(psa, FALSE, L"DBWinMutex"));
+
+        hMap_.reset(::CreateFileMappingW(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE, 0, kBufferSize, L"DBWIN_BUFFER"));
         if (!hMap_)
         {
             return false;
         }
 
-        buffer_ = ::MapViewOfFile(hMap_, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kBufferSize);
+        buffer_ = ::MapViewOfFile(hMap_.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, kBufferSize);
         if (!buffer_)
         {
             return false;
         }
 
-        hDataReady_ = ::CreateEventW(psa, FALSE, FALSE, L"DBWIN_DATA_READY");
-        hBufferReady_ = ::CreateEventW(psa, FALSE, FALSE, L"DBWIN_BUFFER_READY");
+        hDataReady_.reset(::CreateEventW(psa, FALSE, FALSE, L"DBWIN_DATA_READY"));
+        hBufferReady_.reset(::CreateEventW(psa, FALSE, FALSE, L"DBWIN_BUFFER_READY"));
         return hDataReady_ && hBufferReady_;
     }
 
     void cleanup()
     {
-        if (stopEvent_)
-        {
-            ::CloseHandle(stopEvent_);
-            stopEvent_ = nullptr;
-        }
+        stopEvent_.reset();
         if (buffer_)
         {
-            ::UnmapViewOfFile(buffer_);
+            static_cast<void>(::UnmapViewOfFile(buffer_)); // nothing to recover at teardown
             buffer_ = nullptr;
         }
-        if (hMap_)
-        {
-            ::CloseHandle(hMap_);
-            hMap_ = nullptr;
-        }
-        if (hDataReady_)
-        {
-            ::CloseHandle(hDataReady_);
-            hDataReady_ = nullptr;
-        }
-        if (hBufferReady_)
-        {
-            ::CloseHandle(hBufferReady_);
-            hBufferReady_ = nullptr;
-        }
-        if (hMutex_)
-        {
-            ::CloseHandle(hMutex_);
-            hMutex_ = nullptr;
-        }
+        hMap_.reset();
+        hDataReady_.reset();
+        hBufferReady_.reset();
+        hMutex_.reset();
     }
 
-    static DWORD WINAPI threadEntry(LPVOID self)
+    void readerLoop(const std::stop_token& token)
     {
-        static_cast<DbwinCapture*>(self)->readerLoop();
-        return 0;
-    }
+        const HANDLE stopEvent = stopEvent_.get();
+        const std::stop_callback wake(token, [stopEvent]() noexcept { ::SetEvent(stopEvent); });
 
-    void readerLoop()
-    {
         // Mark the buffer free so the first writer may proceed.
-        ::SetEvent(hBufferReady_);
+        ::SetEvent(hBufferReady_.get());
 
-        HANDLE waits[2] = {hDataReady_, stopEvent_};
+        // The stop event comes first, so a steady writer cannot starve it.
+        const HANDLE waits[2] = {stopEvent, hDataReady_.get()};
         for (;;)
         {
-            DWORD r = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-            if (r != WAIT_OBJECT_0)
+            const DWORD r = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (r != WAIT_OBJECT_0 + 1)
             {
                 break; // stop signalled or a wait failure
             }
 
             // Snapshot the record before releasing the buffer back to writers.
             const BYTE* p = static_cast<const BYTE*>(buffer_);
-            DWORD pid = *reinterpret_cast<const DWORD*>(p);
+            DWORD pid = 0;
+            std::memcpy(&pid, p, sizeof(pid));
             const char* ansi = reinterpret_cast<const char*>(p + sizeof(DWORD));
-            size_t maxLen = kBufferSize - sizeof(DWORD);
-            size_t len = ::strnlen(ansi, maxLen);
-            std::string msg(ansi, len);
+            const size_t len = ::strnlen(ansi, kBufferSize - sizeof(DWORD));
+            const std::string msg(ansi, len);
 
             FILETIME ft{};
             ::GetSystemTimeAsFileTime(&ft);
@@ -193,15 +188,15 @@ class DbwinCapture
             ::QueryPerformanceCounter(&now);
 
             // Release the buffer right away so capture keeps up with the writer.
-            ::SetEvent(hBufferReady_);
+            ::SetEvent(hBufferReady_.get());
 
             emit(pid, msg, ft, now.QuadPart);
         }
     }
 
-    // Split one record into display lines and post each to the window. A record
-    // without an internal newline becomes a single line, matching the original's
-    // default (Force Carriage Returns) behaviour.
+    // Split one record into display lines and queue each for the window. A
+    // record without an internal newline becomes a single line, matching the
+    // original's default (Force Carriage Returns) behaviour.
     void emit(DWORD pid, const std::string& msg, FILETIME ft, long long qpc)
     {
         size_t start = 0;
@@ -235,15 +230,13 @@ class DbwinCapture
 
     void post(DWORD pid, std::wstring text, FILETIME ft, long long qpc)
     {
-        DbgRow* row = new DbgRow();
-        row->pid = pid;
-        row->ft = ft;
-        row->qpc = qpc;
-        row->message = std::move(text);
-        if (!::PostMessageW(hwnd_, msg_, 0, reinterpret_cast<LPARAM>(row)))
-        {
-            delete row; // window gone, drop the row rather than leak
-        }
+        DbgRow row;
+        row.pid = pid;
+        row.ft = ft;
+        row.qpc = qpc;
+        row.message = std::move(text);
+        // A failed wake-up leaves the line queued, the next line retries it.
+        static_cast<void>(batch_->Push(std::move(row)));
     }
 
     static std::wstring widen(const std::string& a)
@@ -252,22 +245,24 @@ class DbwinCapture
         {
             return std::wstring();
         }
-        int n = ::MultiByteToWideChar(CP_ACP, 0, a.c_str(), static_cast<int>(a.size()), nullptr, 0);
-        std::wstring w(n, L'\0');
+        const int n = ::MultiByteToWideChar(CP_ACP, 0, a.c_str(), static_cast<int>(a.size()), nullptr, 0);
+        if (n <= 0)
+        {
+            return std::wstring();
+        }
+        std::wstring w(static_cast<size_t>(n), L'\0');
         ::MultiByteToWideChar(CP_ACP, 0, a.c_str(), static_cast<int>(a.size()), w.data(), n);
         return w;
     }
 
     static constexpr DWORD kBufferSize = 4096;
 
-    HWND hwnd_ = nullptr;
-    UINT msg_ = 0;
-    HANDLE hMap_ = nullptr;
+    rews::UniqueHandle hMap_;
     void* buffer_ = nullptr;
-    HANDLE hDataReady_ = nullptr;
-    HANDLE hBufferReady_ = nullptr;
-    HANDLE hMutex_ = nullptr;
-    HANDLE stopEvent_ = nullptr;
-    HANDLE thread_ = nullptr;
-    LARGE_INTEGER freq_{};
+    rews::UniqueHandle hDataReady_;
+    rews::UniqueHandle hBufferReady_;
+    rews::UniqueHandle hMutex_;
+    rews::UniqueHandle stopEvent_;
+    std::unique_ptr<rews::PostBatch<DbgRow>> batch_;
+    std::jthread thread_; // last, so it is joined before the handles above close
 };

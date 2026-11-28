@@ -30,82 +30,91 @@
 #include "AutoLogon.h"
 #include "MainDlg.h"
 #include "../common/UiUtil.h"
+#include "../common/Eula.h"
+#include "../common/UniqueHandle.h"
+#include "../common/Wipe.h"
 
 CAppModule _Module;
 
 namespace
 {
-    std::vector<std::wstring> Args()
+    // The original's gate (sub_140001500, sub_140001DB0): HKLM and HKCU
+    // Software\Sysinternals, then the per-tool key opened with KEY_WOW64_64KEY,
+    // any nonzero value counts, and the per-tool flag is written on every
+    // accepted run.
+    constexpr rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\Autologon",
+        L"Autologon License Agreement",
+        L"This utility is governed by the Sysinternals Software License Terms.\n\n"
+        L"You can also use the -accepteula command-line switch to accept the license.\n\n"
+        L"Do you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
+
+    // The arguments without the -accepteula and /accepteula tokens, with every
+    // copy of the command line this process makes wiped when it is done with
+    // them, since the third one is a password (S-M22). The tokens are skipped while
+    // copying, so no password string is ever moved and left behind. The command
+    // line itself stays readable to the system, as for any process.
+    class Args
     {
-        std::vector<std::wstring> v;
-        int n = 0;
-        if (LPWSTR* a = ::CommandLineToArgvW(::GetCommandLineW(), &n))
+      public:
+        Args()
         {
+            int n = 0;
+            LPWSTR* a = ::CommandLineToArgvW(::GetCommandLineW(), &n);
+            if (a == nullptr)
+            {
+                return;
+            }
+            const rews::UniqueLocal block(a);
+            v_.reserve(static_cast<size_t>(n));
             for (int i = 1; i < n; ++i)
             {
-                v.emplace_back(a[i]);
+                if (_wcsicmp(a[i], L"/accepteula") == 0 || _wcsicmp(a[i], L"-accepteula") == 0)
+                {
+                    acceptSwitch_ = true;
+                    continue;
+                }
+                v_.emplace_back(a[i]);
             }
-            ::LocalFree(a);
+            ::SecureZeroMemory(a, ::LocalSize(a));
         }
-        return v;
-    }
-
-    // Strip every -accepteula / /accepteula token, returning true when one was found.
-    bool RemoveAccepteula(std::vector<std::wstring>& a)
-    {
-        bool found = false;
-        for (auto it = a.begin(); it != a.end(); )
+        ~Args()
         {
-            if (_wcsicmp(it->c_str(), L"/accepteula") == 0 || _wcsicmp(it->c_str(), L"-accepteula") == 0)
+            for (std::wstring& s : v_)
             {
-                found = true;
-                it = a.erase(it);
-            }
-            else
-            {
-                ++it;
+                rews::SecureWipe(s);
             }
         }
-        return found;
-    }
+        Args(const Args&) = delete;
+        Args& operator=(const Args&) = delete;
 
-    // The original shows the full Sysinternals license in a RichEdit dialog. This
-    // recreation presents the acceptance choice and the -accepteula hint, and gates
-    // on the same EulaAccepted flag.
-    bool PromptEula()
-    {
-        const int r = ::MessageBoxW(nullptr,
-            L"This utility is governed by the Sysinternals Software License Terms.\n\n"
-            L"You can also use the -accepteula command-line switch to accept the license.\n\n"
-            L"Do you accept the license terms?",
-            L"Autologon License Agreement", MB_YESNO | MB_ICONQUESTION);
-        return r == IDYES;
-    }
+        [[nodiscard]] const std::vector<std::wstring>& get() const noexcept
+        {
+            return v_;
+        }
 
-    bool EulaGate(std::vector<std::wstring>& args)
-    {
-        if (RemoveAccepteula(args))
+        [[nodiscard]] bool acceptSwitch() const noexcept
         {
-            eula::Accept();
-            return true;
+            return acceptSwitch_;
         }
-        if (eula::IsAccepted())
-        {
-            return true;
-        }
-        if (PromptEula())
-        {
-            eula::Accept();
-            return true;
-        }
-        return false;
-    }
+
+      private:
+        std::vector<std::wstring> v_;
+        bool acceptSwitch_ = false;
+    };
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
 {
-    std::vector<std::wstring> args = Args();
-    if (!EulaGate(args))
+    const Args argv;
+    const std::vector<std::wstring>& args = argv.get();
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, argv.acceptSwitch()))
     {
         return 1;
     }
@@ -118,7 +127,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
         return 1;
     }
 
-    _Module.Init(nullptr, hInstance);
+    if (FAILED(_Module.Init(nullptr, hInstance)))
+    {
+        return 1;
+    }
 
     int ret = 0;
     if (args.empty())
@@ -128,7 +140,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int)
     }
     else if (args.size() == 3)
     {
-        ret = static_cast<int>(autologon::Enable(args[0].c_str(), args[1].c_str(), args[2].c_str()));
+        // No dialog can warn here, so a failed LSA store is refused rather than
+        // falling back to a plaintext password (S-M17). Exit codes as the original.
+        ret = autologon::ExitCode(autologon::Enable(args[0].c_str(), args[1].c_str(), args[2].c_str(), false));
     }
     else
     {

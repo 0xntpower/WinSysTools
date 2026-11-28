@@ -32,43 +32,55 @@ namespace vm
 
     namespace detail
     {
-        [[nodiscard]] inline std::wstring ProcessUser(HANDLE proc)
+        // The token user's SID as bytes, empty when the token cannot be read.
+        [[nodiscard]] inline std::string TokenSid(HANDLE proc)
         {
-            HANDLE rawTok = nullptr;
-            if (!::OpenProcessToken(proc, TOKEN_QUERY, &rawTok))
+            Handle token;
+            if (!::OpenProcessToken(proc, TOKEN_QUERY, token.put()))
             {
-                return std::wstring();
+                return std::string();
             }
-            Handle token(rawTok);
             DWORD len = 0;
-            ::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &len);
+            static_cast<void>(::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &len));
             if (len == 0)
             {
-                return std::wstring();
+                return std::string();
             }
             std::vector<BYTE> buf(len);
             if (!::GetTokenInformation(token.get(), TokenUser, buf.data(), len, &len))
             {
-                return std::wstring();
+                return std::string();
             }
-            auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+            const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+            if (!::IsValidSid(tu->User.Sid))
+            {
+                return std::string();
+            }
+            const auto* p = static_cast<const char*>(tu->User.Sid);
+            return std::string(p, p + ::GetLengthSid(tu->User.Sid));
+        }
+
+        // DOMAIN\account for a SID, empty when the lookup fails.
+        [[nodiscard]] inline std::wstring SidName(const std::string& sid)
+        {
             wchar_t account[256] = {};
             wchar_t domain[256] = {};
             DWORD accLen = static_cast<DWORD>(std::size(account));
             DWORD domLen = static_cast<DWORD>(std::size(domain));
             SID_NAME_USE use{};
-            if (::LookupAccountSidW(nullptr, tu->User.Sid, account, &accLen, domain, &domLen, &use))
+            std::vector<BYTE> copy(sid.begin(), sid.end());
+            if (!::LookupAccountSidW(nullptr, copy.data(), account, &accLen, domain, &domLen, &use))
             {
-                std::wstring result;
-                if (domain[0])
-                {
-                    result = domain;
-                    result += L"\\";
-                }
-                result += account;
-                return result;
+                return std::wstring();
             }
-            return std::wstring();
+            std::wstring result;
+            if (domain[0])
+            {
+                result = domain;
+                result += L"\\";
+            }
+            result += account;
+            return result;
         }
 
         [[nodiscard]] inline std::wstring ProcessArch(HANDLE proc)
@@ -82,49 +94,62 @@ namespace vm
         }
     } // namespace detail
 
-    // Enumerate processes. The showAll toggle only affects which entries a
-    // caller chooses to display. Processes that cannot be opened are still
-    // listed, with blank user and sizes.
+    // Enumerate processes. Names, private bytes and working sets come from one
+    // SystemProcessInformation call, and each account name is looked up once
+    // (V-L2). A process that cannot be opened is still listed, with blank
+    // user and sizes, as before.
     [[nodiscard]] inline std::vector<ProcInfo> EnumProcesses()
     {
         detail::EnableDebugPrivilege();
 
         std::vector<ProcInfo> out;
-        Handle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-        if (!snap.valid())
+        std::vector<BYTE> buf;
+        if (!rews::nt::NtSuccess(rews::nt::QuerySystem(rews::nt::kSystemProcessInformation, buf)))
         {
             return out;
         }
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        for (BOOL more = ::Process32FirstW(snap.get(), &pe); more; more = ::Process32NextW(snap.get(), &pe))
+        std::unordered_map<std::string, std::wstring> names;
+        size_t offset = 0;
+        while (offset + sizeof(rews::nt::SystemProcessInformation) <= buf.size())
         {
+            const auto* spi = reinterpret_cast<const rews::nt::SystemProcessInformation*>(buf.data() + offset);
             ProcInfo p;
-            p.pid = pe.th32ProcessID;
-            p.name = pe.szExeFile;
-            if (p.pid == 0)
+            p.pid = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(spi->UniqueProcessId));
+            const auto* nameStart = reinterpret_cast<const BYTE*>(spi->ImageName.Buffer);
+            if (nameStart >= buf.data() && nameStart + spi->ImageName.Length <= buf.data() + buf.size())
             {
-                continue;
+                p.name.assign(spi->ImageName.Buffer, spi->ImageName.Length / sizeof(wchar_t));
             }
-
-            Handle proc(::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, p.pid));
-            if (!proc.valid())
+            if (p.pid != 0)
             {
-                proc.reset(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid));
-            }
-            if (proc.valid())
-            {
-                p.user = detail::ProcessUser(proc.get());
-                p.arch = detail::ProcessArch(proc.get());
-                PROCESS_MEMORY_COUNTERS_EX pmc{};
-                pmc.cb = sizeof(pmc);
-                if (::GetProcessMemoryInfo(proc.get(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+                Handle proc(::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, p.pid));
+                if (!proc.valid())
                 {
-                    p.privateBytes = pmc.PrivateUsage;
-                    p.workingSet = pmc.WorkingSetSize;
+                    proc.reset(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid));
                 }
+                if (proc.valid())
+                {
+                    const std::string sid = detail::TokenSid(proc.get());
+                    if (!sid.empty())
+                    {
+                        auto [it, fresh] = names.try_emplace(sid);
+                        if (fresh)
+                        {
+                            it->second = detail::SidName(sid);
+                        }
+                        p.user = it->second;
+                    }
+                    p.arch = detail::ProcessArch(proc.get());
+                    p.privateBytes = spi->PrivatePageCount;
+                    p.workingSet = spi->WorkingSetSize;
+                }
+                out.push_back(std::move(p));
             }
-            out.push_back(std::move(p));
+            if (spi->NextEntryOffset == 0)
+            {
+                break;
+            }
+            offset += spi->NextEntryOffset;
         }
 
         std::sort(out.begin(), out.end(),

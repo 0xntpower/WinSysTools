@@ -15,7 +15,9 @@
 #include "UpdateRecord.h"
 #include "UpdateEnumerator.h"
 #include "Export.h"
+#include "Sort.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -38,9 +40,6 @@ namespace
         return result;
     }
 
-    // A /sort token: column index (or title) with an optional '~' = descending.
-    struct SortSpec { int col; bool asc; };
-
     int columnFromName(const std::wstring& name)
     {
         wchar_t* end = nullptr;
@@ -51,34 +50,11 @@ namespace
         return -1;
     }
 
-    std::vector<UpdateRecord> filterItems(const std::vector<UpdateRecord>& all, const Config& cfg)
+    // Whether the Hide Windows Defender option keeps a row.
+    bool keepRow(const UpdateRecord& r, const Config& cfg)
     {
-        std::vector<UpdateRecord> out;
-        for (const auto& r : all)
-        {
-            if (cfg.hideWindowsDefender &&
-                (r.category == L"Microsoft Defender Antivirus" || r.category == L"Windows Defender"))
-                continue;
-            out.push_back(r);
-        }
-        return out;
-    }
-
-    void applySorts(std::vector<UpdateRecord>& items, const std::vector<SortSpec>& sorts, const DisplayOptions& d)
-    {
-        // Apply from last to first so the first /sort is the primary key.
-        for (auto it = sorts.rbegin(); it != sorts.rend(); ++it)
-        {
-            int col = it->col; bool asc = it->asc;
-            std::stable_sort(items.begin(), items.end(), [&](const UpdateRecord& a, const UpdateRecord& b) {
-                bool na = false, nb = false;
-                long long ka = a.sortKey(col, na), kb = b.sortKey(col, nb);
-                int c;
-                if (na && nb) c = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
-                else          c = _wcsicmp(a.column(col, d).c_str(), b.column(col, d).c_str());
-                return asc ? (c < 0) : (c > 0);
-            });
-        }
+        return !(cfg.hideWindowsDefender &&
+                 (r.category == L"Microsoft Defender Antivirus" || r.category == L"Windows Defender"));
     }
 
     // Returns true if a CLI export was handled (caller should exit).
@@ -95,7 +71,8 @@ namespace
         ExportFormat fmt{};
         std::wstring outFile;
         bool haveExport = false;
-        std::vector<SortSpec> sorts;
+        std::vector<SortKey> sorts;
+        bool noSort = false;
 
         for (int i = 1; i < argc; ++i)
         {
@@ -108,6 +85,7 @@ namespace
             else if (ieq(a, L"/ExternalFilename")) cfg.externalFilename = next();
             else if (ieq(a, L"/ComputerName"))     cfg.computerName = next();
             else if (ieq(a, L"/StopWinUpdatesService")) cfg.stopWinUpdatesService = _wtoi(next().c_str()) != 0;
+            else if (ieq(a, L"/nosort"))           noSort = true;
             else if (ieq(a, L"/sort"))
             {
                 std::wstring t = next();
@@ -126,17 +104,26 @@ namespace
 
         if (!haveExport) return false;
 
-        // Only the API path is implemented for headless export.
-        HRESULT hr = ::CoInitialize(nullptr);
-        HRESULT q = S_OK;
-        std::vector<UpdateRecord> all = EnumerateUpdateHistory(&q);
-        if (SUCCEEDED(hr)) ::CoUninitialize();
+        // Only the API path is implemented for headless export. A failed scan
+        // exports as an empty list, as the original does.
+        std::vector<UpdateRecord> all;
+        {
+            const rews::ComInit com(COINIT_APARTMENTTHREADED); // CoInitialize in the original
+            if (com.ok()) all = std::move(EnumerateUpdateHistory().items);
+        }
 
-        std::vector<UpdateRecord> items = filterItems(all, cfg);
+        // The original sorts every row and hides the Defender rows after, which
+        // matters because qsort places equal rows by the whole array.
+        std::vector<size_t> order(all.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
 
         DisplayOptions d; d.showTimeInGmt = cfg.showTimeInGmt;
         if (sorts.empty()) sorts.push_back({ cfg.sortColumn, cfg.sortAscending });
-        applySorts(items, sorts, d);
+        if (!noSort) SortRows(all, order, sorts, d);
+        std::vector<UpdateRecord> items;
+        items.reserve(order.size());
+        for (size_t i : order)
+            if (keepRow(all[i], cfg)) items.push_back(std::move(all[i]));
 
         ExportOptions opt; opt.addHeaderLine = cfg.addExportHeaderLine; opt.display = d;
         bool ok = WriteReport(outFile, items, cfg.visibleColumns, fmt, opt);
@@ -146,7 +133,7 @@ namespace
 
     int runGui(int nCmdShow)
     {
-        ::CoInitialize(nullptr);
+        const rews::ComInit com(COINIT_APARTMENTTHREADED); // CoInitialize in the original
         CMessageLoop loop;
         _Module.AddMessageLoop(&loop);
 
@@ -155,16 +142,12 @@ namespace
         // Original creates the main window with CW_USEDEFAULT X/Y/W/H (sub_1400122C4),
         // so the WTL default rect already matches -- do not pass a fixed rect.
         if (frame.CreateEx() == nullptr)
-        {
-            ::CoUninitialize();
             return 0;
-        }
         frame.ShowWindow(frame.m_cfg.havePlacement ? frame.m_cfg.placement.showCmd : nCmdShow);
         frame.UpdateWindow();
 
         int ret = loop.Run();
         _Module.RemoveMessageLoop();
-        ::CoUninitialize();
         return ret;
     }
 }

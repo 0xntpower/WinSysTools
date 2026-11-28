@@ -4,6 +4,7 @@
 // the actions pane export through the same builder.
 #pragma once
 #include "Columns.h"
+#include <windows.h>
 #include <string>
 #include <vector>
 #include <functional>
@@ -30,7 +31,10 @@ struct ExportRequest
 };
 
 std::wstring BuildReport(const ExportRequest& req, ExportFormat format);
-bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
+// Create (or replace) path, or write to stdout for an empty path. False on any failed write.
+[[nodiscard]] bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
+// The same through an open handle (the temp HTML report, S-M7).
+[[nodiscard]] bool WriteReportTo(HANDLE file, const ExportRequest& req, ExportFormat format);
 
 // Map a /s* switch to a format. Returns false for anything else.
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out);

@@ -32,7 +32,7 @@ namespace psshutdown
         char type = 0;
         int major = 0;
         int minor = 0;
-        if (std::sscanf(token, "%c:%d:%d", &type, &major, &minor) != 3)
+        if (sscanf_s(token, "%c:%d:%d", &type, 1u, &major, &minor) != 3)
         {
             return false;
         }
@@ -47,7 +47,7 @@ namespace psshutdown
     {
         int hour = 0;
         int minute = 0;
-        if (std::sscanf(token, "%d:%d", &hour, &minute) != 2)
+        if (sscanf_s(token, "%d:%d", &hour, &minute) != 2)
         {
             return false;
         }
@@ -195,7 +195,7 @@ namespace psshutdown
                     }
                     char* token = argv[++i];
                     consumedNext = true;
-                    ::_strupr(token);
+                    static_cast<void>(::_strupr_s(token, std::strlen(token) + 1));
                     if (token[0] != 'U' && token[0] != 'P')
                     {
                         return false;
@@ -221,7 +221,8 @@ namespace psshutdown
                     {
                         return false;
                     }
-                    if (std::sscanf(argv[++i], "%d", &o.connectTimeout) == 0)
+                    // The original tests == 0 too, so an empty value (EOF) passes.
+                    if (sscanf_s(argv[++i], "%d", &o.connectTimeout) == 0)
                     {
                         return false;
                     }
@@ -234,7 +235,7 @@ namespace psshutdown
                     {
                         return false;
                     }
-                    if (std::sscanf(argv[++i], "%d", &o.displaySeconds) == 0)
+                    if (sscanf_s(argv[++i], "%d", &o.displaySeconds) == 0)
                     {
                         return false;
                     }

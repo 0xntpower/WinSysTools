@@ -1,11 +1,17 @@
 // Export.h -- save and clipboard report building.
-// The main window formats each visible column into a Report, because the time
+// The main window formats each visible column into cells, because the time
 // column depends on live view options, and this layer only joins and writes the
 // cells. Tab-delimited output mirrors the original Save, and CSV is offered too.
+//
+// Copy builds one string. Save streams row by row through the shared UTF-8
+// writer (2B.D-M2), so a large history is never held twice in memory, and it
+// reports whether every byte reached the file.
 #pragma once
 #include <windows.h>
 #include <string>
 #include <vector>
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 
 struct Report
 {
@@ -39,62 +45,65 @@ inline std::wstring csvField(const std::wstring& s)
     return out;
 }
 
-inline std::wstring BuildReport(const Report& rep, ExportFormat fmt, bool withHeader)
+// Append one row: the cells joined by the format's separator, then CRLF.
+inline void AppendRow(std::wstring& out, const std::vector<std::wstring>& cells, ExportFormat fmt)
 {
     const wchar_t sep = (fmt == ExportFormat::Csv) ? L',' : L'\t';
-    auto cell = [&](const std::wstring& s)
+    for (size_t c = 0; c < cells.size(); ++c)
     {
-        return fmt == ExportFormat::Csv ? csvField(s) : s;
-    };
+        if (c)
+        {
+            out += sep;
+        }
+        out += fmt == ExportFormat::Csv ? csvField(cells[c]) : cells[c];
+    }
+    out += L"\r\n";
+}
 
+inline std::wstring BuildReport(const Report& rep, ExportFormat fmt, bool withHeader)
+{
     std::wstring out;
     if (withHeader && !rep.headers.empty())
     {
-        for (size_t c = 0; c < rep.headers.size(); ++c)
-        {
-            if (c)
-            {
-                out += sep;
-            }
-            out += cell(rep.headers[c]);
-        }
-        out += L"\r\n";
+        AppendRow(out, rep.headers, fmt);
     }
     for (const auto& row : rep.rows)
     {
-        for (size_t c = 0; c < row.size(); ++c)
-        {
-            if (c)
-            {
-                out += sep;
-            }
-            out += cell(row[c]);
-        }
-        out += L"\r\n";
+        AppendRow(out, row, fmt);
     }
     return out;
 }
 
-inline bool WriteReport(const std::wstring& path, const Report& rep, ExportFormat fmt, bool withHeader)
+// Write a UTF-8 file with a BOM: the header when asked for, then rowCount rows,
+// each produced by rowAt(i) as a vector of cells. Returns false when the file
+// cannot be created or any write falls short.
+template <class RowAt>
+[[nodiscard]] bool SaveReport(const std::wstring& path, const std::vector<std::wstring>& headers, size_t rowCount,
+                              RowAt rowAt, ExportFormat fmt, bool withHeader)
 {
-    std::wstring text = BuildReport(rep, fmt, withHeader);
-    int n =
-        ::WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-    std::string utf8(n, '\0');
-    ::WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), utf8.data(), n, nullptr, nullptr);
-
-    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
+    const rews::UniqueFile h(
+        ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!h)
     {
         return false;
     }
     static const BYTE bom[3] = {0xEF, 0xBB, 0xBF};
-    DWORD wrote = 0;
-    ::WriteFile(h, bom, 3, &wrote, nullptr);
-    if (!utf8.empty())
+    if (!rews::WriteAll(h.get(), bom, sizeof(bom)))
     {
-        ::WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &wrote, nullptr);
+        return false;
     }
-    ::CloseHandle(h);
-    return true;
+    rews::Utf8FileWriter w(h.get());
+    std::wstring line;
+    if (withHeader && !headers.empty())
+    {
+        AppendRow(line, headers, fmt);
+        w.Put(line);
+    }
+    for (size_t i = 0; i < rowCount && w.ok(); ++i)
+    {
+        line.clear();
+        AppendRow(line, rowAt(i), fmt);
+        w.Put(line);
+    }
+    return w.Finish();
 }

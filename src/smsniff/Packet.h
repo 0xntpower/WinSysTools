@@ -82,6 +82,23 @@ bool LoadSspFile(const std::wstring& path, std::vector<SsPacket>& out, uint32_t&
 // Serialize packets to .ssp bytes (SMSNF200). Used by the self-test to build known input.
 std::vector<uint8_t> BuildSspBytes(const std::vector<SsPacket>& packets, uint32_t captureIp);
 
+// Write the same bytes to an open file, packet by packet. False on any short or failed
+// write, with GetLastError set.
+[[nodiscard]] bool WriteSspFile(HANDLE file, const std::vector<SsPacket>& packets, uint32_t captureIp);
+
+// The lower pane's settings, the original's DisplayMode, HexDumpMaxSize,
+// MaxDataSizeDisplay (both in KB) and AutoModeCharsToCheck.
+struct LowerPaneOptions
+{
+    int displayMode = 1; // 1 Automatic, 2 Ascii, 3 Hex, 4 URL list
+    int hexDumpMaxSize = 100;
+    int maxDataSizeDisplay = 1000;
+    int autoModeCharsToCheck = 64;
+};
+
+// The text the lower pane shows for a conversation.
+[[nodiscard]] std::wstring LowerPaneText(const Connection& conn, const LowerPaneOptions& o);
+
 // Run the parser self-check against hand-crafted packet vectors. Writes a plain-text
 // report to reportPath (empty means skip the file) and returns 0 on pass, 1 on fail.
 int RunSelfTest(const std::wstring& reportPath);

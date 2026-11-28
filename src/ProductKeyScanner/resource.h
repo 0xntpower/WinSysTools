@@ -84,4 +84,6 @@
 #define ID_OPTIONS_DEFFONT   40041   // Use Default Font
 #define ID_HELP_ABOUT        40003   // About
 #define ID_STOP              40031   // Stop (during scan)
-#define ID_SORTBY_BASE       40100   // dynamic "Sort By" submenu base (recreation)
+#define ID_SORTBY_BASE       51100   // Sort By submenu, one id per column (the original's base)
+#define ID_TB_SORTBY         49902   // Sort By toolbar drop-down button
+#define IDS_SORTBY           10      // "Sort By"

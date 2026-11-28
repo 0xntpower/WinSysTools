@@ -24,6 +24,7 @@
 #include <algorithm>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "AdClient.h"
 #include "Dialogs.h"
 
@@ -42,7 +43,9 @@ struct ScopedWait
     }
 };
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"Active Directory Explorer Main", IDR_MAIN_MENU)
@@ -83,7 +86,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MSG_WM_SIZE(OnSize)
@@ -115,8 +118,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     COMMAND_ID_HANDLER(ID_REFRESH, OnRefresh)
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-
-    LRESULT OnEraseBkgnd(CDCHandle dc);
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
@@ -162,7 +163,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void OnLButtonUp(UINT, CPoint);
 
     // ---- config ---------------------------------------------------------
-    static std::wstring IniPath();
     void LoadConfig();
     void SaveConfig();
     void OnDestroy();

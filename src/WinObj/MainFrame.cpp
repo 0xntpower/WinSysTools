@@ -4,13 +4,15 @@
 // bodies are unchanged: the namespace walk that fills the tree and list, the
 // draggable splitter, the quick-find band, the clipboard and view commands, the
 // config load and save, and the toolbar-light fix (PinToolbarLight after the
-// toolbar is made, OnEraseBkgnd filling the frame with button-face).
+// toolbar is made, the LightToolbarFrame mixin filling the frame with button-face).
 #include "MainFrame.h"
 
 #include "NtObjMgr.h"
 #include "Security.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "Settings.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -30,11 +32,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
         return TRUE;
     }
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
-}
-
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
 }
 
 // ---- creation -----------------------------------------------------------
@@ -302,21 +299,23 @@ void CMainFrame::OnTimer(UINT_PTR id)
 {
     if (id == kRefreshTimer && !m_paused)
     {
-        LoadList(m_curPath);
+        RefreshList();
     }
 }
 
 // ---- tree build ---------------------------------------------------------
+// The tree is filled one level at a time (W-L2): a node gets its children when
+// it is first expanded, and an expand button only when it has a child
+// directory, so the tree looks as the eager walk made it.
 void CMainFrame::BuildTree()
 {
     ScopedWait wc;
     m_tree.SetRedraw(FALSE);
     m_tree.DeleteAllItems();
     m_treePaths.clear();
-    m_treePaths.reserve(4096);
+    m_treeFilled.clear();
 
     HTREEITEM root = InsertNode(TVI_ROOT, L"\\", L"\\");
-    AddChildren(root, L"\\", 0);
     m_tree.Expand(root);
     m_tree.SetRedraw(TRUE);
     m_tree.SelectItem(root);
@@ -326,35 +325,50 @@ HTREEITEM CMainFrame::InsertNode(HTREEITEM parent, const std::wstring& label, co
 {
     size_t idx = m_treePaths.size();
     m_treePaths.push_back(path);
+    m_treeFilled.push_back(false);
 
     TVINSERTSTRUCTW tis{};
     tis.hParent = parent;
     tis.hInsertAfter = TVI_SORT;
-    tis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+    tis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_CHILDREN;
     tis.item.pszText = const_cast<LPWSTR>(label.c_str());
     tis.item.lParam = static_cast<LPARAM>(idx);
     tis.item.iImage = 0;
     tis.item.iSelectedImage = 1;
+    tis.item.cChildren = nt::HasSubdirectory(path) ? 1 : 0;
     return m_tree.InsertItem(&tis);
 }
 
-void CMainFrame::AddChildren(HTREEITEM parent, const std::wstring& path, int depth)
+void CMainFrame::FillChildren(HTREEITEM parent)
 {
-    if (depth > 32)
+    const size_t idx = static_cast<size_t>(m_tree.GetItemData(parent));
+    if (idx >= m_treePaths.size() || m_treeFilled[idx])
     {
         return;
     }
-    std::vector<nt::ObjEntry> entries = nt::EnumerateDirectory(path, false);
-    for (const nt::ObjEntry& e : entries)
+    m_treeFilled[idx] = true;
+    const std::wstring path = m_treePaths[idx];
+    const rews::ScanResult<nt::ObjEntry> entries = nt::EnumerateDirectory(path, false);
+    for (const nt::ObjEntry& e : entries.items)
     {
         if (!e.isDirectory)
         {
             continue;
         }
         std::wstring childPath = (path == L"\\") ? (L"\\" + e.name) : (path + L"\\" + e.name);
-        HTREEITEM h = InsertNode(parent, e.name, childPath);
-        AddChildren(h, childPath, depth + 1);
+        InsertNode(parent, e.name, childPath);
     }
+}
+
+LRESULT CMainFrame::OnTreeExpanding(int, LPNMHDR p, BOOL&)
+{
+    const auto* nmtv = reinterpret_cast<const NMTREEVIEWW*>(p);
+    if ((nmtv->action & TVE_EXPAND) != 0)
+    {
+        ScopedWait wc;
+        FillChildren(nmtv->itemNew.hItem);
+    }
+    return FALSE; // allow the expansion
 }
 
 std::wstring CMainFrame::pathOf(HTREEITEM h)
@@ -372,18 +386,57 @@ void CMainFrame::LoadList(const std::wstring& path)
 {
     ScopedWait wc;
     m_curPath = path;
-    m_listEntries = nt::EnumerateDirectory(path, true);
-    SortList();
+    rews::ScanResult<nt::ObjEntry> r = nt::EnumerateDirectory(path, true);
+    m_scanError = r.Describe();
+    m_listEntries = std::move(r.items);
+    SortEntries(m_listEntries);
     m_list.SetItemCount(static_cast<int>(m_listEntries.size()));
     m_list.Invalidate();
     UpdateStatus();
 }
 
-void CMainFrame::SortList()
+// The auto-refresh tick (W-L1). An unchanged directory leaves the list alone,
+// and a changed one keeps the selected object selected by name, so a re-sort
+// never moves the selection to another object.
+void CMainFrame::RefreshList()
+{
+    rews::ScanResult<nt::ObjEntry> r = nt::EnumerateDirectory(m_curPath, true);
+    SortEntries(r.items);
+    std::wstring err = r.Describe();
+    if (r.items == m_listEntries && err == m_scanError)
+    {
+        return;
+    }
+
+    std::wstring selected;
+    if (const nt::ObjEntry* e = selectedEntry())
+    {
+        selected = e->name;
+    }
+    m_scanError = std::move(err);
+    m_listEntries = std::move(r.items);
+    m_list.SetItemCountEx(static_cast<int>(m_listEntries.size()), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+    m_list.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    if (!selected.empty())
+    {
+        for (size_t i = 0; i < m_listEntries.size(); ++i)
+        {
+            if (m_listEntries[i].name == selected)
+            {
+                m_list.SetItemState(static_cast<int>(i), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                break;
+            }
+        }
+    }
+    m_list.Invalidate();
+    UpdateStatus();
+}
+
+void CMainFrame::SortEntries(std::vector<nt::ObjEntry>& entries) const
 {
     int col = m_sortCol;
     bool asc = m_sortAsc;
-    std::stable_sort(m_listEntries.begin(), m_listEntries.end(),
+    std::stable_sort(entries.begin(), entries.end(),
                      [col, asc](const nt::ObjEntry& a, const nt::ObjEntry& b)
                      {
                          const std::wstring& ka = (col == 1) ? a.type : (col == 2) ? a.symlink : a.name;
@@ -454,7 +507,7 @@ LRESULT CMainFrame::OnColumnClick(int, LPNMHDR p, BOOL&)
         m_sortCol = col;
         m_sortAsc = true;
     }
-    SortList();
+    SortEntries(m_listEntries);
     m_list.Invalidate();
     return 0;
 }
@@ -500,6 +553,7 @@ void CMainFrame::NavigateInto(const std::wstring& name)
     {
         return;
     }
+    FillChildren(sel);
     for (HTREEITEM c = m_tree.GetChildItem(sel); c; c = m_tree.GetNextSiblingItem(c))
     {
         wchar_t buf[512] = L"";
@@ -534,9 +588,15 @@ LRESULT CMainFrame::OnRClick(int, LPNMHDR p, BOOL&)
 void CMainFrame::UpdateStatus()
 {
     ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(m_curPath.c_str()));
-    wchar_t buf[64];
-    swprintf(buf, 64, L"%d objects", static_cast<int>(m_listEntries.size()));
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(buf));
+    // A directory that could not be read says why instead of "0 objects" (A-M5).
+    std::wstring text = m_scanError;
+    if (text.empty() || !m_listEntries.empty())
+    {
+        wchar_t buf[64] = L"";
+        swprintf_s(buf, L"%d objects", static_cast<int>(m_listEntries.size()));
+        text = buf;
+    }
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(text.c_str()));
 }
 
 // ---- selection helpers --------------------------------------------------
@@ -623,25 +683,14 @@ LRESULT CMainFrame::OnFindChange(WORD, WORD id, HWND, BOOL& handled)
 // ---- clipboard ----------------------------------------------------------
 void CMainFrame::CopyText(const std::wstring& text)
 {
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
+    // A copy the clipboard refused stays silent, as before. The helper frees
+    // the memory it could not hand over.
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, text));
 }
 
 // ---- commands -----------------------------------------------------------
 LRESULT CMainFrame::OnRefresh(WORD, WORD, HWND, BOOL&)
 {
-    std::wstring keep = m_curPath;
     BuildTree();
     return 0;
 }
@@ -730,6 +779,10 @@ LRESULT CMainFrame::OnCollapseAll(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::ExpandRecursive(HTREEITEM h, UINT action)
 {
+    if (action == TVE_EXPAND)
+    {
+        FillChildren(h);
+    }
     for (HTREEITEM c = m_tree.GetChildItem(h); c; c = m_tree.GetNextSiblingItem(c))
     {
         ExpandRecursive(c, action);
@@ -870,53 +923,46 @@ void CMainFrame::SyncMenu()
 }
 
 // ---- config -------------------------------------------------------------
-std::wstring CMainFrame::IniPath()
-{
-    wchar_t exe[MAX_PATH]{};
-    ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring p = exe;
-    size_t slash = p.rfind(L'\\');
-    if (slash != std::wstring::npos)
-    {
-        p.resize(slash + 1);
-    }
-    return p + L"WinObj.ini";
-}
-
+// %LOCALAPPDATA%\Sysinternals\WinObj.ini, [General], as the original (A-M2,
+// see Settings.h). The tree width is not saved, as in the original.
 void CMainFrame::LoadConfig()
 {
-    std::wstring ini = IniPath();
-    const wchar_t* f = ini.c_str();
-    m_treeW = static_cast<int>(::GetPrivateProfileIntW(L"Settings", L"TreeWidth", 240, f));
-    m_alwaysOnTop = ::GetPrivateProfileIntW(L"Settings", L"AlwaysOnTop", 0, f) != 0;
-    m_interval = static_cast<UINT>(::GetPrivateProfileIntW(L"Settings", L"Interval", 5, f));
-    WINDOWPLACEMENT wp{};
-    if (::GetPrivateProfileStructW(L"Settings", L"WinPos", &wp, sizeof(wp), f) && wp.length == sizeof(wp))
+    winobj::Settings s;
+    if (!winobj::LoadSettings(winobj::SettingsPath(), s))
     {
-        m_placement = wp;
+        return;
+    }
+    m_alwaysOnTop = s.alwaysOnTop;
+    const UINT secs = s.intervalMs / 1000;
+    m_interval = (secs == 1 || secs == 2 || secs == 5 || secs == 10) ? secs : winobj::kDefaultIntervalMs / 1000;
+    if (winobj::HasFont(s.font))
+    {
+        m_logFont = s.font;
+        m_haveFont = true;
+    }
+    if (s.havePlacement)
+    {
+        m_placement = s.placement;
         m_havePlacement = true;
     }
+    m_theme = s.theme;
 }
 
 void CMainFrame::SaveConfig()
 {
-    std::wstring ini = IniPath();
-    const wchar_t* f = ini.c_str();
-    auto si = [&](const wchar_t* n, int v)
+    winobj::Settings s;
+    s.alwaysOnTop = m_alwaysOnTop;
+    s.intervalMs = m_interval * 1000;
+    if (m_haveFont)
     {
-        wchar_t b[16];
-        swprintf(b, 16, L"%d", v);
-        ::WritePrivateProfileStringW(L"Settings", n, b, f);
-    };
-    si(L"TreeWidth", m_treeW);
-    si(L"AlwaysOnTop", m_alwaysOnTop);
-    si(L"Interval", static_cast<int>(m_interval));
-    WINDOWPLACEMENT wp{};
-    wp.length = sizeof(wp);
-    if (GetWindowPlacement(&wp))
-    {
-        ::WritePrivateProfileStructW(L"Settings", L"WinPos", &wp, sizeof(wp), f);
+        s.font = m_logFont;
     }
+    s.placement.length = sizeof(s.placement);
+    s.havePlacement = GetWindowPlacement(&s.placement) != FALSE;
+    s.theme = m_theme;
+    // The window is closing, so a failed write has nowhere to be shown. The
+    // folder is the user's own LocalAppData, which is always writable.
+    static_cast<void>(winobj::SaveSettings(winobj::SettingsPath(), s));
 }
 
 void CMainFrame::OnDestroy()

@@ -4,22 +4,30 @@
 // password hex), and sub_4085F8 / sub_4019F4 (scan My Documents for *.rdp).
 #include "RdpPassword.h"
 #include "Dpapi.h"
+#include "../common/UniqueHandle.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <string>
 #include <vector>
-#include <fstream>
 
 namespace
 {
+    // sub_408161 ignores a file of 0x4000 bytes or more and reads the rest whole.
+    constexpr LONGLONG kMaxRdpBytes = 0x4000;
+
     // The original caps a stored field at 126 wide chars (sub_407F9F). Keep full
-    // fidelity here instead -- all recovered data is ASCII/UTF-16 either way.
+    // fidelity here instead, all recovered data is ASCII/UTF-16 either way.
     std::wstring readFileAsWide(const std::wstring& path)
     {
-        std::ifstream f(path, std::ios::binary);
+        const rews::UniqueFile f{::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
         if (!f) return {};
-        std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (raw.size() >= 0x4000) raw.resize(0x3FFF);   // original ignores files >= 0x4000
+        LARGE_INTEGER size{};
+        if (!::GetFileSizeEx(f.get(), &size) || size.QuadPart <= 0 || size.QuadPart >= kMaxRdpBytes) return {};
+        std::string raw(static_cast<size_t>(size.QuadPart), '\0');
+        DWORD got = 0;
+        if (!::ReadFile(f.get(), raw.data(), static_cast<DWORD>(raw.size()), &got, nullptr)) return {};
+        raw.resize(got);
         if (raw.empty()) return {};
 
         const auto* b = reinterpret_cast<const unsigned char*>(raw.data());
@@ -38,19 +46,22 @@ namespace
         UINT cp = (raw.size() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? CP_UTF8 : CP_ACP;
         const char* start = (cp == CP_UTF8) ? raw.data() + 3 : raw.data();
         int len = (cp == CP_UTF8) ? static_cast<int>(raw.size() - 3) : static_cast<int>(raw.size());
-        int n = ::MultiByteToWideChar(cp, 0, start, len, nullptr, 0);
-        std::wstring w(n, L'\0');
-        ::MultiByteToWideChar(cp, 0, start, len, w.data(), n);
+        const int n = ::MultiByteToWideChar(cp, 0, start, len, nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        if (::MultiByteToWideChar(cp, 0, start, len, w.data(), n) != n) return {};
         return w;
     }
 
-    // sub_4085F8: the default scan folder is CSIDL_PERSONAL (My Documents).
+    // sub_4085F8: the default scan folder is CSIDL_PERSONAL (My Documents), which is
+    // FOLDERID_Documents.
     std::wstring myDocumentsPath()
     {
-        wchar_t path[MAX_PATH] = {};
-        if (SUCCEEDED(::SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, path)))
-            return path;
-        return {};
+        PWSTR raw = nullptr;
+        const HRESULT hr = ::SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &raw);
+        std::wstring path = (SUCCEEDED(hr) && raw != nullptr) ? std::wstring(raw) : std::wstring();
+        ::CoTaskMemFree(raw);
+        return path;
     }
 }
 

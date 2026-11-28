@@ -5,9 +5,12 @@
 // CFrameWindowImpl with a de-themed toolbar (pinned light), a tab control and a
 // single report list view that is repopulated for the selected tab. Each row
 // carries the Autorun Entry, Description, Publisher, Image Path, Timestamp and
-// the enabled checkbox. Authenticode verification runs on a background thread
-// and refreshes the Publisher column and the Microsoft and Windows filters when
-// it finishes, exactly as the original defers verification off the UI thread.
+// the enabled checkbox. The scan runs on a worker thread with "Scanning <tab>..."
+// in the status bar, and Esc cancels it, as in the original (Q-M18).
+// Authenticode verification then runs on a second worker and refreshes the
+// Publisher column and the Microsoft and Windows filters when it finishes,
+// exactly as the original defers verification off the UI thread. Both hand
+// their results over through common\WorkerPost.h (Q-M17).
 //
 // Everything here is read-only. No menu path deletes, disables or edits a real
 // autorun entry. The Delete command is deliberately inert.
@@ -27,21 +30,25 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 #include <thread>
-#include <atomic>
+#include <unordered_map>
 #include <algorithm>
 #include <shlobj.h>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "AutorunEntry.h"
 #include "Enumerators.h"
 #include "Signature.h"
+#include "Settings.h"
 #include "Dialogs.h"
-#include "Eula.h"
 
 extern CAppModule _Module;
 
 #define WM_APP_VERIFY_DONE (WM_APP + 1)
+#define WM_APP_SCAN_PROGRESS (WM_APP + 2)
+#define WM_APP_SCAN_DONE (WM_APP + 3)
 
 struct ScopedWait
 {
@@ -56,7 +63,9 @@ struct ScopedWait
     }
 };
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"AutorunsClass", IDR_MAINFRAME)
@@ -90,9 +99,12 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     WINDOWPLACEMENT m_placement{};
     bool m_havePlacement = false;
 
-    std::thread m_verify;
-    std::atomic<bool> m_stop{false};
-    std::atomic<unsigned> m_scanGen{0};
+    std::jthread m_scan;
+    std::jthread m_verify;
+    unsigned m_scanGen = 0;    // results from an older scan are dropped
+    bool m_scanning = false;
+    std::wstring m_scanError;  // why a list may be empty, for the status bar (A-M5)
+    std::unordered_map<std::wstring, int> m_iconCache; // image path to icon index, per scan (2B.A-M1)
 
     UINT m_findMsg = 0;
     CFindReplaceDialog* m_findDlg = nullptr;
@@ -101,17 +113,16 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     // Tab 0 is Everything, tabs 1.. map to the categories in enum order.
     static constexpr int kTabCount = 1 + static_cast<int>(ar::Category::Count);
 
-    // Config lives under this registry key, matching the original.
-    static constexpr const wchar_t* kKey = L"Software\\Sysinternals\\Autoruns";
-
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MSG_WM_SIZE(OnSize)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
     MESSAGE_HANDLER(WM_APP_VERIFY_DONE, OnVerifyDone)
+    MESSAGE_HANDLER(WM_APP_SCAN_PROGRESS, OnScanProgress)
+    MESSAGE_HANDLER(WM_APP_SCAN_DONE, OnScanDone)
     MESSAGE_HANDLER(m_findMsg, OnFindMsg)
     NOTIFY_HANDLER(IDC_TABS, TCN_SELCHANGE, OnTabChange)
     NOTIFY_HANDLER(IDC_LIST, NM_CUSTOMDRAW, OnCustomDraw)
@@ -148,17 +159,17 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     int OnCreate(LPCREATESTRUCT);
     void CreateToolbar();
     void BuildColumns();
-    LRESULT OnEraseBkgnd(CDCHandle dc);
 
     // ---- scan and verify ------------------------------------------------
     void Scan();
+    void StopScan();
+    LRESULT OnScanProgress(UINT, WPARAM wParam, LPARAM, BOOL&);
+    LRESULT OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&);
     void StartVerify();
     void StopVerify();
     LRESULT OnVerifyDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&);
 
     // ---- filters --------------------------------------------------------
-    [[nodiscard]] bool IsMicrosoftEntry(const ar::AutorunEntry& e) const;
-    [[nodiscard]] bool IsWindowsEntry(const ar::AutorunEntry& e) const;
     [[nodiscard]] bool EntryVisible(const ar::AutorunEntry& e) const;
 
     // ---- list build -----------------------------------------------------
@@ -195,14 +206,13 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     LRESULT OnFindNext(WORD, WORD, HWND, BOOL&);
     LRESULT OnFindMsg(UINT, WPARAM, LPARAM lParam, BOOL&);
     void DoFind(const std::wstring& needle);
-    void CopyToClipboard(const std::wstring& text);
     void SetStatus(const wchar_t* text);
     void SyncMenu();
 
     // ---- layout ---------------------------------------------------------
     void OnSize(UINT wParam, CSize);
 
-    // ---- config (registry) ----------------------------------------------
+    // ---- config (registry, see Settings.h) ------------------------------
     void LoadConfig();
     void SaveConfig();
     void OnDestroy();

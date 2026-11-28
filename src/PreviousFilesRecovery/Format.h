@@ -1,7 +1,7 @@
 // Format.h -- cell formatting shared by the ListView, the properties view and the
 // exports. Times, sizes and attributes are rendered the way the original renders
 // them (sub_140006D24 for dates, sub_140006BE0 for sizes, sub_140002114 for
-// attributes), so a rebuilt row matches the original byte for byte.
+// attributes). Not yet compared against a populated original export (D-H2).
 #pragma once
 #include <windows.h>
 #include <string>

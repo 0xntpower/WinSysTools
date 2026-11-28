@@ -15,18 +15,32 @@
 #include <string>
 #include <algorithm>
 #include "resource.h"
+#include <memory>
+#include <cwctype>
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "../common/RegKey.h"
+#include "../common/LightToolbarFrame.h"
 #include "MimeType.h"
 #include "Columns.h"
 #include "Export.h"
-#include "RegKey.h"
 #include "Dialogs.h"
 
+// The original keeps its settings under Software\NirSoft\MIMEView. The recreation
+// uses its own key, recorded as a deviation in analysis\MIMEView.md.
 constexpr wchar_t kConfigKey[] = L"Software\\0xntpower\\MIMEView";
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+// The original registers its class with COLOR_BTNFACE + 1 (sub_404ADA) and lets
+// DefWindowProc erase with it, so the empty area of its transparent flat toolbar
+// reads 240,240,240. WTL's frame answers WM_ERASEBKGND without painting, which
+// left that area white, so the frame chains the shared button-face erase (F0c-2).
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
 public:
     DECLARE_FRAME_WND_CLASS(L"MIMEView", IDR_MAIN_MENU)
@@ -41,7 +55,9 @@ public:
     bool m_gridLines = true;
     int  m_startShowCmd = SW_SHOWNORMAL;
     HACCEL m_hAccel = nullptr;
-    CFindReplaceDialog* m_pFind = nullptr;
+    CFindReplaceDialog* m_pFind = nullptr;   // owned by the dialog, which deletes itself
+    UINT m_uFindMsg = ::RegisterWindowMessageW(FINDMSGSTRINGW);
+    std::wstring m_scanError;                // Describe() of the last scan, empty when it succeeded
 
     CMainFrame()
     {
@@ -56,8 +72,10 @@ public:
     }
 
     BEGIN_MSG_MAP(CMainFrame)
+        CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
+        MESSAGE_HANDLER(m_uFindMsg, OnFindMsg)
         NOTIFY_HANDLER(IDC_LISTVIEW, LVN_GETDISPINFO, OnGetDispInfo)
         NOTIFY_HANDLER(IDC_LISTVIEW, LVN_COLUMNCLICK, OnColumnClick)
         NOTIFY_HANDLER(IDC_LISTVIEW, NM_DBLCLK, OnDblClk)
@@ -161,7 +179,9 @@ public:
         HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
         std::wstring keepSel = SelectedType();
 
-        m_items = EnumerateMimeTypes();
+        auto scan = EnumerateMimeTypes();
+        m_scanError = scan.Describe();
+        m_items = std::move(scan.items);
         BuildImages();
         SortItems();
 
@@ -195,8 +215,11 @@ public:
         if (!path.empty() && path.front() == L'"') path.erase(0, 1);
         if (!path.empty() && path.back() == L'"') path.pop_back();
 
-        wchar_t expanded[MAX_PATH];
-        ::ExpandEnvironmentStringsW(path.c_str(), expanded, MAX_PATH);
+        // DefaultIcon is registry text, so a failed or cut expansion is skipped
+        // rather than handing an unterminated buffer to ExtractIconEx.
+        wchar_t expanded[MAX_PATH] = {};
+        const DWORD n = ::ExpandEnvironmentStringsW(path.c_str(), expanded, MAX_PATH);
+        if (n == 0 || n > MAX_PATH) return 0;
 
         HICON hSmall = nullptr;
         if (::ExtractIconExW(expanded, index, nullptr, &hSmall, 1) >= 1 && hSmall)
@@ -252,11 +275,13 @@ public:
     // ---- status ---------------------------------------------------------
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-        else         wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-        ::SetWindowTextW(m_hWndStatusBar, buf);
+        const int count = static_cast<int>(m_items.size());
+        const int sel = m_list.GetSelectedCount();
+        std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                    : rews::FormatW(L"%d item(s)", count);
+        // A failed registry walk shows here (A-M5). The original shows only the count.
+        if (!m_scanError.empty()) text += L", " + m_scanError;
+        ::SetWindowTextW(m_hWndStatusBar, text.c_str());
     }
 
     // ---- selection helpers ---------------------------------------------
@@ -308,8 +333,21 @@ public:
         auto sel = SelectedItems();
         if (sel.empty()) return 0;
         std::wstring text = BuildReport(sel, m_visible, ExportFormat::Tab);
-        CopyToClipboard(text);
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, text));
         return 0;
+    }
+
+    // sub_402840: "Error %d: %s" with the system text, caption "Error", MB_ICONWARNING.
+    void ShowError(DWORD code)
+    {
+        wchar_t* sys = nullptr;
+        const DWORD n = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                             FORMAT_MESSAGE_IGNORE_INSERTS,
+                                         nullptr, code, 0, reinterpret_cast<LPWSTR>(&sys), 0, nullptr);
+        const std::wstring msg = rews::FormatW(L"Error %d: %s", static_cast<int>(code),
+                                               (n != 0 && sys != nullptr) ? sys : L"");
+        if (sys != nullptr) ::LocalFree(sys);
+        MessageBox(msg.c_str(), L"Error", MB_OK | MB_ICONWARNING);
     }
 
     LRESULT OnSave(WORD, WORD, HWND, BOOL&)
@@ -328,7 +366,8 @@ public:
         static const ExportFormat byIndex[] = { ExportFormat::Tab, ExportFormat::Tabular,
             ExportFormat::Text, ExportFormat::HtmlHorizontal, ExportFormat::HtmlVertical };
         ExportFormat fmt = byIndex[std::min<DWORD>(dlg.m_ofn.nFilterIndex ? dlg.m_ofn.nFilterIndex - 1 : 0, 4)];
-        WriteReport(dlg.m_szFileName, sel, m_visible, fmt);
+        // The original reports a failed create or write with its error box (sub_4042B7).
+        if (!WriteReport(dlg.m_szFileName, sel, m_visible, fmt)) ShowError(::GetLastError());
         return 0;
     }
 
@@ -339,12 +378,20 @@ public:
     {
         auto sel = SelectedItems();
         if (sel.empty()) sel = m_items;
-        wchar_t tmp[MAX_PATH], dir[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        ::GetTempFileNameW(dir, L"mrp", 0, tmp);
-        std::wstring html = tmp; html += L".html";
-        WriteReport(html, sel, m_visible, fmt);
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        // Created link-safe in %TEMP% (S-M7) and written through the handle it returns.
+        auto report = rews::CreateTempReport(L"mrp", L".html");
+        if (!report)
+        {
+            ShowError(::GetLastError());
+            return;
+        }
+        if (!WriteReport(report->file.get(), sel, m_visible, fmt))
+        {
+            ShowError(::GetLastError());
+            return;
+        }
+        report->file.reset();
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     LRESULT OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -375,9 +422,51 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
-        m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        // The dialog deletes itself in OnFinalMessage once its window exists, so the
+        // object is released to it only after Create succeeded (B-L12).
+        auto dlg = std::make_unique<CFindReplaceDialog>();
+        if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr) return 0;
+        m_pFind = dlg.release();
         return 0;
+    }
+
+    // The registered commdlg_FindReplace message. FR_DIALOGTERM arrives before the
+    // dialog deletes itself, so the pointer is cleared there and never dangles.
+    LRESULT OnFindMsg(UINT, WPARAM, LPARAM lParam, BOOL&)
+    {
+        const auto* fr = reinterpret_cast<const FINDREPLACEW*>(lParam);
+        if (fr->Flags & FR_DIALOGTERM) { m_pFind = nullptr; return 0; }
+        if (fr->Flags & FR_FINDNEXT) FindText(fr->lpstrFindWhat, (fr->Flags & FR_DOWN) != 0);
+        return 0;
+    }
+
+    // Case-insensitive search of the visible columns from the focused row.
+    void FindText(const std::wstring& what, bool down)
+    {
+        const int n = static_cast<int>(m_items.size());
+        if (what.empty() || n == 0) return;
+        const auto lower = [](std::wstring s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+            return s;
+        };
+        const std::wstring needle = lower(what);
+        const int start = m_list.GetNextItem(-1, LVNI_FOCUSED);
+        for (int step = 1; step <= n; ++step)
+        {
+            const int i = down ? (start + step) % n : ((start - step) % n + n) % n;
+            for (int c : m_visible)
+            {
+                if (lower(m_items[i].column(c)).find(needle) != std::wstring::npos)
+                {
+                    m_list.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                    m_list.SetItemState(i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                    m_list.EnsureVisible(i, FALSE);
+                    UpdateStatus();
+                    return;
+                }
+            }
+        }
+        ::MessageBeep(MB_ICONWARNING);
     }
 
     // ---- enable / disable file dialog (writes EditFlags) ----------------
@@ -401,15 +490,16 @@ public:
     void SetFileDialogFlag(const MimeType& m, bool enable)
     {
         if (m.extension.empty()) return;
-        RegKey ext;
+        rews::RegKey ext;
         if (!ext.open(HKEY_CLASSES_ROOT, m.extension)) return;
-        auto progId = ext.queryString(L"");
+        auto progId = ext.queryString(L"", rews::ExpandSz::Expand);
         if (!progId || progId->empty()) return;
-        RegKey prog;
+        rews::RegKey prog;
         if (!prog.create(HKEY_CLASSES_ROOT, *progId)) return;
-        DWORD flags = prog.queryDword(L"EditFlags").value_or(0);
+        DWORD flags = prog.queryDword(L"EditFlags", rews::DwordFrom::DwordOrBinary).value_or(0);
         if (enable) flags &= ~0x00010000u; else flags |= 0x00010000u;
-        prog.setDword(L"EditFlags", flags);
+        // A denied write leaves the row as it was, which the Refresh that follows shows.
+        static_cast<void>(prog.setDword(L"EditFlags", flags));
     }
 
     // ---- notifications --------------------------------------------------
@@ -434,27 +524,14 @@ public:
         return v;
     }
 
-    void CopyToClipboard(const std::wstring& text)
-    {
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
-    }
-
     // ---- config ---------------------------------------------------------
     void LoadConfig()
     {
-        RegKey k;
+        rews::RegKey k;
         if (!k.open(HKEY_CURRENT_USER, kConfigKey)) return;
-        if (auto v = k.queryDword(L"Sort1")) m_sortCol = std::clamp((int)*v, 0, kColumnCount - 1);
-        if (auto v = k.queryDword(L"ShowGridLines")) m_gridLines = (*v != 0);
+        if (auto v = k.queryDword(L"Sort1", rews::DwordFrom::DwordOrBinary))
+            m_sortCol = std::clamp(static_cast<int>(*v), 0, kColumnCount - 1);
+        if (auto v = k.queryDword(L"ShowGridLines", rews::DwordFrom::DwordOrBinary)) m_gridLines = (*v != 0);
         if (auto wp = k.queryBinary(L"WinPos"); wp && wp->size() >= sizeof(WINDOWPLACEMENT))
         {
             WINDOWPLACEMENT p{};
@@ -467,13 +544,14 @@ public:
 
     void SaveConfig()
     {
-        RegKey k;
+        rews::RegKey k;
         if (!k.create(HKEY_CURRENT_USER, kConfigKey)) return;
-        k.setDword(L"Sort1", (DWORD)m_sortCol);
-        k.setDword(L"ShowGridLines", m_gridLines ? 1 : 0);
+        // Settings are best effort at exit, as in the original: nothing to tell the user.
+        static_cast<void>(k.setDword(L"Sort1", static_cast<DWORD>(m_sortCol)));
+        static_cast<void>(k.setDword(L"ShowGridLines", m_gridLines ? 1 : 0));
         WINDOWPLACEMENT p{ sizeof(p) };
-        GetWindowPlacement(&p);
-        k.setBinary(L"WinPos", &p, sizeof(p));
+        if (GetWindowPlacement(&p))
+            static_cast<void>(k.setBinary(L"WinPos", &p, sizeof(p)));
     }
 
     void OnDestroy()

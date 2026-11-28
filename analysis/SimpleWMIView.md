@@ -76,6 +76,10 @@ mouse is over a column header. The type names are string-table ids 2000 + type
 (for example 2003 is 32-Bit Signed Integer, 2101 is Date Time).
 
 ## Config -- `HKCU\Software\NirSoft\SimpleWMIView` (and optional .cfg INI via /cfg)
+
+> Superseded 2026-11-17. The original keeps no registry store. Its settings live in
+> `SimpleWMIView.cfg` beside the exe, see the Fidelity and HRC pass below. The value
+> names below are still correct.
 Value names and defaults recovered from the settings table `sub_1400020F8`:
 
 | Value | default | Value | default |
@@ -191,9 +195,9 @@ so this was the first time the 24-bit strip rendering was exercised.
     match, which confirms the datetime and array handling.
 - GUI launches, runs the default `Win32_Process` query, shows 45 dynamic columns
   and 860 rows with the status bar `860 item(s)` and the query time, and the
-  toolbar shows its icons rather than a black box. Screenshot at
-  `analysis/SimpleWMIView-gui.png` and the top strip at
-  `analysis/SimpleWMIView-toolbar.png`.
+  toolbar shows its icons rather than a black box. The screenshots taken then were
+  not kept. Measured 2026-11-22 on the hidden desktop with no config: 1920x1023,
+  showCmd 1, toolbar empty area 240,240,240, the same as the original.
 
 ## Fidelity and HRC pass (2026-11-17)
 
@@ -223,7 +227,7 @@ and produces the correct property header (451666 bytes for Win32_Process here).
 
 ## MainFrame split into a unit (2026-11-18)
 
-Behaviour-preserving code motion, following the WinObj pilot (commit 4a3adc0). The
+Behaviour-preserving code motion, following the WinObj split in commit 47e1349. The
 `CMainFrame` window-class method bodies moved out of `MainFrame.h` into a new
 `MainFrame.cpp`. The header now carries only the class shape -- members, the
 `DECLARE_FRAME_WND_CLASS` macro, the message map and the method declarations. No
@@ -253,3 +257,71 @@ handlers and account for the `.cpp` line count).
 - Toolbar empty band reads 240,240,240 at three sample points on the `ToolbarWindow32`
   child, matching the pre-split binary. Confirmed visually with a `PrintWindow` capture
   of the top strip, which shows the light toolbar and the filled options bar.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML credit line. HTML output
+recorded before that commit no longer matches byte for byte. The recreation keeps its
+settings in `SimpleWMIView.cfg` and writes no registry key.
+
+## Elevation
+
+Neither the original nor the recreation needs administrator rights for the local
+`root\CIMV2` classes used in the validation. A class whose provider requires it, and
+`/RunAsAdmin`, behave as in the original. Every run in this note was made from a
+standard, non-elevated user session.
+
+## Fix pass (2026-11-22)
+
+Rows: N-M1, S-M25, S-L3, N-L1, Q-M18, S-M22, N-L2, S-M16, S-L10, B-L2, B-M1, B-M2,
+1B-L1, 1A-L4, S-M7, S-L9, Q-M13, T-H5, T-M9, B-M3, B-L12, D-H1, D-H4, D-M6, D-M11,
+F0a-7.
+
+Ten regress cases compare the original and the rebuild on this machine's WMI data
+(`tests\SimpleWMIViewTests\regress.cases.psd1`): Win32_BIOS, Win32_ComputerSystemProduct,
+Win32_SystemDriver and Win32_Service, every export format. The baseline passed 2 of
+them. After the pass all ten are byte-identical to the original apart from the credit
+URL. What the original does, from those runs and IDA:
+
+- HTML. The old NirSoft template: HTML 3.2 doctype, title and heading "WMI Data", a
+  `bgcolor="E0E0E0"` header row of `<th>` cells, `<td bgcolor=#FFFFFF>` data cells with
+  a non-breaking space for an empty value, `</table><p>` between vertical records. The
+  double quote is escaped as well as `&`, `<` and `>`.
+- XML. `<?xml version="1.0" ?>`, root `wmi_data`, quotes escaped.
+- JSON. One object per row with no indentation, `,` on its own line between objects,
+  the quote and the backslash escaped.
+- Tabular. No header line, every column 51 characters, each cell cut to 50.
+- Sort. One CRT `qsort` over every key, so rows with equal keys land where the
+  quicksort puts them. `Sort.h` runs `qsort_s` on row indices with each key's text
+  computed once per row (N-L2).
+- COM. `CoInitializeEx(nullptr, 0)`, a multithreaded apartment, then
+  `CoInitializeSecurity` at the default authentication level with impersonation, only
+  when the first call returns `S_OK`. The recreation used an apartment thread and
+  called `CoInitializeSecurity` unconditionally (B-L2).
+- Proxy security (`sub_1400170F8`). NTLM at call level for the current user. With an
+  alternate user, a `SEC_WINNT_AUTH_IDENTITY_W` built from `domain\user` and the
+  password, the default service and packet privacy (S-L3). The recreation set the
+  call-level blanket in both cases and ignored the result.
+- Value store (`sub_140002B04`). The column lookup starts at the previous property's
+  position (N-M1, now `columnIndex(name, hint)`), and objects are read in blocks of
+  100 instead of one at a time.
+
+The query now runs on a worker thread in its own multithreaded apartment, each
+`Next` waits at most five seconds, and a new refresh or closing the window stops the
+running query between blocks (Q-M18). The password is copied only into the worker's
+parameters and wiped after the connect, the BSTR copy is zeroed before it is freed,
+and the frame keeps no copy (S-M22). The dead `RegKey.h` is gone, the C4996 and C4100
+sites are fixed and the three opt-out lines removed. The clipboard, temp report,
+flush check and Find dialog use the shared units.
+
+## Deviations (2026-11-22)
+
+- Number text (S-M25). The original prints UINT32 array elements as signed numbers,
+  16-bit array elements and scalar UINT16 values sign-extended, SINT8 values as
+  unsigned bytes, SINT64 values as unsigned, and real values (scalar or in an array)
+  as nothing (IDA `sub_140002B04`, `sub_140002664`). The recreation prints every value
+  with its own sign and width, reals as `%f` at any length.
+- XML control characters (S-L10). Dropped except tab, CR and LF.
+- ANSI save (S-M16). Each value is narrowed before it is escaped.
+- The credit link points at this project (D-H1).
+- The query runs in the background, so the window paints before the rows arrive.

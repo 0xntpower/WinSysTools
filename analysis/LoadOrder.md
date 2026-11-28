@@ -112,8 +112,9 @@ Copyright (C) 1998-2021 Mark Russinovich
 Sysinternals - www.sysinternals.com
 ```
 
-It goes to stdout when stdout is a real console and to stderr otherwise, so a
-redirected stdout stays table-only. `-nobanner` and `/nobanner` suppress it.
+It goes to stdout when stdout is a real console or a pipe and to stderr when it is a
+file or NUL (corrected 2026-11-22, see "Review fix pass"), so a stdout redirected
+to a file stays table-only. `-nobanner` and `/nobanner` suppress it.
 
 The EULA gate stores acceptance in `HKCU\Software\Sysinternals\LoadOrder` as the
 REG_DWORD `EulaAccepted`. `-accepteula` or `/accepteula` sets it and runs headless.
@@ -155,3 +156,51 @@ Ran the original and the Release rebuild with stdout captured, and diffed.
 
 No fields needed normalizing. The driver and service load order is stable on this
 machine between runs, and the rebuild reproduces it exactly.
+
+## Exit codes
+
+| Code | When |
+|------|------|
+| 0 | the table printed |
+| 1 | the EULA flag is unset and `-accepteula` was not given, or an argument cannot be represented in the ANSI code page (2026-11-22) |
+
+Both validation rows below exit 0, as the original does.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows C-M4, S-L20, B-L4, B-M5, A-M3, D-H1, D-M7 and T-M5 of the review, and one
+banner fix found in the baseline.
+
+- **Console rows (C-M4).** Each row is formatted once with `rews::FormatA` and,
+  when stdout is a console, written with one `WriteConsoleW` after an ANSI to UTF-16
+  conversion. Outside the C locale the CRT wrote console output a character at a
+  time. A file or pipe gets the row through `fwrite`, the same bytes `printf` wrote.
+  The console path cannot run under quietrun, which has no console, so it was
+  checked by reading.
+- **Registry reads (S-L20, B-L4).** String values come through `RegGetValueA` with
+  `RRF_RT_REG_SZ`, `RRF_RT_REG_EXPAND_SZ` and `RRF_NOEXPAND`, so a 400-byte value is
+  never read unterminated. A value of another type now reads as absent. Services are
+  enumerated with `RegEnumKeyExA`. `SplitMultiSz` stops at the byte count even when
+  the last string has no terminator.
+- **EULA (A-M3).** The flag through `common\Eula.h`: `HKCU\Software\Sysinternals\LoadOrder`
+  only, any nonzero value, written when `-accepteula` is given. The one-line notice
+  is this recreation's own, as before.
+- **Banner stream (found in the baseline).** Through a pipe the original prints the
+  banner on stdout, through a file or NUL on stderr. The recreation sent it to
+  stderr for a pipe too. Now it follows the original.
+- **Entry (B-M5).** `main` is `AnsiMain`, entered through `wmain`. Deliberate
+  deviation: an argument the ANSI code page cannot hold exactly is refused with one
+  line on stderr and exit 1.
+
+Validation: the table with `-nobanner` is byte-identical to `LoadOrdC64.exe` on this
+machine (52,656 bytes), and so is the banner run after the credit lines, through a
+pipe and through a file. `tests\LoadOrderTests` (Debug, Release, Asan, Analyze x64)
+checks the split on a guard page, a 400-byte unterminated value, an expandable
+value, a value of the wrong type and the tag column. `regress.cases.psd1` holds the
+two runs.

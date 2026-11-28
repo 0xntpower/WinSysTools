@@ -10,6 +10,7 @@
 #include <icmpapi.h>
 
 #include "../common/PsTools.h"
+#include "../common/UniqueHandle.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -268,6 +269,21 @@ namespace psping
         }
         return iter >= options.count + options.warmup;
     }
+
+    // A socket, closed with closesocket (B-L3).
+    struct SocketTraits
+    {
+        using Handle = SOCKET;
+        [[nodiscard]] static Handle Empty() noexcept
+        {
+            return INVALID_SOCKET;
+        }
+        static void Close(Handle h) noexcept
+        {
+            ::closesocket(h);
+        }
+    };
+    using UniqueSocket = rews::UniqueResource<SocketTraits>;
 
     struct WsaScope
     {

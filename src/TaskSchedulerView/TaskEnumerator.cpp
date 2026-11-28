@@ -7,7 +7,7 @@
 // names from the account SIDs, and the file columns from the task file under
 // %windir%\System32\Tasks.
 #include "TaskEnumerator.h"
-#include "RegKey.h"
+#include "../common/RegKey.h"
 #include <atlbase.h>
 #include <taskschd.h>
 #include <sddl.h>
@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <unordered_map>
 
 #pragma comment(lib, "taskschd.lib")
 
@@ -91,26 +92,45 @@ namespace
         return fmtSystemTime(st);
     }
 
-    // Resolve a SID string or plain account string to a display name.
-    // When toFull is false only the account name is used (Running User Account),
-    // when true the "domain\\name" form is used (Task Owner).
-    std::wstring sidString(const std::wstring& value, bool toFull)
+    // Lookups shared by every task of one scan (N-M4): the running-instance count
+    // of each task path from one GetRunningTasks call, and account names by SID,
+    // so LookupAccountSid runs once per account instead of twice per task.
+    struct ScanContext
     {
-        if (value.empty()) return {};
-        PSID sid = nullptr;
-        if (!ConvertStringSidToSidW(value.c_str(), &sid))
-            return value;  // already a plain account name
-        std::wstring result = value;
+        std::unordered_map<std::wstring, LONG> running;
+        std::unordered_map<std::wstring, std::wstring> names;   // key: F or S, then the SID string
+    };
+
+    // The display name of an account SID. When toFull is false only the account
+    // name is used (Running User Account), when true the "domain\\name" form is
+    // used (Task Owner). Empty when the SID has no name.
+    std::wstring accountName(PSID sid, const std::wstring& sidText, bool toFull, ScanContext& ctx)
+    {
+        const std::wstring key = (toFull ? L"F" : L"S") + sidText;
+        if (auto it = ctx.names.find(key); it != ctx.names.end()) return it->second;
+        std::wstring result;
         wchar_t name[256]{}, dom[256]{};
         DWORD cn = 256, cd = 256;
         SID_NAME_USE use{};
         if (LookupAccountSidW(nullptr, sid, name, &cn, dom, &cd, &use))
             result = toFull && dom[0] ? (std::wstring(dom) + L"\\" + name) : std::wstring(name);
-        LocalFree(sid);
+        ctx.names.emplace(key, result);
         return result;
     }
 
-    std::wstring ownerOfFile(const std::wstring& path)
+    // Resolve a SID string or plain account string to a display name.
+    std::wstring sidString(const std::wstring& value, bool toFull, ScanContext& ctx)
+    {
+        if (value.empty()) return {};
+        PSID sid = nullptr;
+        if (!ConvertStringSidToSidW(value.c_str(), &sid))
+            return value;  // already a plain account name
+        std::wstring result = accountName(sid, value, toFull, ctx);
+        LocalFree(sid);
+        return result.empty() ? value : result;
+    }
+
+    std::wstring ownerOfFile(const std::wstring& path, ScanContext& ctx)
     {
         PSID owner = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;
@@ -118,13 +138,30 @@ namespace
                                   &owner, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS)
             return {};
         std::wstring result;
-        wchar_t name[256]{}, dom[256]{};
-        DWORD cn = 256, cd = 256;
-        SID_NAME_USE use{};
-        if (owner && LookupAccountSidW(nullptr, owner, name, &cn, dom, &cd, &use))
-            result = dom[0] ? (std::wstring(dom) + L"\\" + name) : std::wstring(name);
+        LPWSTR text = nullptr;
+        if (owner && ConvertSidToStringSidW(owner, &text))
+        {
+            result = accountName(owner, text, true, ctx);
+            LocalFree(text);
+        }
         if (sd) LocalFree(sd);
         return result;
+    }
+
+    // Running instances per task path, from the service's one list of running tasks.
+    void collectRunning(ITaskService* svc, ScanContext& ctx)
+    {
+        CComPtr<IRunningTaskCollection> coll;
+        if (FAILED(svc->GetRunningTasks(TASK_ENUM_HIDDEN, &coll)) || !coll) return;
+        LONG n = 0;
+        if (FAILED(coll->get_Count(&n))) return;
+        for (LONG i = 1; i <= n; ++i)
+        {
+            CComPtr<IRunningTask> t;
+            if (FAILED(coll->get_Item(idx(i), &t)) || !t) continue;
+            CComBSTR p;
+            if (SUCCEEDED(t->get_Path(&p))) ++ctx.running[bstr(p)];
+        }
     }
 
     const wchar_t* triggerName(int type)
@@ -214,15 +251,15 @@ namespace
     void resolveComHandler(const std::wstring& clsid, std::wstring& filename, std::wstring& description)
     {
         if (clsid.empty()) return;
-        RegKey k;
+        rews::RegKey k;
         if (k.open(HKEY_CLASSES_ROOT, L"CLSID\\" + clsid))
         {
-            if (auto d = k.queryString(L"")) description = *d;
+            if (auto d = k.queryString(L"", rews::ExpandSz::Expand)) description = *d;
         }
-        RegKey srv;
+        rews::RegKey srv;
         if (srv.open(HKEY_CLASSES_ROOT, L"CLSID\\" + clsid + L"\\InprocServer32"))
         {
-            if (auto f = srv.queryString(L""))
+            if (auto f = srv.queryString(L"", rews::ExpandSz::Expand))
             {
                 filename = *f;
                 if (!filename.empty() && filename.find(L'\\') == std::wstring::npos)
@@ -244,6 +281,9 @@ namespace
 
     void readFileTimes(const std::wstring& file, bool /*gmt*/, TaskRecord& r)
     {
+        // The original fills Task Filename only when the task file exists, and
+        // the two times only when the folder can also be listed.
+        if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) r.cells[36] = file;
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW(file.c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return;
@@ -255,7 +295,7 @@ namespace
     }
 
     void buildRecord(IRegisteredTask* rt, const std::wstring& folderPath,
-                     const DisplayOptions& opt, TaskRecord& r)
+                     const DisplayOptions& opt, TaskRecord& r, ScanContext& ctx)
     {
         CComBSTR b;
         if (SUCCEEDED(rt->get_Name(&b))) r.cells[0] = bstr(b);
@@ -267,9 +307,10 @@ namespace
         r.cells[1] = stateName(state);
 
         DATE date = 0;
-        if (SUCCEEDED(rt->get_LastRunTime(&date))) r.cells[4] = fmtDate(date, opt.showTimeInGmt, r.lastRunKey);
+        if (SUCCEEDED(rt->get_LastRunTime(&date))) r.lastRunDate = date;
         date = 0;
-        if (SUCCEEDED(rt->get_NextRunTime(&date))) r.cells[5] = fmtDate(date, opt.showTimeInGmt, r.nextRunKey);
+        if (SUCCEEDED(rt->get_NextRunTime(&date))) r.nextRunDate = date;
+        RenderRunDates(r, opt.showTimeInGmt);
 
         LONG v = 0;
         if (SUCCEEDED(rt->get_LastTaskResult(&v))) { r.lastResult = static_cast<unsigned int>(v); r.cells[3] = std::to_wstring(r.lastResult); }
@@ -277,15 +318,13 @@ namespace
         if (SUCCEEDED(rt->get_NumberOfMissedRuns(&v))) { r.missedRuns = v; r.cells[6] = std::to_wstring(v); }
 
         LONG running = 0;
-        CComPtr<IRunningTaskCollection> runColl;
-        if (SUCCEEDED(rt->GetInstances(0, &runColl)) && runColl) runColl->get_Count(&running);
+        if (auto it = ctx.running.find(r.taskPath); it != ctx.running.end()) running = it->second;
         r.runningInstances = running;
         r.cells[26] = std::to_wstring(running);
 
         // Task Filename and the file timestamps.
         std::wstring file = taskFilePath(folderPath == L"\\" ? (L"\\" + r.cells[0]) : (folderPath + L"\\" + r.cells[0]));
-        r.cells[36] = file;
-        r.cells[24] = ownerOfFile(file);              // Task Owner
+        r.cells[24] = ownerOfFile(file, ctx);         // Task Owner
         readFileTimes(file, opt.showTimeInGmt, r);
 
         CComPtr<ITaskDefinition> def;
@@ -323,7 +362,7 @@ namespace
             std::wstring account;
             if (SUCCEEDED(pr->get_UserId(&b))) account = bstr(b);
             if (account.empty()) { b.Empty(); if (SUCCEEDED(pr->get_GroupId(&b))) account = bstr(b); }
-            r.cells[27] = sidString(account, false);
+            r.cells[27] = sidString(account, false, ctx);
             TASK_RUNLEVEL_TYPE level = TASK_RUNLEVEL_LUA;
             if (SUCCEEDED(pr->get_RunLevel(&level))) r.cells[28] = (level == TASK_RUNLEVEL_HIGHEST) ? L"Yes" : L"No";
         }
@@ -348,17 +387,17 @@ namespace
                 case TASK_TRIGGER_BOOT:  onBoot = L"Yes"; break;
                 case TASK_TRIGGER_LOGON: onLogon = L"Yes"; break;
                 case TASK_TRIGGER_EVENT:
-                    if (CComQIPtr<IEventTrigger> ev = tr)
+                    if (CComQIPtr<IEventTrigger> ev{tr.p}; ev)
                     { CComBSTR s; if (SUCCEEDED(ev->get_Subscription(&s))) onEvent = eventQuery(bstr(s)); }
                     break;
                 case TASK_TRIGGER_DAILY:
                     if (daily == L"No")
-                        if (CComQIPtr<IDailyTrigger> d = tr)
+                        if (CComQIPtr<IDailyTrigger> d{tr.p}; d)
                         { short n = 1; d->get_DaysInterval(&n); daily = L"Every " + std::to_wstring(n) + L" day(s)"; }
                     break;
                 case TASK_TRIGGER_WEEKLY:
                     if (weekly == L"No")
-                        if (CComQIPtr<IWeeklyTrigger> w = tr)
+                        if (CComQIPtr<IWeeklyTrigger> w{tr.p}; w)
                         {
                             short wi = 1, dw = 0; w->get_WeeksInterval(&wi); w->get_DaysOfWeek(&dw);
                             weekly = L"Every " + std::to_wstring(wi) + L" week(s) - On " + weekDays(dw);
@@ -385,7 +424,7 @@ namespace
         // Actions: the type list plus the exec / COM handler columns.
         CComPtr<IActionCollection> acts;
         std::vector<std::wstring> actNames;
-        bool haveExec = false, haveCom = false;
+        bool haveCom = false;
         if (SUCCEEDED(def->get_Actions(&acts)) && acts)
         {
             LONG ac = 0; acts->get_Count(&ac);
@@ -398,11 +437,12 @@ namespace
                 std::wstring an = actionName(type);  // distinct action types only
                 if (std::find(actNames.begin(), actNames.end(), an) == actNames.end())
                     actNames.push_back(an);
-                if (type == TASK_ACTION_EXEC && !haveExec)
+                // Every Run EXE action overwrites the executable columns, so the
+                // last one shows, as in the original (MareBackup has two).
+                if (type == TASK_ACTION_EXEC)
                 {
-                    if (CComQIPtr<IExecAction> ex = a)
+                    if (CComQIPtr<IExecAction> ex{a.p}; ex)
                     {
-                        haveExec = true;
                         CComBSTR s;
                         if (SUCCEEDED(ex->get_Path(&s)))             r.cells[8]  = expandEnv(bstr(s));
                         s.Empty(); if (SUCCEEDED(ex->get_Arguments(&s)))        r.cells[9]  = bstr(s);
@@ -411,7 +451,7 @@ namespace
                 }
                 else if (type == TASK_ACTION_COM_HANDLER && !haveCom)
                 {
-                    if (CComQIPtr<IComHandlerAction> co = a)
+                    if (CComQIPtr<IComHandlerAction> co{a.p}; co)
                     {
                         haveCom = true;
                         CComBSTR s;
@@ -426,7 +466,7 @@ namespace
         r.cells[21] = join(actNames, L", ");
     }
 
-    void walkFolder(ITaskFolder* folder, const DisplayOptions& opt, std::vector<TaskRecord>& out)
+    void walkFolder(ITaskFolder* folder, const DisplayOptions& opt, std::vector<TaskRecord>& out, ScanContext& ctx)
     {
         CComBSTR pathB;
         std::wstring folderPath = L"\\";
@@ -442,7 +482,7 @@ namespace
                 if (SUCCEEDED(tasks->get_Item(idx(i), &rt)) && rt)
                 {
                     TaskRecord r;
-                    buildRecord(rt, folderPath, opt, r);
+                    buildRecord(rt, folderPath, opt, r, ctx);
                     out.push_back(std::move(r));
                 }
             }
@@ -456,7 +496,7 @@ namespace
             {
                 CComPtr<ITaskFolder> sub;
                 if (SUCCEEDED(subs->get_Item(idx(i), &sub)) && sub)
-                    walkFolder(sub, opt, out);
+                    walkFolder(sub, opt, out, ctx);
             }
         }
     }
@@ -484,9 +524,17 @@ std::vector<TaskRecord> EnumerateTasks(const DisplayOptions& opt,
     hr = svc->GetFolder(CComBSTR(L"\\"), &root);
     if (FAILED(hr) || !root) { setHr(hr); return items; }
 
-    walkFolder(root, opt, items);
+    ScanContext ctx;
+    collectRunning(svc, ctx);
+    walkFolder(root, opt, items, ctx);
     setHr(S_OK);
     return items;
+}
+
+void RenderRunDates(TaskRecord& r, bool gmt)
+{
+    r.cells[4] = fmtDate(r.lastRunDate, gmt, r.lastRunKey);
+    r.cells[5] = fmtDate(r.nextRunDate, gmt, r.nextRunKey);
 }
 
 std::wstring TaskOperation(TaskOp op, const std::wstring& taskPath,

@@ -1,9 +1,11 @@
 // smsniff.cpp -- entry point, command-line handling and GUI bootstrap for the SmartSniff
-// recreation (a source-accurate packet sniffer, x64, requireAdministrator). The GUI mirrors the
-// original window (upper conversation list over a lower packet view). The headless modes
-// reproduce the /stext|/stab|/stabular|/shtml|/sverhtml|/sxml export, plus /savelangfile,
-// /deleteregkey, /nocapdriver, /noloadsettings and /LoadConfig. A /selftest mode runs the
-// packet-parser self-check against known vectors.
+// recreation (x64, requireAdministrator). It recreates the viewer, the packet parser and
+// the export formats over packets loaded from an .ssp file. It performs no live capture.
+// The GUI mirrors the original window (upper conversation list over a lower packet view).
+// The headless modes reproduce the /stext|/stab|/stabular|/shtml|/sverhtml|/sxml export.
+// The other switches parsed here are /nocapdriver, /noloadsettings, /deleteregkey and
+// /savelangfile. The original's /LoadConfig and /StartCapture are not implemented. A
+// /selftest mode runs the packet-parser self-check against known vectors.
 //
 // SECURITY: this build performs no live capture. The working data path is loading packets
 // from an .ssp file. See PcapLoader.h and analysis/smsniff.md.
@@ -152,7 +154,8 @@ namespace
         {
             return conns[row].column(col, d);
         };
-        WriteReport(file, r, fmt);
+        // The exit code stays 0 either way, as this path always returned.
+        static_cast<void>(WriteReport(file, r, fmt));
         return true;
     }
 

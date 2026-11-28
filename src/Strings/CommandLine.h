@@ -4,6 +4,8 @@
 
 #include "StringsUtil.h"
 
+#include "../common/Eula.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -34,47 +36,21 @@ namespace strings
         return false;
     }
 
-    // Confirm EULA acceptance. -accepteula or a prior run both let the tool run
-    // unattended and write HKCU\Software\Sysinternals\Strings\EulaAccepted. A
-    // first run with neither prints the accept notice and stops.
+    // Confirm EULA acceptance through the shared gate (A-M3). -accepteula or a prior
+    // run both let the tool run unattended and write
+    // HKCU\Software\Sysinternals\Strings\EulaAccepted. Only that key is read and only
+    // a nonzero REG_DWORD counts. A first run with neither prints the accept notice
+    // on stderr and stops.
     [[nodiscard]] inline bool EnsureEula(bool acceptedOnCommandLine)
     {
-        bool accepted = acceptedOnCommandLine;
-
-        if (!accepted)
-        {
-            HKEY key = nullptr;
-            if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Sysinternals\\Strings", 0, KEY_READ, &key) == ERROR_SUCCESS)
-            {
-                DWORD value = 0;
-                DWORD size = sizeof(value);
-                DWORD type = 0;
-                if (RegQueryValueExA(key, "EulaAccepted", nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size) ==
-                        ERROR_SUCCESS &&
-                    type == REG_DWORD && value != 0)
-                {
-                    accepted = true;
-                }
-                RegCloseKey(key);
-            }
-        }
-
-        if (!accepted)
-        {
-            std::fprintf(stderr, "Strings License Agreement\n");
-            std::fprintf(stderr, "This is the first run of this program. You must accept EULA to continue.\n");
-            std::fprintf(stderr, "Use -accepteula to accept EULA.\n\n");
-            return false;
-        }
-
-        HKEY key = nullptr;
-        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Sysinternals\\Strings", 0, nullptr, 0, KEY_WRITE, nullptr,
-                            &key, nullptr) == ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            RegSetValueExA(key, "EulaAccepted", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            RegCloseKey(key);
-        }
-        return true;
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\Strings";
+        d.title = L"Strings";
+        d.checks = rews::eula::Checks::AppOnly;
+        d.view = 0;
+        d.requireDword = true;
+        d.record = rews::eula::Record::Always;
+        d.prompt = rews::eula::Prompt::ConsoleNotice;
+        return rews::eula::EnsureAccepted(d, nullptr, acceptedOnCommandLine);
     }
 } // namespace strings

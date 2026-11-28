@@ -111,15 +111,18 @@ resources, since they are Sysinternals binaries that must not be redistributed.
 
 `src/DebugView/` holds the project. Key files:
 
-- `Capture.h` reproduces the DBWIN monitor protocol on a reader thread and posts
-  each line to the window through `WM_DBG_LINE`.
+- `Capture.h` reproduces the DBWIN monitor protocol on a reader thread and hands
+  the lines to the window in batches, one `WM_DBG_LINE` wake-up per batch.
+- `LineStore.h` keeps the captured lines and the filtered view, trimmed to the
+  history depth.
 - `DbgRow.h` holds one captured line (sequence, FILETIME, performance counter,
   pid, message).
 - `Columns.h` defines the four columns `#`, `Time`, `PID`, `Debug Print`.
 - `MainFrame.h` is the WTL frame, with the toolbar, the owner-data list, the
   filter view, custom-draw highlight, and every menu handler.
-- `Config.h` loads and saves options under `HKCU\Software\Sysinternals\DbgView`.
-- `Eula.h` is the license gate under `HKCU\Software\Sysinternals\DebugView`.
+- `Config.h` loads and saves options under `HKCU\Software\Sysinternals\DbgView`,
+  through the shared `common\RegKey.h`.
+- The license gate is `common\Eula.h`, under `HKCU\Software\Sysinternals\DebugView`.
 - `Filter.h` matches the include, exclude and highlight sets.
 - `Dialogs.h` has the About, Filter and History Depth dialogs.
 - `Export.h` writes the Save report and the Copy string.
@@ -253,3 +256,78 @@ TBPIXEL x=460 y=12: 240,240,240
 The toolbar reads 240,240,240, so the three-edit dark-toolbar fix survives the
 split. Capture, columns, geometry and the toolbar fix are all unchanged by the
 refactor.
+
+## Review fix pass (2026-11-22)
+
+Rows from `.full-review\fix-index.md`, group G2, checked against `Dbgview64.exe` 4.90 in
+IDA where behaviour was in question.
+
+- **Elevation (D-H4).** DebugView runs asInvoker, like the original, whose manifest
+  requests no level. Win32 capture of the user's own session needs no elevation.
+  Global (session 0) capture and kernel capture need administrator rights in the
+  original and are out of scope here.
+- **Flood handling (2B.D-H1, Q-M17).** The reader no longer allocates and posts one
+  message per line. It queues lines in `common\WorkerPost.h` `PostBatch` and posts one
+  wake-up per batch, and the window adds the whole batch at once. The status bar is
+  refreshed from a 100 ms timer instead of after every line. Before, a flood
+  overflowed the window's 10,000-message queue and lines were lost: 20,000 sequenced
+  lines gave 10,146 rows, 200,000 with depth 100,000 gave 11,604. After, 1,000,000 lines
+  give 1,000,000 rows, and with depth 100,000 exactly the last 100,000 (900000 to
+  999999), with the frame answering `WM_NULL` within 47 ms throughout.
+- **History store (2B.D-H2).** `LineStore.h` keeps the rows in a deque with absolute
+  sequence numbers and the view as a deque of those numbers, so trimming to the depth
+  pops both fronts and never refilters. Before, every line past the depth erased the
+  front of a vector and refiltered every row.
+- **Filter (2B.D-M1).** The include, exclude and highlight fields are parsed into
+  lower-cased pieces once per change, and each line is lower-cased into one reused
+  buffer. The matching result is unchanged (checked against the old matcher on 20,000
+  random pattern and line pairs).
+- **Find (2B.D-L1).** Case-insensitive search runs over the stored text without copying
+  each line.
+- **Save (2B.D-M2).** Save streams rows through the shared UTF-8 writer and reports a
+  failed write in a message box, where it reported success whatever happened. The
+  bytes of a successful save are unchanged (checked against the old writer).
+- **History warning (2B.D-L2).** History stays unbounded by default, as in the
+  original. Past 1 GB of kept text the status bar adds `, history over 1 GB`. The
+  original instead stops collecting when system memory use passes 90%, which is not
+  reproduced.
+- **Capture teardown (S-L26, B-L8).** The reader is a `std::jthread`. The stop event is
+  first in the wait array, so a steady writer cannot starve it, and stop waits for the
+  reader however long that takes, so the buffer is never unmapped under it.
+- **Existing DBWIN objects (S-L6), disputed.** The finding asked to refuse to start when
+  `DBWinMutex` already exists, "as the original reports". The original does not:
+  `sub_140005710` calls `OpenMutexA` first and adopts an existing mutex, and never
+  checks `ERROR_ALREADY_EXISTS` on the buffer or the events. A pre-created buffer also
+  gives an attacker nothing new, since the section's DACL already lets any process in
+  the session write a record with any pid (now stated in `Capture.h`, D-M14). Kept as
+  the original.
+- **Shared units.** EULA gate through `common\Eula.h` (A-M3) with the tool's existing
+  checks (only `HKCU\Software\Sysinternals\DebugView`, only a `REG_DWORD`, the flag
+  written when new). The original's gate `sub_140001EC0` also reads HKLM and HKCU
+  `Software\Sysinternals` (`sub_140001780`) and writes on every accept, but its caller
+  passes the app name through a function with no direct caller, so which key name it
+  uses was not settled and the checks were left as they were. Settings through the
+  shared `RegKey` (A-H1), copy through `common\Clipboard.h` (1A-L4), the toolbar erase
+  through `LightToolbarFrame` (A-H1), the status text through `FormatW` (B-M3, the text
+  never comes near the old 1,024-character cap). The Find dialog is freed when it fails
+  to open (B-L12).
+- **Build (B-M1, F0a-7).** The History dialog's up-down control is direct-initialised,
+  and the project now builds in conformance mode with no `RewsPermissive` line left.
+- **Win32 build (new, G2-N3).** The Win32 configurations embedded the x64 manifest,
+  whose `processorArchitecture="amd64"` made the 32-bit binary fail to start with
+  0xC000007B. They now embed `DebugView.Win32.manifest`, the same manifest with `x86`.
+  The x64 manifest is unchanged.
+- **CSV formula prefix (S-L9).** Not added, by the lead decision against new options.
+
+Validation: `tests\DebugViewTests` (41 checks in Debug and Release for Win32 and x64 and
+in Asan, plus the Analyze build), `tests\DebugViewTests\perf\flood.ps1` (one million
+lines through the real capture, none missing with or without depth 100,000, worst
+`WM_NULL` 16 ms), `tests\DebugViewTests\ui.cases.psd1` (500 x 300 and toolbar
+240,240,240 for x64 and Win32). The GUI flood numbers above came from a probe that
+drove the real frame on the hidden desktop with its Include filter seeded in the
+registry and taken out again afterwards.
+
+### Deliberate deviation (2026-11-22)
+
+- A failed Save shows `Could not save <path> (error <n>).` where nothing was shown.
+- Past 1 GB of history the first status bar part ends with `, history over 1 GB`.

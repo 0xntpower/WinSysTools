@@ -4,44 +4,32 @@
 
 #include "ProcDumpCommon.h"
 
+#include "../common/Eula.h"
+
 namespace procdump
 {
-    // EULA gate. HKCU\Software\Sysinternals\ProcDump\EulaAccepted mirrors the
-    // standalone Sysinternals pattern, and the suite-wide flag is also honoured.
-    [[nodiscard]] inline bool EulaFlagSet(HKEY root, const wchar_t* sub)
+    // EULA gate through the shared descriptor (A-M3). The suite-wide flags under
+    // HKLM and HKCU\Software\Sysinternals, then HKCU\Software\Sysinternals\ProcDump,
+    // the 64-bit view, any nonzero value, written on every accepted run. The notice
+    // keeps ProcDump's own leading blank line, so the prompt stays here.
+    [[nodiscard]] inline rews::eula::Descriptor EulaDescriptor()
     {
-        HKEY key = nullptr;
-        if (RegOpenKeyExW(root, sub, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
-        {
-            return false;
-        }
-        DWORD data = 0;
-        DWORD cb = sizeof(data);
-        const LSTATUS st =
-            RegQueryValueExW(key, L"EulaAccepted", nullptr, nullptr, reinterpret_cast<LPBYTE>(&data), &cb);
-        RegCloseKey(key);
-        return st == ERROR_SUCCESS && data != 0;
-    }
-
-    inline void WriteEulaAccepted()
-    {
-        HKEY key = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Sysinternals\\ProcDump", 0, nullptr, 0, KEY_SET_VALUE,
-                            nullptr, &key, nullptr) == ERROR_SUCCESS)
-        {
-            const DWORD one = 1;
-            RegSetValueExW(key, L"EulaAccepted", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
-            RegCloseKey(key);
-        }
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\ProcDump";
+        d.title = L"ProcDump";
+        d.checks = rews::eula::Checks::SuiteAndApp;
+        d.view = KEY_WOW64_64KEY;
+        d.requireDword = false;
+        d.record = rews::eula::Record::Always;
+        return d;
     }
 
     [[nodiscard]] inline bool EnsureEula(bool acceptFlag)
     {
-        if (acceptFlag || EulaFlagSet(HKEY_LOCAL_MACHINE, L"Software\\Sysinternals") ||
-            EulaFlagSet(HKEY_CURRENT_USER, L"Software\\Sysinternals") ||
-            EulaFlagSet(HKEY_CURRENT_USER, L"Software\\Sysinternals\\ProcDump"))
+        const rews::eula::Descriptor d = EulaDescriptor();
+        if (acceptFlag || rews::eula::IsAccepted(d))
         {
-            WriteEulaAccepted();
+            static_cast<void>(rews::eula::RecordAccepted(d)); // the run goes ahead even if the write fails, as before
             return true;
         }
         std::fputs("\nProcDump License Agreement\n", stderr);
@@ -100,16 +88,6 @@ namespace procdump
                     }
                     cfg.customMask = static_cast<DWORD>(std::wcstoul(argv[++i], nullptr, 16));
                     cfg.type = DumpType::Custom;
-                    cfg.typeChosen = true;
-                }
-                else if (ArgEquals(a, L"-md"))
-                {
-                    if (i + 1 >= argc)
-                    {
-                        return false;
-                    }
-                    cfg.callbackDll = argv[++i];
-                    cfg.type = DumpType::Callback;
                     cfg.typeChosen = true;
                 }
                 else if (ArgEquals(a, L"-n"))

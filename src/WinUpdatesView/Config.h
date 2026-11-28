@@ -15,6 +15,8 @@
 #include <string>
 #include <cstdlib>
 
+// The original writes a blob as hex bytes separated by single spaces with none
+// at the end, so the blobs go through cfgini::BlobEnd::NoTrailingSpace.
 struct Config
 {
     bool showTimeInGmt = false;
@@ -106,7 +108,7 @@ struct Config
         saveColumns(p);
         if (havePlacement)
         {
-            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement));
+            cfgini::PutBlob(p, L"WinPos", &placement, sizeof(placement), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 
@@ -153,7 +155,7 @@ private:
         }
         if (!blob.empty())
         {
-            cfgini::PutBlob(p, L"Columns", blob.data(), blob.size());
+            cfgini::PutBlob(p, L"Columns", blob.data(), blob.size(), cfgini::BlobEnd::NoTrailingSpace);
         }
     }
 };

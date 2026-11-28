@@ -6,15 +6,16 @@
 // identity, and hidden password prompt come from ../common/PsTools.h, reused
 // read-only.
 
+#include "../common/AnsiArgs.h"
 #include "CommandLine.h"
 #include "KillProcess.h"
 #include "Usage.h"
 
 namespace
 {
-    // Version-resource fields of pskill64.exe v1.17, used for the banner and the
-    // EULA registry key. The original reads these from its own version resource
-    // at run time. Here they are fixed, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsKill",
         "1.17",
@@ -29,7 +30,9 @@ namespace
     constexpr char kApp[] = "PsKill";
 } // namespace
 
-int main(int argc, char** argv)
+// The tool body keeps the original's ANSI argv. wmain narrows it without best
+// fit and refuses an argument the code page cannot hold (B-M5).
+static int AnsiMain(int argc, char** argv)
 {
     using namespace pskill;
 
@@ -44,6 +47,7 @@ int main(int argc, char** argv)
     }
 
     Options o;
+    const rews::WipeOnExit<std::string> wipePassword{o.password};
     if (!ParseCommandLine(argc, argv, o))
     {
         PrintUsage();
@@ -135,4 +139,9 @@ int main(int argc, char** argv)
     }
     pstools::PrintSystemError(err);
     return -1;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

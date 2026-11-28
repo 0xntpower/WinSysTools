@@ -1,11 +1,13 @@
 // MainFrame.cpp -- the Process Explorer main window method bodies.
 //
-// Split out of MainFrame.h so the header carries only the class shape. The
-// bodies are unchanged: the process-tree refresh and flatten, the new and dead
+// Split out of MainFrame.h so the header carries only the class shape: the
+// process-tree refresh and flatten into the owner-data list, the new and dead
 // flash bookkeeping, the custom-draw row colouring, the DLL and handle lower
-// pane, the draggable splitter, the save and command handlers, the registry
-// config load and save, and the toolbar-light fix (PinToolbarLight after the
-// toolbar is made, OnEraseBkgnd filling the frame with button-face).
+// pane (rebuilt when the selection changes or on F5, never per tick), the
+// draggable splitter, the save and command handlers, and the settings load and
+// save through Settings.h. The toolbar-light fix is PinToolbarLight after the
+// toolbar is made plus the LightToolbarFrame mixin that fills the frame with
+// button-face.
 #include "MainFrame.h"
 
 #include "ProcessData.h"
@@ -14,6 +16,9 @@
 #include "Handles.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "../common/FileOut.h"
+#include "../common/ScanResult.h"
+#include "../common/UniqueHandle.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -32,11 +37,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
 }
 
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
-}
-
 // ---- creation -----------------------------------------------------------
 int CMainFrame::OnCreate(LPCREATESTRUCT)
 {
@@ -46,8 +46,10 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     CreateToolbar();
     CreateSimpleStatusBar();
 
+    // Owner data: the rows are served from m_rows, so a tick repaints only what changed (P-M1).
     m_tree.Create(m_hWnd, rcDefault, nullptr,
-                  WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, IDC_PROCTREE);
+                  WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0,
+                  IDC_PROCTREE);
     m_tree.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
     BuildTreeColumns();
 
@@ -79,7 +81,8 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
         pLoop->AddMessageFilter(this);
     }
 
-    Refresh();
+    // The first refresh resolves every process, so it is posted and the frame paints first (P-L4).
+    PostMessage(WM_TIMER, kRefreshTimer);
     SyncMenu();
 
     if (!m_paused)
@@ -260,31 +263,29 @@ void CMainFrame::Refresh()
     const uint64_t flashTicks = m_highlightMs * 10000ULL;
 
     std::unordered_set<DWORD> livePids;
+    livePids.reserve(live.size());
     for (const pe::ProcRow& r : live)
     {
         livePids.insert(r.pid);
     }
 
-    // New-process flash and exited-process retention.
+    // New-process flash and exited-process retention. m_liveIndex still points
+    // into last tick's m_rows here.
     for (const pe::ProcRow& r : live)
     {
-        if (!m_prevPids.empty() && m_prevPids.count(r.pid) == 0)
+        if (!m_liveIndex.empty() && m_liveIndex.count(r.pid) == 0)
         {
             m_newFlash[r.pid] = now + flashTicks;
         }
     }
-    for (DWORD pid : m_prevPids)
+    for (const auto& [pid, index] : m_liveIndex)
     {
         if (livePids.count(pid) == 0)
         {
-            auto it = m_prevByPid.find(pid);
-            if (it != m_prevByPid.end())
-            {
-                pe::ProcRow dead = it->second;
-                dead.isDead = true;
-                dead.flashUntil = now + flashTicks;
-                m_deadRows.push_back(std::move(dead));
-            }
+            pe::ProcRow dead = m_rows[index];
+            dead.isDead = true;
+            dead.flashUntil = now + flashTicks;
+            m_deadRows.push_back(std::move(dead));
         }
     }
     m_deadRows.erase(std::remove_if(m_deadRows.begin(), m_deadRows.end(),
@@ -304,43 +305,55 @@ void CMainFrame::Refresh()
         r.isNew = m_newFlash.count(r.pid) != 0;
     }
 
+    // Remember selection and scroll by pid.
+    const int count = static_cast<int>(m_rows.size());
+    const int oldSel = m_tree.GetNextItem(-1, LVNI_SELECTED);
+    const DWORD selPid = (oldSel >= 0 && oldSel < count) ? m_rows[oldSel].pid : 0;
+    const int oldTop = m_tree.GetTopIndex();
+    const DWORD topPid = (oldTop >= 0 && oldTop < count) ? m_rows[oldTop].pid : 0;
+
+    // Last tick's rows, kept only to repaint the rows that changed.
+    const std::vector<pe::ProcRow> oldRows = std::move(m_rows);
+    const std::vector<int> oldDepth = std::move(m_depth);
     FlattenTree(live);
 
-    // Remember selection and scroll by pid.
-    const DWORD selPid = SelectedPid();
-    const int topIndex = m_tree.GetTopIndex();
-    const DWORD topPid = (topIndex >= 0 && topIndex < static_cast<int>(m_rows.size())) ? m_rows[topIndex].pid : 0;
-
-    m_tree.SetRedraw(FALSE);
-    m_tree.DeleteAllItems();
-    for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
+    const int rows = static_cast<int>(m_rows.size());
+    m_tree.SetItemCountEx(rows, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+    for (int i = 0; i < rows; ++i)
     {
-        InsertTreeRow(i);
+        if (i >= static_cast<int>(oldRows.size()) || !RowLooksSame(m_rows[i], m_depth[i], oldRows[i], oldDepth[i]))
+        {
+            m_tree.RedrawItems(i, i);
+        }
     }
-    RestoreSelection(selPid, topPid);
-    m_tree.SetRedraw(TRUE);
+    RestoreSelection(selPid, topPid, oldSel, oldTop);
 
-    // Keep prev state.
-    m_prevPids = std::move(livePids);
-    m_prevByPid.clear();
-    for (const pe::ProcRow& r : live)
+    m_liveIndex.clear();
+    for (size_t i = 0; i < m_rows.size(); ++i)
     {
-        m_prevByPid[r.pid] = r;
+        if (!m_rows[i].isDead)
+        {
+            m_liveIndex.emplace(m_rows[i].pid, i);
+        }
     }
 
     UpdateStatus(static_cast<int>(live.size()));
 
-    if (m_showLower && (m_lowerMode == pe::LowerMode::Dlls))
+    // The lower pane follows the selection only: a tick never rebuilds it (P-H1).
+    if (m_showLower && SelectedPid() != m_lowerPid)
     {
         UpdateLowerPane();
     }
 }
 
-// Build the parent-child hierarchy and flatten it depth first into m_rows.
+// Build the parent-child hierarchy and flatten it depth first into m_rows. The
+// live rows are moved, not copied.
 void CMainFrame::FlattenTree(std::vector<pe::ProcRow>& live)
 {
     m_rows.clear();
     m_depth.clear();
+    m_rows.reserve(live.size() + m_deadRows.size());
+    m_depth.reserve(live.size() + m_deadRows.size());
 
     std::unordered_map<DWORD, uint64_t> createByPid;
     for (const pe::ProcRow& r : live)
@@ -383,9 +396,10 @@ void CMainFrame::FlattenTree(std::vector<pe::ProcRow>& live)
     {
         auto [idx, depth] = stack.back();
         stack.pop_back();
-        m_rows.push_back(live[idx]);
+        const DWORD pid = live[idx].pid;
+        m_rows.push_back(std::move(live[idx]));
         m_depth.push_back(depth);
-        auto cit = children.find(live[idx].pid);
+        auto cit = children.find(pid);
         if (cit != children.end())
         {
             for (auto it = cit->second.rbegin(); it != cit->second.rend(); ++it)
@@ -401,30 +415,72 @@ void CMainFrame::FlattenTree(std::vector<pe::ProcRow>& live)
     }
 }
 
-void CMainFrame::InsertTreeRow(int i)
+// The text of one tree cell, shared by the list and Save.
+std::wstring CMainFrame::CellText(const pe::ProcRow& r, int col)
 {
-    const pe::ProcRow& r = m_rows[i];
-    LVITEMW item{};
-    item.mask = LVIF_TEXT | LVIF_IMAGE | LVIF_INDENT | LVIF_PARAM;
-    item.iItem = i;
-    item.iIndent = m_depth[i];
-    item.iImage = IconFor(r.imagePath);
-    item.lParam = static_cast<LPARAM>(r.pid);
-    item.pszText = const_cast<LPWSTR>(r.name.c_str());
-    m_tree.InsertItem(&item);
-
     wchar_t buf[32] = {};
-    swprintf(buf, 32, L"%u", r.pid);
-    m_tree.SetItemText(i, 1, buf);
-    if (r.cpu >= 0.005)
+    switch (col)
     {
-        swprintf(buf, 32, L"%.2f", r.cpu);
-        m_tree.SetItemText(i, 2, buf);
+    case 0:
+        return r.name;
+    case 1:
+        swprintf_s(buf, L"%u", r.pid);
+        return buf;
+    case 2:
+        if (r.cpu >= 0.005)
+        {
+            swprintf_s(buf, L"%.2f", r.cpu);
+        }
+        return buf;
+    case 3:
+        return FormatKb(r.privateBytes);
+    case 4:
+        return FormatKb(r.workingSet);
+    case 5:
+        return r.description;
+    case 6:
+        return r.company;
+    default:
+        return std::wstring();
     }
-    m_tree.SetItemText(i, 3, FormatKb(r.privateBytes).c_str());
-    m_tree.SetItemText(i, 4, FormatKb(r.workingSet).c_str());
-    m_tree.SetItemText(i, 5, r.description.c_str());
-    m_tree.SetItemText(i, 6, r.company.c_str());
+}
+
+// Owner-data list: the control asks for each visible cell as it paints.
+LRESULT CMainFrame::OnGetDispInfo(int, LPNMHDR p, BOOL& handled)
+{
+    if (p->hwndFrom != m_tree.m_hWnd)
+    {
+        handled = FALSE;
+        return 0;
+    }
+    LVITEMW& item = reinterpret_cast<NMLVDISPINFOW*>(p)->item;
+    if (item.iItem < 0 || item.iItem >= static_cast<int>(m_rows.size()))
+    {
+        return 0;
+    }
+    const pe::ProcRow& r = m_rows[item.iItem];
+    if (item.mask & LVIF_IMAGE)
+    {
+        item.iImage = IconFor(r.imagePath);
+    }
+    if (item.mask & LVIF_INDENT)
+    {
+        item.iIndent = m_depth[item.iItem];
+    }
+    if ((item.mask & LVIF_TEXT) && item.pszText && item.cchTextMax > 0)
+    {
+        wcsncpy_s(item.pszText, static_cast<size_t>(item.cchTextMax), CellText(r, item.iSubItem).c_str(), _TRUNCATE);
+    }
+    return 0;
+}
+
+// Whether a display row paints the same as last tick's row at the same index.
+bool CMainFrame::RowLooksSame(const pe::ProcRow& a, int depthA, const pe::ProcRow& b, int depthB)
+{
+    return a.pid == b.pid && a.createTime == b.createTime && depthA == depthB && a.isNew == b.isNew &&
+           a.isDead == b.isDead && a.isSuspended == b.isSuspended && a.isService == b.isService &&
+           a.isOwn == b.isOwn && a.privateBytes == b.privateBytes && a.workingSet == b.workingSet &&
+           CellText(a, 2) == CellText(b, 2);
 }
 
 std::wstring CMainFrame::FormatKb(uint64_t bytes)
@@ -446,31 +502,49 @@ DWORD CMainFrame::SelectedPid()
     return m_rows[sel].pid;
 }
 
-void CMainFrame::RestoreSelection(DWORD selPid, DWORD topPid)
+// Keep the selected process selected and the top process on top after the rows
+// moved. The selection changes made here are not the user's, so they do not
+// reach the lower pane (P-H1).
+void CMainFrame::RestoreSelection(DWORD selPid, DWORD topPid, int oldSel, int oldTop)
 {
+    m_restoring = true;
+    const int count = static_cast<int>(m_rows.size());
     if (topPid)
     {
-        for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
+        for (int i = 0; i < count; ++i)
         {
             if (m_rows[i].pid == topPid)
             {
-                m_tree.EnsureVisible(static_cast<int>(m_rows.size()) - 1, FALSE);
-                m_tree.EnsureVisible(i, FALSE);
+                if (i != oldTop)
+                {
+                    m_tree.EnsureVisible(count - 1, FALSE);
+                    m_tree.EnsureVisible(i, FALSE);
+                }
                 break;
             }
         }
     }
+    int newSel = -1;
     if (selPid)
     {
-        for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
+        for (int i = 0; i < count; ++i)
         {
             if (m_rows[i].pid == selPid)
             {
-                m_tree.SetItemState(i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                newSel = i;
                 break;
             }
         }
     }
+    if (newSel != oldSel)
+    {
+        m_tree.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        if (newSel >= 0)
+        {
+            m_tree.SetItemState(newSel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+    }
+    m_restoring = false;
 }
 
 // ---- colouring ----------------------------------------------------------
@@ -528,13 +602,12 @@ COLORREF CMainFrame::RowColor(const pe::ProcRow& r)
 // ---- lower pane ---------------------------------------------------------
 LRESULT CMainFrame::OnTreeItemChanged(int, LPNMHDR p, BOOL& handled)
 {
-    auto* nm = reinterpret_cast<LPNMLISTVIEW>(p);
-    if (p->hwndFrom == m_tree.m_hWnd && (nm->uNewState & LVIS_SELECTED))
+    // Only a selection the user made, and only when it names another process (P-H1).
+    const auto* nm = reinterpret_cast<const NMLISTVIEW*>(p);
+    if (!m_restoring && p->hwndFrom == m_tree.m_hWnd && (nm->uNewState & LVIS_SELECTED) && m_showLower &&
+        SelectedPid() != m_lowerPid)
     {
-        if (m_showLower)
-        {
-            UpdateLowerPane();
-        }
+        UpdateLowerPane();
     }
     handled = FALSE;
     return 0;
@@ -543,14 +616,18 @@ LRESULT CMainFrame::OnTreeItemChanged(int, LPNMHDR p, BOOL& handled)
 void CMainFrame::UpdateLowerPane()
 {
     const DWORD pid = SelectedPid();
+    m_lowerPid = pid;
+    m_lowerError.clear();
     m_lower.SetRedraw(FALSE);
     m_lower.DeleteAllItems();
     if (pid != 0 && pid != 4)
     {
         if (m_lowerMode == pe::LowerMode::Dlls)
         {
+            const rews::ScanResult<pe::ModuleRow> mods = pe::EnumModules(pid, &m_versions);
+            m_lowerError = mods.Describe();
             int row = 0;
-            for (const pe::ModuleRow& m : pe::EnumModules(pid))
+            for (const pe::ModuleRow& m : mods.items)
             {
                 m_lower.InsertItem(row, m.name.c_str());
                 m_lower.SetItemText(row, 1, m.description.c_str());
@@ -561,8 +638,10 @@ void CMainFrame::UpdateLowerPane()
         }
         else
         {
+            const rews::ScanResult<pe::HandleRow> handles = pe::EnumHandles(pid);
+            m_lowerError = handles.Describe();
             int row = 0;
-            for (const pe::HandleRow& h : pe::EnumHandles(pid))
+            for (const pe::HandleRow& h : handles.items)
             {
                 m_lower.InsertItem(row, h.type.c_str());
                 m_lower.SetItemText(row, 1, h.name.c_str());
@@ -574,6 +653,15 @@ void CMainFrame::UpdateLowerPane()
         }
     }
     m_lower.SetRedraw(TRUE);
+    UpdateStatus(m_procCount);
+}
+
+// An action failed: the original's text and the system's reason (S-L24).
+void CMainFrame::ShowError(const wchar_t* what, DWORD error)
+{
+    rews::ScanResult<int> r;
+    r.FailWin32(error, what);
+    ::MessageBoxW(m_hWnd, r.Describe().c_str(), L"Process Explorer", MB_OK | MB_ICONERROR);
 }
 
 // ---- layout -------------------------------------------------------------
@@ -688,16 +776,23 @@ void CMainFrame::OnLButtonUp(UINT, CPoint)
 
 void CMainFrame::UpdateStatus(int count)
 {
+    m_procCount = count;
     if (!m_hWndStatusBar)
     {
         return;
     }
     wchar_t buf[128] = {};
-    swprintf(buf, 128, L"Processes: %d   CPUs: %u", count, m_engine.CpuCount());
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(buf));
+    swprintf_s(buf, L"Processes: %d   CPUs: %u", count, m_engine.CpuCount());
+    std::wstring text = buf;
+    if (!m_lowerError.empty())
+    {
+        text += L"   " + m_lowerError; // why the lower pane is empty (A-M5)
+    }
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
 }
 
 // ---- commands -----------------------------------------------------------
+// F5 is the one refresh that also rebuilds the lower pane.
 LRESULT CMainFrame::OnRefresh(WORD, WORD, HWND, BOOL&)
 {
     Refresh();
@@ -737,10 +832,10 @@ LRESULT CMainFrame::OnProperties(WORD, WORD, HWND, BOOL&)
         return 0;
     }
     std::wstring parentName;
-    auto it = m_prevByPid.find(r->parentPid);
-    if (it != m_prevByPid.end())
+    auto it = m_liveIndex.find(r->parentPid);
+    if (it != m_liveIndex.end())
     {
-        parentName = it->second.name;
+        parentName = m_rows[it->second].name;
     }
     CProcPropSheet sheet(*r, parentName);
     sheet.DoModal(m_hWnd);
@@ -748,7 +843,9 @@ LRESULT CMainFrame::OnProperties(WORD, WORD, HWND, BOOL&)
 }
 
 // Kill the selected process. Confirmed, and only ever to be exercised on a
-// throwaway process. TerminateProcess is the standard kill path.
+// throwaway process. The row is copied before the prompt, because ticks keep
+// refreshing m_rows while it shows, and the PID is checked against the
+// confirmed process's start time before anything is done (S-M23).
 LRESULT CMainFrame::OnKill(WORD, WORD, HWND, BOOL&)
 {
     const pe::ProcRow* r = SelectedRow();
@@ -756,18 +853,22 @@ LRESULT CMainFrame::OnKill(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    wchar_t msg[256] = {};
-    swprintf(msg, 256, L"Are you sure you want to kill %s (PID %u)?", r->name.c_str(), r->pid);
-    if (::MessageBoxW(m_hWnd, msg, L"Process Explorer", MB_YESNO | MB_ICONWARNING) != IDYES)
+    const DWORD pid = r->pid;
+    const std::wstring name = r->name;
+    const uint64_t created = r->createTime;
+    // The original's prompt (sub_1400C4C80): its text, OK and Cancel with the
+    // warning icon (0x31), OK kills (G1-4). The original also kills when the
+    // box itself fails to show. Here only an OK does.
+    const std::wstring msg = L"Are you sure you want to kill " + name + L"?";
+    if (::MessageBoxW(m_hWnd, msg.c_str(), L"Process Explorer", MB_OKCANCEL | MB_ICONWARNING) != IDOK)
     {
         return 0;
     }
-    if (HANDLE h = ::OpenProcess(PROCESS_TERMINATE, FALSE, r->pid))
+    if (const DWORD error = pe::KillProcess(pid, created); error != ERROR_SUCCESS)
     {
-        ::TerminateProcess(h, 1);
-        ::CloseHandle(h);
-        Refresh();
+        ShowError(L"Error terminating process", error);
     }
+    Refresh();
     return 0;
 }
 
@@ -779,21 +880,12 @@ LRESULT CMainFrame::OnSuspend(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    using ProcFn = LONG(NTAPI*)(HANDLE);
-    static ProcFn suspend = reinterpret_cast<ProcFn>(
-        reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess")));
-    static ProcFn resume = reinterpret_cast<ProcFn>(
-        reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess")));
-    ProcFn fn = r->isSuspended ? resume : suspend;
-    if (fn)
+    const bool resume = r->isSuspended;
+    if (const DWORD error = pe::SuspendOrResume(r->pid, r->createTime, resume); error != ERROR_SUCCESS)
     {
-        if (HANDLE h = ::OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, r->pid))
-        {
-            fn(h);
-            ::CloseHandle(h);
-            Refresh();
-        }
+        ShowError(resume ? L"Unable to resume the process" : L"Unable to suspend the process", error);
     }
+    Refresh();
     return 0;
 }
 
@@ -804,6 +896,8 @@ LRESULT CMainFrame::OnSetPriority(WORD, WORD id, HWND, BOOL&)
     {
         return 0;
     }
+    const DWORD pid = r->pid;
+    const uint64_t created = r->createTime;
     DWORD cls = NORMAL_PRIORITY_CLASS;
     switch (id)
     {
@@ -820,10 +914,9 @@ LRESULT CMainFrame::OnSetPriority(WORD, WORD id, HWND, BOOL&)
         cls = IDLE_PRIORITY_CLASS;
         break;
     }
-    if (HANDLE h = ::OpenProcess(PROCESS_SET_INFORMATION, FALSE, r->pid))
+    if (const DWORD error = pe::SetProcessPriority(pid, created, cls); error != ERROR_SUCCESS)
     {
-        ::SetPriorityClass(h, cls);
-        ::CloseHandle(h);
+        ShowError(L"Unable to set process priority", error);
     }
     return 0;
 }
@@ -934,42 +1027,42 @@ LRESULT CMainFrame::OnSave(WORD, WORD, HWND, BOOL&)
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (::GetSaveFileNameW(&ofn))
     {
-        SaveTreeToFile(path);
+        if (const DWORD error = SaveTreeToFile(path); error != ERROR_SUCCESS)
+        {
+            ShowError((std::wstring(L"Error saving ") + path).c_str(), error);
+        }
     }
     return 0;
 }
 
-void CMainFrame::SaveTreeToFile(const wchar_t* path)
+// The tree as UTF-16 text, one tab-separated line per row. Returns the Win32
+// error of the first failed step, so a full disk is reported (Q-M13).
+DWORD CMainFrame::SaveTreeToFile(const wchar_t* path)
 {
-    HANDLE f = ::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE)
+    const rews::UniqueFile f(
+        ::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!f)
     {
-        return;
+        return ::GetLastError();
     }
-    const unsigned char bom[2] = {0xFF, 0xFE};
-    DWORD written = 0;
-    ::WriteFile(f, bom, 2, &written, nullptr);
-    auto emit = [&](const std::wstring& s)
-    {
-        ::WriteFile(f, s.data(), static_cast<DWORD>(s.size() * sizeof(wchar_t)), &written, nullptr);
-    };
-    emit(L"Process\tPID\tCPU\tPrivate Bytes\tWorking Set\tDescription\tCompany Name\r\n");
+    std::wstring text(1, static_cast<wchar_t>(0xFEFF)); // UTF-16 LE byte order mark
+    text += L"Process\tPID\tCPU\tPrivate Bytes\tWorking Set\tDescription\tCompany Name\r\n";
     for (int i = 0; i < static_cast<int>(m_rows.size()); ++i)
     {
-        const pe::ProcRow& r = m_rows[i];
-        std::wstring line(static_cast<size_t>(m_depth[i]) * 2, L' ');
-        wchar_t cpu[16] = {};
-        if (r.cpu >= 0.005)
+        text.append(static_cast<size_t>(m_depth[i]) * 2, L' ');
+        text += m_rows[i].name;
+        for (int col = 1; col < kColCount; ++col)
         {
-            swprintf(cpu, 16, L"%.2f", r.cpu);
+            text += L'\t';
+            text += CellText(m_rows[i], col);
         }
-        wchar_t pid[16] = {};
-        swprintf(pid, 16, L"%u", r.pid);
-        line += r.name + L"\t" + pid + L"\t" + cpu + L"\t" + FormatKb(r.privateBytes) + L"\t" + FormatKb(r.workingSet) +
-                L"\t" + r.description + L"\t" + r.company + L"\r\n";
-        emit(line);
+        text += L"\r\n";
     }
-    ::CloseHandle(f);
+    if (!rews::WriteAll(f.get(), text.data(), text.size() * sizeof(wchar_t)))
+    {
+        return ::GetLastError();
+    }
+    return ERROR_SUCCESS;
 }
 
 LRESULT CMainFrame::OnFindHandle(WORD, WORD, HWND, BOOL&)
@@ -1047,80 +1140,62 @@ void CMainFrame::SyncMenu()
     menu.CheckMenuRadioItem(ID_SPEED_HALF, ID_SPEED_10, speedId, MF_BYCOMMAND);
 }
 
-// ---- config (registry) --------------------------------------------------
+// ---- config (registry, see Settings.h) ---------------------------------
 void CMainFrame::LoadConfig()
 {
-    HKEY k = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+    const pe::Settings st = pe::LoadSettings();
+    m_intervalMs = st.intervalMs;
+    m_showLower = st.showLower;
+    m_lowerMode = st.lowerHandles ? pe::LowerMode::Handles : pe::LowerMode::Dlls;
+    m_highlightMs = st.highlightMs;
+    if (st.placement)
     {
-        return;
+        m_placement = *st.placement;
     }
-    auto dword = [&](const wchar_t* name, DWORD& out)
+    else
     {
-        DWORD v = 0, cb = sizeof(v), type = 0;
-        if (::RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(&v), &cb) == ERROR_SUCCESS)
+        // No saved placement: the original's own default (G1-1).
+        int dpiX = pe::kBaseDpi;
+        int dpiY = pe::kBaseDpi;
+        if (HDC dc = ::GetDC(nullptr))
         {
-            out = v;
+            dpiX = ::GetDeviceCaps(dc, LOGPIXELSX);
+            dpiY = ::GetDeviceCaps(dc, LOGPIXELSY);
+            ::ReleaseDC(nullptr, dc);
         }
-    };
-    DWORD v = 0;
-    v = m_intervalMs;
-    dword(L"RefreshRate", v);
-    m_intervalMs = v ? v : 1000;
-    v = m_showLower;
-    dword(L"ShowLowerPane", v);
-    m_showLower = v != 0;
-    v = static_cast<DWORD>(m_lowerMode);
-    dword(L"LowerPaneView", v);
-    m_lowerMode = v ? pe::LowerMode::Handles : pe::LowerMode::Dlls;
-    v = static_cast<DWORD>(m_highlightMs);
-    dword(L"HighlightDuration", v);
-    m_highlightMs = v ? v : 1000;
-
-    WINDOWPLACEMENT wp{};
-    DWORD cb = sizeof(wp), type = 0;
-    if (::RegQueryValueExW(k, L"WindowPlacement", nullptr, &type, reinterpret_cast<LPBYTE>(&wp), &cb) ==
-            ERROR_SUCCESS &&
-        cb == sizeof(wp) && wp.length == sizeof(wp))
-    {
-        m_placement = wp;
-        m_havePlacement = true;
+        m_placement = pe::DefaultPlacement(dpiX, dpiY);
     }
-    cb = sizeof(m_logFont);
-    if (::RegQueryValueExW(k, L"Font", nullptr, &type, reinterpret_cast<LPBYTE>(&m_logFont), &cb) == ERROR_SUCCESS &&
-        cb == sizeof(m_logFont) && m_logFont.lfFaceName[0])
+    m_havePlacement = true;
+    if (st.font)
     {
+        m_logFont = *st.font;
         m_haveFont = true;
     }
-    ::RegCloseKey(k);
 }
 
 void CMainFrame::SaveConfig()
 {
-    HKEY k = nullptr;
-    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
-    {
-        return;
-    }
-    auto setDw = [&](const wchar_t* name, DWORD v)
-    {
-        ::RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
-    };
-    setDw(L"RefreshRate", m_intervalMs);
-    setDw(L"ShowLowerPane", m_showLower ? 1 : 0);
-    setDw(L"LowerPaneView", m_lowerMode == pe::LowerMode::Handles ? 1 : 0);
-    setDw(L"HighlightDuration", static_cast<DWORD>(m_highlightMs));
+    pe::Settings st;
+    st.intervalMs = m_intervalMs;
+    st.showLower = m_showLower;
+    st.lowerHandles = m_lowerMode == pe::LowerMode::Handles;
+    st.highlightMs = static_cast<DWORD>(m_highlightMs);
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
     if (GetWindowPlacement(&wp))
     {
-        ::RegSetValueExW(k, L"WindowPlacement", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&wp), sizeof(wp));
+        st.placement = wp;
     }
     if (m_haveFont)
     {
-        ::RegSetValueExW(k, L"Font", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&m_logFont), sizeof(m_logFont));
+        st.font = m_logFont;
     }
-    ::RegCloseKey(k);
+    // The window is going away, so a failed write has nowhere to show. The
+    // result is still checked and the next run starts from the defaults.
+    if (!pe::SaveSettings(st))
+    {
+        ::OutputDebugStringW(L"Process Explorer: the settings could not be saved\n");
+    }
 }
 
 void CMainFrame::OnDestroy()

@@ -11,11 +11,14 @@
 #include "EventLog.h"
 #include "Usage.h"
 
+#include "../common/AnsiArgs.h"
+#include "../common/Wipe.h"
+
 namespace
 {
-    // Version-resource fields of psloglist64.exe v2.82, used for the banner and the
-    // EULA registry key. The original reads these from its own version resource at
-    // run time. Here they are fixed, which does not change output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsLoglist",
         "2.82",
@@ -30,7 +33,7 @@ namespace
     constexpr char kApp[] = "PsLoglist";
 } // namespace
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     using namespace psloglist;
 
@@ -45,6 +48,7 @@ int main(int argc, char** argv)
     }
 
     Options options;
+    const rews::WipeOnExit<std::string> wipePassword(options.password);
     if (!ParseCommandLine(argc, argv, options))
     {
         PrintUsage();
@@ -68,4 +72,11 @@ int main(int argc, char** argv)
                                                  return DumpEventLog(computer, options);
                                              });
     return ok ? 0 : 1;
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

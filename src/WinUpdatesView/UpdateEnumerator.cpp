@@ -33,27 +33,29 @@ namespace
     }
 }
 
-std::vector<UpdateRecord> EnumerateUpdateHistory(HRESULT* hrOut)
+rews::ScanResult<UpdateRecord> EnumerateUpdateHistory()
 {
-    std::vector<UpdateRecord> items;
-    auto setHr = [&](HRESULT hr) { if (hrOut) *hrOut = hr; };
+    rews::ScanResult<UpdateRecord> result;
+    auto& items = result.items;
 
     CComPtr<IUpdateSearcher> searcher;
     HRESULT hr = searcher.CoCreateInstance(CLSID_UpdateSearcher, nullptr,
                                            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER);
-    if (FAILED(hr) || !searcher) { setHr(hr); return items; }
+    if (FAILED(hr) || !searcher) { result.Fail(FAILED(hr) ? hr : E_NOINTERFACE, L"UpdateSearcher"); return result; }
 
     LONG total = 0;
     hr = searcher->GetTotalHistoryCount(&total);
-    if (FAILED(hr) || total <= 0) { setHr(hr); return items; }
+    if (FAILED(hr)) { result.Fail(hr, L"GetTotalHistoryCount"); return result; }
+    if (total <= 0) return result;
 
     CComPtr<IUpdateHistoryEntryCollection> history;
     hr = searcher->QueryHistory(0, total, &history);
-    if (FAILED(hr) || !history) { setHr(hr); return items; }
+    if (FAILED(hr) || !history) { result.Fail(FAILED(hr) ? hr : E_POINTER, L"QueryHistory"); return result; }
 
     LONG count = 0;
-    history->get_Count(&count);
-    items.reserve(count);
+    hr = history->get_Count(&count);
+    if (FAILED(hr)) { result.Fail(hr, L"IUpdateHistoryEntryCollection::get_Count"); return result; }
+    items.reserve(static_cast<size_t>(count));
 
     for (LONG i = 0; i < count; ++i)
     {
@@ -130,6 +132,5 @@ std::vector<UpdateRecord> EnumerateUpdateHistory(HRESULT* hrOut)
         items.push_back(std::move(r));
     }
 
-    setHr(S_OK);
-    return items;
+    return result;
 }

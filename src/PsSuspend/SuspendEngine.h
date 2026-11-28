@@ -5,8 +5,14 @@
 #pragma once
 
 #include "CommandLine.h"
+#include "../common/ByteReader.h"
+#include "../common/UniqueHandle.h"
 
 #include <tlhelp32.h>
+
+#include <cstddef>
+#include <optional>
+#include <span>
 
 namespace pssuspend
 {
@@ -14,7 +20,7 @@ namespace pssuspend
     constexpr DWORD kProcessSuspendResume = 0x0800;
 
     // Blank the current console line so a \r-prefixed message overwrites the
-    // progress line cleanly. Mirrors sub_140003100.
+    // progress line cleanly. Mirrors sub_140003100. One write per call (C-L8).
     inline void ClearLine()
     {
         CONSOLE_SCREEN_BUFFER_INFO info = {};
@@ -22,35 +28,28 @@ namespace pssuspend
         {
             return;
         }
-        std::fputc('\r', stdout);
-        for (int i = 0; i < info.dwSize.X - 1; ++i)
-        {
-            std::fputc(' ', stdout);
-        }
-        std::fputc('\r', stdout);
+        std::printf("\r%*s\r", info.dwSize.X > 1 ? info.dwSize.X - 1 : 0, "");
     }
 
     // Enable one privilege on the current process token. Mirrors sub_140003180.
     inline bool EnablePrivilege(const char* name)
     {
-        HANDLE token = nullptr;
-        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        rews::UniqueHandle token;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, token.put()))
         {
             return false;
         }
         LUID luid = {};
-        bool ok = false;
-        if (::LookupPrivilegeValueA(nullptr, name, &luid))
+        if (!::LookupPrivilegeValueA(nullptr, name, &luid))
         {
-            TOKEN_PRIVILEGES tp = {};
-            tp.PrivilegeCount = 1;
-            tp.Privileges[0].Luid = luid;
-            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            ok = ::AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr) != 0 &&
-                 ::GetLastError() == ERROR_SUCCESS;
+            return false;
         }
-        ::CloseHandle(token);
-        return ok;
+        TOKEN_PRIVILEGES tp = {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        return ::AdjustTokenPrivileges(token.get(), FALSE, &tp, sizeof(tp), nullptr, nullptr) != 0 &&
+               ::GetLastError() == ERROR_SUCCESS;
     }
 
     using NtProcessFn = LONG(NTAPI*)(HANDLE);
@@ -80,14 +79,13 @@ namespace pssuspend
     // OpenProcess) or the Nt status the call returned.
     [[nodiscard]] inline DWORD ActOnPid(const NtProc& fns, bool suspend, DWORD pid)
     {
-        const HANDLE h = ::OpenProcess(kProcessSuspendResume, FALSE, pid);
-        if (h == nullptr)
+        const rews::UniqueHandle h(::OpenProcess(kProcessSuspendResume, FALSE, pid));
+        if (!h)
         {
             return ::GetLastError();
         }
         const NtProcessFn fn = suspend ? fns.suspend : fns.resume;
-        const LONG status = (fn != nullptr) ? fn(h) : -1;
-        ::CloseHandle(h);
+        const LONG status = (fn != nullptr) ? fn(h.get()) : -1;
         return static_cast<DWORD>(status);
     }
 
@@ -110,7 +108,7 @@ namespace pssuspend
     // Windows error (ERROR_INVALID_PARAMETER when a name matched nothing).
     [[nodiscard]] inline DWORD LocalAct(const Options& o, int& count)
     {
-        EnablePrivilege("SeDebugPrivilege");
+        static_cast<void>(EnablePrivilege("SeDebugPrivilege")); // the original ignores the result too
         count = 0;
         const NtProc fns = ResolveNtProc();
         const bool suspend = !o.resume;
@@ -126,15 +124,15 @@ namespace pssuspend
             return err;
         }
 
-        const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snapshot == INVALID_HANDLE_VALUE)
+        const rews::UniqueFile snapshot(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        if (!snapshot)
         {
             return ::GetLastError();
         }
         DWORD last = kErrorInvalidParameter;
         PROCESSENTRY32W entry = {};
         entry.dwSize = sizeof(entry);
-        if (::Process32FirstW(snapshot, &entry))
+        if (::Process32FirstW(snapshot.get(), &entry))
         {
             do
             {
@@ -153,9 +151,8 @@ namespace pssuspend
                         last = err;
                     }
                 }
-            } while (::Process32NextW(snapshot, &entry));
+            } while (::Process32NextW(snapshot.get(), &entry));
         }
-        ::CloseHandle(snapshot);
         return count > 0 ? 0 : last;
     }
 
@@ -175,6 +172,32 @@ namespace pssuspend
     };
 #pragma pack(pop)
     static_assert(sizeof(SuspendPacket) == 0x114, "PSSPNDSVC packet must be 276 bytes");
+    static_assert(offsetof(SuspendPacket, status) == 0x10C && offsetof(SuspendPacket, count) == 0x110);
+
+    // What the helper sends back in the status and count fields.
+    struct SuspendReply
+    {
+        DWORD status = 0;
+        DWORD count = 0;
+    };
+
+    // Read the helper's answer. Only a whole packet counts, so a short reply can
+    // never leave the request's zero status in place and pass for success (S-M24).
+    [[nodiscard]] inline std::optional<SuspendReply> ParseSuspendReply(std::span<const BYTE> reply)
+    {
+        if (reply.size() != sizeof(SuspendPacket))
+        {
+            return std::nullopt;
+        }
+        const rews::ByteReader reader(reply.data(), reply.size());
+        const auto status = reader.At<DWORD>(offsetof(SuspendPacket, status));
+        const auto count = reader.At<DWORD>(offsetof(SuspendPacket, count));
+        if (!status || !count)
+        {
+            return std::nullopt;
+        }
+        return SuspendReply{*status, *count};
+    }
 
     inline void PrintRemoteError(const Options& o, const char* verbIng)
     {
@@ -200,33 +223,57 @@ namespace pssuspend
     // its service lifecycle are out of scope, so this reproduces the faithful
     // client protocol and the exact message and error paths that run when the
     // service is reached, or not reached, on the target.
+    //
+    // With -u, a failed IPC$ connect ends the run with the connect error. The
+    // original ignores that failure (sub_140003F20) and carries on as the caller,
+    // which acts on the target under the wrong account (S-L15, a deliberate
+    // deviation).
     [[nodiscard]] inline bool RemoteAct(const Options& o, int& count)
     {
         const bool suspend = !o.resume;
         bool connected = false;
         if (o.haveUser)
         {
-            connected = pstools::RemoteConnect(o.computer.c_str(), o.user.c_str(), o.password.c_str());
+            if (!pstools::RemoteConnect(o.computer.c_str(), o.user.c_str(), o.password.c_str()))
+            {
+                const DWORD err = ::GetLastError();
+                ClearLine();
+                std::fprintf(stderr, "\rCouldn't access %s:\n", o.computer.c_str());
+                pstools::PrintSystemError(err);
+                std::printf("\n");
+                return false;
+            }
+            connected = true;
         }
+
+        // Every exit below closes the pipe first and then the IPC$ session.
+        struct Disconnect
+        {
+            const char* computer;
+            bool active;
+            ~Disconnect()
+            {
+                if (active)
+                {
+                    pstools::RemoteDisconnect(computer);
+                }
+            }
+        } const disconnect{o.computer.c_str(), connected};
 
         ClearLine();
         std::printf("\rConnecting with PsSuspend service on %s...", o.computer.c_str());
 
         char pipe[MAX_PATH] = {};
         std::snprintf(pipe, std::size(pipe), "\\\\%s\\pipe\\psspndsvc", o.computer.c_str());
-        const HANDLE h = ::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                       pstools::kHelperPipeFlags, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        const rews::UniqueFile h(::CreateFileA(pipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                               pstools::kHelperPipeFlags, nullptr));
+        if (!h)
         {
             const DWORD err = ::GetLastError();
             ClearLine();
             std::printf("\rError establishing communication with PsSuspend service on %s:\n", o.computer.c_str());
             pstools::PrintSystemError(err);
             std::printf("\n");
-            if (connected)
-            {
-                pstools::RemoteDisconnect(o.computer.c_str());
-            }
             return false;
         }
 
@@ -238,7 +285,9 @@ namespace pssuspend
         packet.byName = o.byName ? 1 : 0;
         if (o.byName)
         {
-            std::strncpy(packet.name, o.name.c_str(), sizeof(packet.name) - 1);
+            // The packet is zeroed, so this leaves the same bytes the original's
+            // strncpy of 261 characters did.
+            static_cast<void>(::strncpy_s(packet.name, o.name.c_str(), _TRUNCATE));
         }
         else
         {
@@ -247,17 +296,25 @@ namespace pssuspend
 
         bool ok = false;
         DWORD moved = 0;
-        if (!::WriteFile(h, &packet, sizeof(packet), &moved, nullptr))
+        const bool wrote = ::WriteFile(h.get(), &packet, sizeof(packet), &moved, nullptr) != FALSE;
+        const DWORD writeErr = wrote ? 0 : ::GetLastError();
+        SuspendPacket answer = {};
+        const bool read = wrote && ::ReadFile(h.get(), &answer, sizeof(answer), &moved, nullptr) != FALSE;
+        const DWORD readErr = read ? 0 : ::GetLastError();
+        // A short reply is a failure too (S-M24), reported as ERROR_INVALID_DATA.
+        const std::optional<SuspendReply> reply =
+            read ? ParseSuspendReply(std::span<const BYTE>(reinterpret_cast<const BYTE*>(&answer), moved))
+                 : std::nullopt;
+        if (!wrote)
         {
-            const DWORD err = ::GetLastError();
             ClearLine();
             std::printf("\rError communicating with PsSuspend service on %s:\n", o.computer.c_str());
-            pstools::PrintSystemError(err);
+            pstools::PrintSystemError(writeErr);
             std::printf("\n");
         }
-        else if (!::ReadFile(h, &packet, sizeof(packet), &moved, nullptr))
+        else if (!reply)
         {
-            const DWORD err = ::GetLastError();
+            const DWORD err = read ? static_cast<DWORD>(ERROR_INVALID_DATA) : readErr;
             ClearLine();
             std::printf("\rError communicating with PsSuspend service on %s. The process may\n"
                         "not have been %s:\n",
@@ -265,10 +322,10 @@ namespace pssuspend
             pstools::PrintSystemError(err);
             std::printf("\n");
         }
-        else if (packet.status != 0)
+        else if (reply->status != 0)
         {
             PrintRemoteError(o, suspend ? "suspending" : "resuming");
-            if (packet.status == kErrorInvalidParameter)
+            if (reply->status == kErrorInvalidParameter)
             {
                 if (o.byName)
                 {
@@ -281,20 +338,14 @@ namespace pssuspend
             }
             else
             {
-                pstools::PrintSystemError(packet.status);
+                pstools::PrintSystemError(reply->status);
             }
             std::printf("\n");
         }
         else
         {
-            count = static_cast<int>(packet.count);
+            count = static_cast<int>(reply->count);
             ok = true;
-        }
-
-        ::CloseHandle(h);
-        if (connected)
-        {
-            pstools::RemoteDisconnect(o.computer.c_str());
         }
         return ok;
     }

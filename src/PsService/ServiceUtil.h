@@ -1,15 +1,18 @@
-// PsService shared helpers: the RAII SC_HANDLE, the service-access masks, the
-// wide local pieces the ANSI PsTools header does not cover, and the SCM
-// enumerate and open routines. See analysis/PsService.md for the sub_ map.
+// PsService shared helpers: the SC_HANDLE owner, the service-access masks, the
+// console line eraser, and the SCM enumerate and open routines. The wide front
+// end (flag strip, computer name, password prompt, IPC$ session) is the
+// wchar_t half of ../common/PsTools.h. See analysis/PsService.md for the sub_ map.
 #pragma once
 
 #include "../common/PsTools.h"
+#include "../common/UniqueHandle.h"
 
 #include <windows.h>
 #include <winsvc.h>
 #include <sddl.h>
 #include <lm.h>
 
+#include <algorithm>
 #include <conio.h>
 #include <cstdio>
 #include <cstring>
@@ -52,134 +55,24 @@ namespace psservice
         return slash != nullptr ? slash + 1 : path;
     }
 
-    class ScHandle
+    // A Service Control Manager or service handle, closed with CloseServiceHandle (B-L3).
+    struct ScHandleTraits
     {
-      public:
-        ScHandle() = default;
-
-        explicit ScHandle(SC_HANDLE h)
-            : handle_(h)
+        using Handle = SC_HANDLE;
+        [[nodiscard]] static Handle Empty() noexcept
         {
+            return nullptr;
         }
-
-        ~ScHandle()
+        static void Close(Handle h) noexcept
         {
-            if (handle_ != nullptr)
-            {
-                ::CloseServiceHandle(handle_);
-            }
+            ::CloseServiceHandle(h);
         }
-
-        ScHandle(const ScHandle&) = delete;
-        ScHandle& operator=(const ScHandle&) = delete;
-
-        ScHandle(ScHandle&& other) noexcept
-            : handle_(other.handle_)
-        {
-            other.handle_ = nullptr;
-        }
-
-        ScHandle& operator=(ScHandle&& other) noexcept
-        {
-            if (this != &other)
-            {
-                if (handle_ != nullptr)
-                {
-                    ::CloseServiceHandle(handle_);
-                }
-                handle_ = other.handle_;
-                other.handle_ = nullptr;
-            }
-            return *this;
-        }
-
-        [[nodiscard]] SC_HANDLE Get() const
-        {
-            return handle_;
-        }
-
-        explicit operator bool() const
-        {
-            return handle_ != nullptr;
-        }
-
-      private:
-        SC_HANDLE handle_ = nullptr;
     };
+    using ScHandle = rews::UniqueResource<ScHandleTraits>;
 
-    // Wide equivalent of pstools::StripFlag, removing the first matching argv entry.
-    inline bool StripFlagW(int& argc, wchar_t** argv, const wchar_t* dashForm, const wchar_t* slashForm)
-    {
-        for (int i = 1; i < argc; ++i)
-        {
-            if (IEq(argv[i], dashForm) || IEq(argv[i], slashForm))
-            {
-                for (int j = i; j < argc - 1; ++j)
-                {
-                    argv[j] = argv[j + 1];
-                }
-                --argc;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    [[nodiscard]] inline std::wstring LocalComputerNameW()
-    {
-        wchar_t name[MAX_COMPUTERNAME_LENGTH + 1] = {};
-        DWORD cch = static_cast<DWORD>(std::size(name));
-        if (!::GetComputerNameW(name, &cch))
-        {
-            return {};
-        }
-        return std::wstring(name, cch);
-    }
-
-    // Hidden password prompt (mirrors sub_140001520).
-    [[nodiscard]] inline std::wstring PromptHiddenPasswordW()
-    {
-        std::wprintf(L"Password: ");
-        std::fflush(stdout);
-        std::wstring pw;
-        for (wint_t ch = ::_getwch(); ch != L'\r'; ch = ::_getwch())
-        {
-            pw.push_back(static_cast<wchar_t>(ch));
-        }
-        std::wprintf(L"\n");
-        return pw;
-    }
-
-    inline bool g_connected = false;
-
-    // Connect to \\computer\IPC$ with explicit credentials (mirrors sub_140003370).
-    [[nodiscard]] inline bool RemoteConnectW(const std::wstring& computer, const std::wstring& user,
-                                             const std::wstring& password)
-    {
-        std::wstring remote = L"\\\\" + computer + L"\\IPC$";
-        NETRESOURCEW nr = {};
-        nr.dwType = RESOURCETYPE_ANY;
-        nr.lpRemoteName = remote.data();
-        const DWORD rc = ::WNetAddConnection2W(&nr, password.c_str(), user.c_str(), 0);
-        if (rc == NO_ERROR)
-        {
-            g_connected = true;
-            return true;
-        }
-        ::SetLastError(rc);
-        return false;
-    }
-
-    inline void RemoteDisconnectW(const std::wstring& computer)
-    {
-        if (!g_connected)
-        {
-            return;
-        }
-        std::wstring remote = L"\\\\" + computer + L"\\IPC$";
-        ::WNetCancelConnection2W(remote.c_str(), 0, TRUE);
-    }
-
+    // How long restart waits for a service that makes no progress while it stops,
+    // when its own wait hint is shorter (S-L37).
+    constexpr ULONGLONG kStopWaitMs = 30000;
     // Erase the current console line on stderr. On a redirected stream the width
     // stays zero and this writes a bare CR, leaving the diffed stdout untouched.
     inline void ClearLine()
@@ -189,12 +82,15 @@ namespace psservice
         {
             ::GetConsoleScreenBufferInfo(::GetStdHandle(STD_OUTPUT_HANDLE), &info);
         }
-        std::fputws(L"\r", stderr);
-        for (int i = 0; i < info.dwSize.X - 1; ++i)
+        // One write instead of one per column (C-L8). Same bytes: CR, width-1 spaces, CR.
+        if (info.dwSize.X > 1)
         {
-            std::fputws(L" ", stderr);
+            std::fwprintf(stderr, L"\r%*s\r", info.dwSize.X - 1, L"");
         }
-        std::fputws(L"\r", stderr);
+        else
+        {
+            std::fputws(L"\r\r", stderr);
+        }
     }
 
     [[nodiscard]] inline bool EnumServices(SC_HANDLE scm, DWORD type, DWORD state, std::vector<BYTE>& buffer,
@@ -203,8 +99,14 @@ namespace psservice
         DWORD needed = 0;
         DWORD resume = 0;
         returned = 0;
-        ::EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, type, state, nullptr, 0, &needed, &returned, &resume,
-                                nullptr);
+        // The size probe succeeds only when nothing matches.
+        if (::EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, type, state, nullptr, 0, &needed, &returned, &resume,
+                                    nullptr))
+        {
+            buffer.clear();
+            returned = 0;
+            return true;
+        }
         if (::GetLastError() != ERROR_MORE_DATA)
         {
             std::wprintf(L"Error querying services on %s:\n", g_machine.c_str());

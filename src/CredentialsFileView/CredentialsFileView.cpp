@@ -174,9 +174,9 @@ namespace
         req.credFolders = cfg.folders();
         req.display.showTimeInGmt = cfg.showTimeInGmt;
 
-        std::vector<CredRecord> items;
-        DecodeFolders(req, items);
-        bool ok = WriteReport(outFile, items, cfg.visibleColumns, fmt, ExportOptions{cfg.saveFileEncoding});
+        // A scan error still exports what was read (an empty list at worst), as the original does.
+        const rews::ScanResult<CredRecord> scan = DecodeFolders(req);
+        bool ok = WriteReport(outFile, scan.items, cfg.visibleColumns, fmt, ExportOptions{cfg.saveFileEncoding});
         exitCode = ok ? 0 : 1;
         return true;
     }

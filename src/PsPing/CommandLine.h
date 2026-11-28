@@ -4,8 +4,12 @@
 
 #include "Usage.h"
 
+#include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 namespace psping
 {
@@ -29,18 +33,32 @@ namespace psping
         return i + 1 < argc;
     }
 
-    // Parse the histogram spec that may follow -h. A leading digit marks a bucket
-    // count or a comma list, anything else leaves the default bucket count.
-    inline void ParseHistogramArg(const char* arg, Options& options, bool& consumed)
+    // The argument after -h is a histogram spec only when it is not empty and
+    // holds nothing but digits, dots and commas (sub_140009630). Anything else,
+    // a destination such as 127.0.0.1:80 included, is left for the next round.
+    [[nodiscard]] inline bool IsHistogramSpec(const char* arg)
     {
-        consumed = false;
-        if (arg == nullptr || !(arg[0] == '.' || (arg[0] >= '0' && arg[0] <= '9')))
+        if (arg == nullptr || arg[0] == '\0')
         {
-            return;
+            return false;
         }
-        std::vector<float> values;
+        for (const char* p = arg; *p != '\0'; ++p)
+        {
+            if (*p != ',' && *p != '.' && (*p < '0' || *p > '9'))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Append the values of a histogram spec: one number read at the start, then
+    // one after each comma, stopping at the first place no number starts
+    // (the swscanf "%f" and wcschr loop of sub_140009B60).
+    inline void AppendHistogramValues(const char* arg, std::vector<float>& values)
+    {
         const char* p = arg;
-        while (*p != '\0')
+        while (p != nullptr && *p != '\0')
         {
             char* end = nullptr;
             const float f = std::strtof(p, &end);
@@ -49,25 +67,25 @@ namespace psping
                 break;
             }
             values.push_back(f);
-            p = end;
-            if (*p == ',')
+            p = std::strchr(p, ',');
+            if (p != nullptr)
             {
                 ++p;
             }
         }
-        if (values.empty())
+    }
+
+    // The (int) cast the original applies to a bucket count. cvttss2si gives
+    // INT_MIN for a value out of range, so this does too instead of leaving it
+    // undefined.
+    [[nodiscard]] inline int TruncateToInt(float f)
+    {
+        constexpr float kIntLimit = 2147483648.0f;
+        if (!(f >= -kIntLimit && f < kIntLimit))
         {
-            return;
+            return INT_MIN;
         }
-        consumed = true;
-        if (values.size() == 1)
-        {
-            options.buckets = static_cast<int>(values[0]);
-        }
-        else
-        {
-            options.customBounds = values;
-        }
+        return static_cast<int>(f);
     }
 
     // Returns true when the command line is well formed and the caller should run.
@@ -79,18 +97,28 @@ namespace psping
         bool bandwidth = false;
         bool receive = false;
         int family94 = 0;
+        std::vector<float> histogramSpec;
 
         for (int i = 1; i < argc; ++i)
         {
             const char* a = argv[i];
             if (a[0] != '-' && a[0] != '/')
             {
+                // A second destination is a usage error, and the argument right
+                // after a destination is skipped unread: sub_140009B60 steps its
+                // index once in this branch and once more in the loop.
+                if (options.haveDest)
+                {
+                    PrintUsage(-1);
+                    return false;
+                }
                 std::string host;
                 std::string port;
                 SplitHostPort(a, host, port);
                 options.destHost = host;
                 options.destPort = port;
                 options.haveDest = true;
+                ++i;
                 continue;
             }
 
@@ -151,10 +179,23 @@ namespace psping
                     options.firewall = true;
                     break;
                 case 'H':
-                    options.histogram = true;
-                    if (WantsArg(argc, i))
+                    // Every -h adds to one sorted list: the spec's values, or the
+                    // default count of 20 when no spec follows. A list that is one
+                    // value below 1 is a usage error.
+                    if (WantsArg(argc, i) && IsHistogramSpec(argv[i + 1]))
                     {
-                        ParseHistogramArg(argv[i + 1], options, consumedNext);
+                        AppendHistogramValues(argv[i + 1], histogramSpec);
+                        std::stable_sort(histogramSpec.begin(), histogramSpec.end());
+                        consumedNext = true;
+                        if (histogramSpec.size() == 1 && TruncateToInt(histogramSpec.front()) == 0)
+                        {
+                            PrintUsage(-1);
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        histogramSpec.push_back(static_cast<float>(kDefaultBuckets));
                     }
                     break;
                 case 'I':
@@ -270,6 +311,21 @@ namespace psping
 
         options.bandwidth = bandwidth;
         options.receive = receive;
+
+        // One value is a bucket count, more are bucket bounds (sub_140008390).
+        // An empty list, from a spec with no number in it, draws no histogram.
+        if (!histogramSpec.empty())
+        {
+            options.histogram = true;
+            if (histogramSpec.size() == 1)
+            {
+                options.buckets = TruncateToInt(histogramSpec.front());
+            }
+            else
+            {
+                options.customBounds = histogramSpec;
+            }
+        }
 
         // Mode resolution (sub_140009B60 tail).
         const bool haveServer = !options.serverSpec.empty();

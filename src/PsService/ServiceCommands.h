@@ -6,7 +6,7 @@
 
 namespace psservice
 {
-    inline void CmdQuery(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdQuery(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         const wchar_t* serviceName = nullptr;
         std::wstring serviceStore;
@@ -24,7 +24,7 @@ namespace psservice
                 if (++i >= args.size())
                 {
                     PrintUsage(prog, 1);
-                    return;
+                    return false;
                 }
                 const std::wstring& value = args[i];
                 if (IEq(value, L"driver"))
@@ -46,7 +46,7 @@ namespace psservice
                 else
                 {
                     PrintUsage(prog, 1);
-                    return;
+                    return false;
                 }
             }
             else if (IEq(a, L"-s") || IEq(a, L"/s") || IEq(a, L"state="))
@@ -54,7 +54,7 @@ namespace psservice
                 if (++i >= args.size())
                 {
                     PrintUsage(prog, 1);
-                    return;
+                    return false;
                 }
                 const std::wstring& value = args[i];
                 if (IEq(value, L"active"))
@@ -75,7 +75,7 @@ namespace psservice
                 if (++i >= args.size())
                 {
                     PrintUsage(prog, 1);
-                    return;
+                    return false;
                 }
                 groupStore = args[i];
                 group = groupStore.c_str();
@@ -83,7 +83,7 @@ namespace psservice
             else if (IEq(a, L"-?") || IEq(a, L"/?"))
             {
                 PrintUsage(prog, 1);
-                return;
+                return false;
             }
             else
             {
@@ -104,10 +104,11 @@ namespace psservice
         DWORD count = 0;
         if (!EnumServices(scm, type, state, buffer, count))
         {
-            return;
+            return false;
         }
         ENUM_SERVICE_STATUS_PROCESSW* list = Services(buffer);
         int shown = 0;
+        bool failed = false;
         for (DWORD i = 0; i < count; ++i)
         {
             if (serviceName != nullptr)
@@ -123,28 +124,30 @@ namespace psservice
             ScHandle service(::OpenServiceW(scm, list[i].lpServiceName, kQueryStatusAccess));
             if (service)
             {
-                PrintServiceStatus(service.Get(), list[i].lpServiceName, group, interactive);
+                PrintServiceStatus(service.get(), list[i].lpServiceName, group, interactive);
             }
             else
             {
                 std::wprintf(L"Error opening %s for query on %s\n", list[i].lpServiceName, g_machine.c_str());
                 pstools::PrintSystemError(::GetLastError());
+                failed = true;
             }
         }
         if (shown == 0)
         {
             std::wprintf(L"No services matching %s found on %s.\n", serviceName, g_machine.c_str());
         }
+        return shown != 0 && !failed;
     }
 
-    inline void CmdConfig(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdConfig(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         for (const std::wstring& a : args)
         {
             if (IEq(a, L"-?") || IEq(a, L"/?"))
             {
                 PrintUsage(prog, 7);
-                return;
+                return false;
             }
         }
         const wchar_t* serviceName = args.empty() ? nullptr : args[0].c_str();
@@ -154,10 +157,11 @@ namespace psservice
         DWORD count = 0;
         if (!EnumServices(scm, type, SERVICE_STATE_ALL, buffer, count))
         {
-            return;
+            return false;
         }
         ENUM_SERVICE_STATUS_PROCESSW* list = Services(buffer);
         int shown = 0;
+        bool failed = false;
         for (DWORD i = 0; i < count; ++i)
         {
             if (serviceName != nullptr)
@@ -173,28 +177,30 @@ namespace psservice
             ScHandle service(::OpenServiceW(scm, list[i].lpServiceName, kConfigAccess));
             if (service)
             {
-                PrintServiceConfig(service.Get(), list[i].lpServiceName);
+                PrintServiceConfig(service.get(), list[i].lpServiceName);
             }
             else
             {
                 std::wprintf(L"Error opening %s for query on %s\n", list[i].lpServiceName, g_machine.c_str());
                 pstools::PrintSystemError(::GetLastError());
+                failed = true;
             }
         }
         if (shown == 0)
         {
             std::wprintf(L"No services matching %s found on %s.\n", serviceName, g_machine.c_str());
         }
+        return shown != 0 && !failed;
     }
 
-    inline void CmdSecurity(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdSecurity(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         for (const std::wstring& a : args)
         {
             if (IEq(a, L"-?") || IEq(a, L"/?"))
             {
                 PrintUsage(prog, 12);
-                return;
+                return false;
             }
         }
         const wchar_t* serviceName = args.empty() ? nullptr : args[0].c_str();
@@ -204,10 +210,11 @@ namespace psservice
         DWORD count = 0;
         if (!EnumServices(scm, type, SERVICE_STATE_ALL, buffer, count))
         {
-            return;
+            return false;
         }
         ENUM_SERVICE_STATUS_PROCESSW* list = Services(buffer);
         int shown = 0;
+        bool failed = false;
         for (DWORD i = 0; i < count; ++i)
         {
             if (serviceName != nullptr && ::_wcsicmp(serviceName, list[i].lpServiceName) != 0 &&
@@ -219,26 +226,28 @@ namespace psservice
             ScHandle service(::OpenServiceW(scm, list[i].lpServiceName, kSecurityAccess));
             if (service)
             {
-                PrintServiceSecurity(service.Get(), list[i].lpServiceName);
+                PrintServiceSecurity(service.get(), list[i].lpServiceName);
             }
             else
             {
                 std::wprintf(L"Error opening %s for security query on %s\n", list[i].lpServiceName, g_machine.c_str());
                 pstools::PrintSystemError(::GetLastError());
+                failed = true;
             }
         }
         if (shown == 0)
         {
             std::wprintf(L"No services named %s found on %s.\n", serviceName, g_machine.c_str());
         }
+        return shown != 0 && !failed;
     }
 
-    inline void CmdDepend(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdDepend(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         if (args.empty() || IEq(args[0], L"-?") || IEq(args[0], L"/?"))
         {
             PrintUsage(prog, 8);
-            return;
+            return false;
         }
         const wchar_t* serviceName = args[0].c_str();
         ScHandle service(OpenServiceByNameOrDisplay(scm, serviceName, SERVICE_ENUMERATE_DEPENDENTS));
@@ -246,43 +255,44 @@ namespace psservice
         {
             std::wprintf(L"Error opening %s on %s:\n", serviceName, g_machine.c_str());
             pstools::PrintSystemError(::GetLastError());
-            return;
+            return false;
         }
 
         DWORD needed = 0;
         DWORD returned = 0;
-        if (::EnumDependentServicesW(service.Get(), SERVICE_STATE_ALL, nullptr, 0, &needed, &returned))
+        if (::EnumDependentServicesW(service.get(), SERVICE_STATE_ALL, nullptr, 0, &needed, &returned))
         {
             std::wprintf(L"%s has no dependent services.\n", serviceName);
-            return;
+            return true;
         }
         if (::GetLastError() != ERROR_MORE_DATA)
         {
             std::wprintf(L"Error querying services on %s:\n", g_machine.c_str());
             pstools::PrintSystemError(::GetLastError());
-            return;
+            return false;
         }
         std::vector<BYTE> buffer(needed);
         auto* list = reinterpret_cast<ENUM_SERVICE_STATUSW*>(buffer.data());
-        if (!::EnumDependentServicesW(service.Get(), SERVICE_STATE_ALL, list, needed, &needed, &returned))
+        if (!::EnumDependentServicesW(service.get(), SERVICE_STATE_ALL, list, needed, &needed, &returned))
         {
             std::wprintf(L"Error querying services on %s:\n", g_machine.c_str());
             pstools::PrintSystemError(::GetLastError());
-            return;
+            return false;
         }
         for (DWORD i = 0; i < returned; ++i)
         {
             ScHandle dependent(::OpenServiceW(scm, list[i].lpServiceName, kQueryStatusAccess));
-            PrintServiceStatus(dependent.Get(), list[i].lpServiceName, nullptr, false);
+            PrintServiceStatus(dependent.get(), list[i].lpServiceName, nullptr, false);
         }
+        return true;
     }
 
-    inline void CmdFind(SC_HANDLE, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdFind(SC_HANDLE, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         if (args.empty() || IEq(args[0], L"-?") || IEq(args[0], L"/?"))
         {
             PrintUsage(prog, 9);
-            return;
+            return false;
         }
         const wchar_t* serviceName = args[0].c_str();
         bool includeInactive = false;
@@ -295,7 +305,7 @@ namespace psservice
             else
             {
                 PrintUsage(prog, 9);
-                return;
+                return false;
             }
         }
 
@@ -328,8 +338,8 @@ namespace psservice
                         bool matches = includeInactive;
                         if (!matches)
                         {
-                            ::QueryServiceStatus(remoteService, &status);
-                            matches = status.dwCurrentState == SERVICE_RUNNING;
+                            matches = ::QueryServiceStatus(remoteService, &status) != FALSE &&
+                                      status.dwCurrentState == SERVICE_RUNNING;
                         }
                         if (matches)
                         {
@@ -377,14 +387,15 @@ namespace psservice
                          serviceName);
         }
         std::wprintf(L"\n");
+        return found;
     }
 
-    inline void CmdStart(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdStart(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         if (args.empty() || IEq(args[0], L"-?") || IEq(args[0], L"/?"))
         {
             PrintUsage(prog, 4);
-            return;
+            return false;
         }
         const wchar_t* serviceName = args[0].c_str();
         ScHandle service(OpenServiceByNameOrDisplay(scm, serviceName, kQueryStatusAccess | SERVICE_START));
@@ -392,23 +403,22 @@ namespace psservice
         {
             std::wprintf(L"Error opening %s on %s:\n", serviceName, g_machine.c_str());
             pstools::PrintSystemError(::GetLastError());
-            return;
+            return false;
         }
         std::vector<const wchar_t*> serviceArgs;
         for (size_t i = 1; i < args.size(); ++i)
         {
             serviceArgs.push_back(args[i].c_str());
         }
-        if (::StartServiceW(service.Get(), static_cast<DWORD>(serviceArgs.size()),
+        if (::StartServiceW(service.get(), static_cast<DWORD>(serviceArgs.size()),
                             serviceArgs.empty() ? nullptr : serviceArgs.data()))
         {
-            PrintServiceStatus(service.Get(), serviceName, nullptr, false);
+            PrintServiceStatus(service.get(), serviceName, nullptr, false);
+            return true;
         }
-        else
-        {
-            std::wprintf(L"Error starting %s on %s:\n", serviceName, g_machine.c_str());
-            pstools::PrintSystemError(::GetLastError());
-        }
+        std::wprintf(L"Error starting %s on %s:\n", serviceName, g_machine.c_str());
+        pstools::PrintSystemError(::GetLastError());
+        return false;
     }
 
     // Returns true when the control succeeded, so restart can proceed to start.
@@ -444,32 +454,48 @@ namespace psservice
         }
 
         SERVICE_STATUS status = {};
-        if (::ControlService(service.Get(), control, &status))
+        if (::ControlService(service.get(), control, &status))
         {
             if (code == 10)
             {
-                if (::QueryServiceStatus(service.Get(), &status))
-                {
-                    while (status.dwCurrentState != SERVICE_STOPPED)
-                    {
-                        ::Sleep(500);
-                        if (!::QueryServiceStatus(service.Get(), &status))
-                        {
-                            std::wprintf(L"Error querying service status:\n");
-                            pstools::PrintSystemError(::GetLastError());
-                            break;
-                        }
-                    }
-                }
-                else
+                if (!::QueryServiceStatus(service.get(), &status))
                 {
                     std::wprintf(L"Error querying service status:\n");
                     pstools::PrintSystemError(::GetLastError());
+                    return false;
+                }
+                // The original polls every 500 ms for as long as the service stays
+                // in STOP_PENDING, so a stuck service hung restart for good. The
+                // wait now ends once the service has made no progress for its own
+                // wait hint (at least kStopWaitMs), or after kStopWaitMs in all
+                // when it gives no hint (S-L37).
+                ULONGLONG lastProgress = ::GetTickCount64();
+                DWORD lastCheckPoint = status.dwCheckPoint;
+                while (status.dwCurrentState != SERVICE_STOPPED)
+                {
+                    const ULONGLONG allowed = std::max<ULONGLONG>(status.dwWaitHint, kStopWaitMs);
+                    if (::GetTickCount64() - lastProgress > allowed)
+                    {
+                        std::wprintf(L"Timed out waiting for %s on %s to stop.\n", serviceName, g_machine.c_str());
+                        return false;
+                    }
+                    ::Sleep(500);
+                    if (!::QueryServiceStatus(service.get(), &status))
+                    {
+                        std::wprintf(L"Error querying service status:\n");
+                        pstools::PrintSystemError(::GetLastError());
+                        return false;
+                    }
+                    if (status.dwCheckPoint != lastCheckPoint)
+                    {
+                        lastCheckPoint = status.dwCheckPoint;
+                        lastProgress = ::GetTickCount64();
+                    }
                 }
             }
             else
             {
-                PrintServiceStatus(service.Get(), serviceName, nullptr, false);
+                PrintServiceStatus(service.get(), serviceName, nullptr, false);
             }
         }
         else if (control != SERVICE_CONTROL_STOP || ::GetLastError() != ERROR_SERVICE_NOT_ACTIVE)
@@ -481,7 +507,7 @@ namespace psservice
         return true;
     }
 
-    inline void CmdSetConfig(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool CmdSetConfig(SC_HANDLE scm, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
         const wchar_t* serviceName = nullptr;
         const wchar_t* startTypeArg = nullptr;
@@ -532,11 +558,12 @@ namespace psservice
                 ScHandle service(OpenServiceByNameOrDisplay(scm, serviceName, SERVICE_CHANGE_CONFIG));
                 if (service)
                 {
-                    if (::ChangeServiceConfigW(service.Get(), SERVICE_NO_CHANGE, startType, SERVICE_NO_CHANGE, nullptr,
+                    if (::ChangeServiceConfigW(service.get(), SERVICE_NO_CHANGE, startType, SERVICE_NO_CHANGE, nullptr,
                                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr))
                     {
                         std::wprintf(L"Start type of %s on %s set to %s.\n", serviceName, g_machine.c_str(),
                                      startTypeArg);
+                        return true;
                     }
                     else
                     {
@@ -549,51 +576,42 @@ namespace psservice
                     std::wprintf(L"Error opening %s for configuration change on %s\n", serviceName, g_machine.c_str());
                     pstools::PrintSystemError(::GetLastError());
                 }
-                return;
+                return false;
             }
         }
         PrintUsage(prog, 11);
+        return false;
     }
 
-    inline void Dispatch(SC_HANDLE scm, int code, const std::vector<std::wstring>& args, const wchar_t* prog)
+    [[nodiscard]] inline bool Dispatch(SC_HANDLE scm, int code, const std::vector<std::wstring>& args, const wchar_t* prog)
     {
+        // Each handler reports whether it did what was asked, so a failed command
+        // ends with exit 1. The original returns 0 whatever happened (S-L46).
         switch (code)
         {
         case 1:
         case 2:
-            CmdQuery(scm, args, prog);
-            break;
+            return CmdQuery(scm, args, prog);
         case 3:
         case 5:
         case 6:
-            static_cast<void>(CmdControl(scm, code, args, prog));
-            break;
+            return CmdControl(scm, code, args, prog);
         case 4:
-            CmdStart(scm, args, prog);
-            break;
+            return CmdStart(scm, args, prog);
         case 7:
-            CmdConfig(scm, args, prog);
-            break;
+            return CmdConfig(scm, args, prog);
         case 8:
-            CmdDepend(scm, args, prog);
-            break;
+            return CmdDepend(scm, args, prog);
         case 9:
-            CmdFind(scm, args, prog);
-            break;
+            return CmdFind(scm, args, prog);
         case 10:
-            if (CmdControl(scm, 10, args, prog))
-            {
-                CmdStart(scm, args, prog);
-            }
-            break;
+            return CmdControl(scm, 10, args, prog) && CmdStart(scm, args, prog);
         case 11:
-            CmdSetConfig(scm, args, prog);
-            break;
+            return CmdSetConfig(scm, args, prog);
         case 12:
-            CmdSecurity(scm, args, prog);
-            break;
+            return CmdSecurity(scm, args, prog);
         default:
-            break;
+            return true;
         }
     }
 } // namespace psservice

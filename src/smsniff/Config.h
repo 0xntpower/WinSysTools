@@ -53,7 +53,7 @@ struct Config
     bool displayIcmp = true; // DisplayICMP 1
 
     // Export
-    int saveFilterIndex = 1;          // SaveFilterIndex (clamped to 1 for the dialog)
+    int saveFilterIndex = 0;          // SaveFilterIndex 0, kept as stored (the dialog treats 0 as 1)
     bool addExportHeaderLine = false; // AddExportHeaderLine 0
 
     // Capture
@@ -65,6 +65,12 @@ struct Config
     std::wstring pcapAdapterName;       // PCapAdapterName
     std::wstring captureFilter;         // CaptureFilter
     std::wstring displayFilter;         // DisplayFilter
+
+    // Lower pane limits, in KB (sub_1400022E8 defaults). Not in the Options menu here, but
+    // read and written so a .cfg from the original keeps them.
+    int hexDumpMaxSize = 100;       // HexDumpMaxSize 100: automatic mode shows no hex above this
+    int maxDataSizeDisplay = 1000;  // MaxDataSizeDisplay 1000: the lower pane shows no item above this
+    int autoModeCharsToCheck = 64;  // AutoModeCharsToCheck 64: bytes automatic mode inspects
 
     // Layout
     int splitLoc = 0x3FFF; // SplitLoc 0x3FFF
@@ -120,16 +126,15 @@ struct Config
         displayUdp = gi(L"DisplayUDP", 1) != 0;
         displayIcmp = gi(L"DisplayICMP", 1) != 0;
         saveFilterIndex = gi(L"SaveFilterIndex", 0);
-        if (saveFilterIndex < 1)
-        {
-            saveFilterIndex = 1;
-        }
         addExportHeaderLine = gi(L"AddExportHeaderLine", 0) != 0;
         captureMethod = gi(L"CaptureMethod", 1);
         promiscuousMode = gi(L"PromiscuousMode", 0) != 0;
         addToWindowsFirewall = gi(L"AddToWindowsFirewall", 1) != 0;
         captureOnProgramStart = gi(L"CaptureOnProgramStart", 0) != 0;
         splitLoc = gi(L"SplitLoc", 0x3FFF);
+        hexDumpMaxSize = gi(L"HexDumpMaxSize", 100);
+        maxDataSizeDisplay = gi(L"MaxDataSizeDisplay", 1000);
+        autoModeCharsToCheck = gi(L"AutoModeCharsToCheck", 64);
 
         adapterName = readStr(L"AdapterName");
         pcapAdapterName = readStr(L"PCapAdapterName");
@@ -181,6 +186,9 @@ struct Config
         si(L"AddToWindowsFirewall", addToWindowsFirewall);
         si(L"CaptureOnProgramStart", captureOnProgramStart);
         si(L"SplitLoc", splitLoc);
+        si(L"HexDumpMaxSize", hexDumpMaxSize);
+        si(L"MaxDataSizeDisplay", maxDataSizeDisplay);
+        si(L"AutoModeCharsToCheck", autoModeCharsToCheck);
 
         ::WritePrivateProfileStringW(L"General", L"AdapterName", adapterName.c_str(), f);
         ::WritePrivateProfileStringW(L"General", L"PCapAdapterName", pcapAdapterName.c_str(), f);

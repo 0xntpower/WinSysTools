@@ -198,11 +198,11 @@ namespace psinfo
             Label(L"Processor speed:");
             if (mhz < 1000)
             {
-                std::wprintf(L"%d MHz%c", mhz, g_term);
+                std::wprintf(L"%d MHz%c", static_cast<int>(mhz), g_term);
             }
             else
             {
-                std::wprintf(L"%d.%d GHz%c", mhz / 1000, mhz % 1000 / 100, g_term);
+                std::wprintf(L"%d.%d GHz%c", static_cast<int>(mhz / 1000), static_cast<int>(mhz % 1000 / 100), g_term);
             }
         }
 

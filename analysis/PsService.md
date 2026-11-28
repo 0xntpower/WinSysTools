@@ -178,7 +178,8 @@ MSBuild src\PsService\PsService.vcxproj /p:Configuration=Release /p:Platform=x64
    time and guards every call on a non-null pointer. The rebuild does the same.
    On every supported system the pointer is non-null, so the description,
    delayed-autostart, and failure-action lines always appear.
-3. **Remote credential connect and the hidden password prompt.** PsService is
+3. Superseded 2026-11-22: the wide helpers now come from `common\PsTools.h`.
+   **Remote credential connect and the hidden password prompt.** PsService is
    Unicode throughout, so the wide IPC$ connect and disconnect and the hidden
    password prompt are implemented locally rather than through the ANSI helpers
    in the shared header. The remote path was not exercised in validation, as
@@ -191,6 +192,91 @@ MSBuild src\PsService\PsService.vcxproj /p:Configuration=Release /p:Platform=x64
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are consolidated
-separately. No commit was made. The shared `src/common/PsTools.h` was reused
-read-only and not edited.
+Built from `sysinternals.sln`. The shared `src/common/PsTools.h` is reused
+read-only.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. `query`, `config`, `depend` and
+`security` work unelevated for most services. A few services refuse a standard
+user, and `start`, `stop`, `pause`, `cont`, `restart` and `setconfig` need an
+elevated run (or the rights the service's own DACL grants). Every validation run
+here was unelevated and read-only.
+
+## Exit codes
+
+| Code | When |
+|------|------|
+| 0 | the command did what was asked |
+| 1 | the command failed (2026-11-22): no matching service, a service that could not be opened or queried, a control or start that failed, a stop that timed out, a command's own usage. Also when the EULA is declined |
+| -1 | usage for the whole command line, or the Service Control Manager could not be opened or connected |
+
+The original returns 0 on every command path, failures included, which the
+2026-11-22 validation rows record.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+copyright and company lines. Banner rows in the validation table above predate
+that change. Every row run with `-nobanner` still holds.
+
+## Review fix pass (2026-11-22)
+
+Rows S-L46, S-L37, S-L39, S-L42, S-M22, A-M3, 1B-L5, B-L3, C-L3, C-L8, D-H1, D-H4,
+D-M5 and D-M7 of the review. The state-changing commands were not run: they need
+a synthetic service and admin rights, and the WinLab VM was not available. Their
+changes were checked by reading and by the unit tests.
+
+### What changed
+
+- **Shared wide front end (A-M3, S-L42, 1B-L5, S-M22).** The local flag strip,
+  computer name, password prompt and IPC$ connect are gone in favour of the
+  `wchar_t` overloads in `common\PsTools.h`. The prompt now stops at the end of
+  input instead of looping, the password is capped and wiped when the program
+  ends, and a disconnect only cancels the session this run opened.
+- **Exit status (S-L46).** Every handler returns whether it succeeded and `wmain`
+  exits 1 when it did not.
+- **Restart wait (S-L37).** The stop phase of `restart` gives up once the service
+  has made no progress (no new checkpoint) for the longer of its own wait hint and
+  30 s, prints `Timed out waiting for <service> on <machine> to stop.` and exits 1.
+  The original polls every 500 ms for as long as the service stays STOP_PENDING.
+- **ACE types (S-L39).** IDA on `sub_140004450` shows the original printing
+  `[ALLOW]` for ACE type 0 and `[DENY]` for any other type, and reading a SID at
+  offset 8 of every ACE. The recreation prints `[ALLOW]` for the allowed and
+  allowed-callback types, `[DENY]` for the denied and denied-callback types, and
+  skips any other type, whose SID is not at offset 8. Service DACLs hold allowed
+  and denied ACEs, which print exactly as before.
+- **SID cache (C-L3).** `security` looks each SID up once per machine. The
+  probe-then-fetch config reads and the per-service status query are kept as the
+  original has them.
+- **Console eraser (C-L8).** `ClearLine` writes its CR, spaces and CR in one call.
+- **Handles (B-L3).** `ScHandle` is a `rews::UniqueResource` with a
+  `CloseServiceHandle` trait.
+- **Checked calls.** The size probes, the status query and the find status check
+  now look at their results, and the DWORD fields printed with `%d` are passed as
+  `int` (`/analyze` findings). The bytes are unchanged.
+
+### Deliberate deviations
+
+1. **Exit codes (S-L46).** Failed commands exit 1 where the original exits 0, so a
+   script can tell. The text is unchanged.
+2. **Restart timeout (S-L37).** A service that stays in STOP_PENDING with no
+   progress ends `restart` with the timeout line above instead of hanging it.
+3. **Unusual ACE types (S-L39).** An ACE of another type is not listed, where the
+   original listed it as `[DENY]` with a misread account.
+
+### Validation
+
+| Command | Original | After | Exit (original / after) |
+|---------|----------|-------|------|
+| `query EventLog`, `config EventLog`, `security EventLog`, `query -t driver Beep`, `query -g "Event Log"` | | identical | 0 / 0, except `-g` 0 / 1 because unelevated some services cannot be opened |
+| `query`, `config`, `security`, `depend`, `start`, `stop`, `setconfig` on a missing service | | identical | 0 / 1 |
+| `depend RpcSs` unelevated (access denied), `stop EventLog` unelevated | | identical | 0 / 1 |
+| `-?`, an unknown command | usage | identical but the echoed exe path | -1 / -1 |
+
+`tests\PsServiceTests` (Debug and Release for both platforms, Asan, Analyze), 27
+checks: a crafted DACL with an allowed, a denied and an object ACE (the object ACE
+is skipped), a null DACL, the SID cache against a direct lookup, the eraser's
+bytes on a redirected stream, the exit status of query, config, security, stop
+and depend against the local SCM (read-only), and the command codes.
+`regress.cases.psd1` holds five read-only cases.

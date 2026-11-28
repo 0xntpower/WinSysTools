@@ -14,8 +14,13 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <optional>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "../common/WorkerPost.h"
 #include "DebugEvent.h"
 #include "Debugger.h"
 #include "Columns.h"
@@ -33,6 +38,8 @@ public:
     CListViewCtrl m_list;
     std::vector<DbgRow> m_rows;
     Config m_cfg;
+    std::optional<rews::PostBatch<DbgRow>> m_events;   // filled by the debug thread, drained by a timer
+    bool m_drainPending = false;
     Debugger m_debugger;
     LaunchSpec m_pendingLaunch;
     bool m_hasPending = false;
@@ -54,6 +61,7 @@ public:
         if (uMsg == m_uFindMsg) { OnFindReplaceMsg(lParam); lResult = 0; return TRUE; }
         MSG_WM_CREATE(OnCreate)
         MSG_WM_DESTROY(OnDestroy)
+        MSG_WM_TIMER(OnTimer)
         MESSAGE_HANDLER(WM_SPD_EVENT, OnDbgEvent)
         MESSAGE_HANDLER(WM_SPD_STATUS, OnDbgStatus)
         MESSAGE_HANDLER(WM_APP + 100, OnStartPending)
@@ -98,6 +106,7 @@ public:
     int OnCreate(LPCREATESTRUCT)
     {
         m_cfg.load();
+        m_events.emplace(m_hWnd, WM_SPD_EVENT);
         m_hAccel = ::LoadAcceleratorsW(ModuleHelper::GetResourceInstance(), MAKEINTRESOURCEW(IDR_ACCEL));
 
         CreateToolbar();
@@ -220,7 +229,7 @@ public:
         {
             m_targetName = baseName(spec.path);
         }
-        m_debugger.start(spec, m_hWnd);
+        m_debugger.start(spec, m_hWnd, &*m_events);
     }
 
     static std::wstring processName(DWORD pid)
@@ -235,19 +244,49 @@ public:
         return name;
     }
 
-    LRESULT OnDbgEvent(UINT, WPARAM, LPARAM lParam, BOOL&)
+    // The debug thread queues rows in m_events and posts WM_SPD_EVENT once per
+    // batch. The rows are taken at most every kDrainMs, so a flood costs one
+    // sort, one count update and one scroll per drain instead of per event (N-M7).
+    static constexpr UINT_PTR kDrainTimer = 1;
+    static constexpr UINT kDrainMs = 100;
+
+    LRESULT OnDbgEvent(UINT, WPARAM, LPARAM, BOOL&)
     {
-        DbgRow* row = reinterpret_cast<DbgRow*>(lParam);
-        if (!row) return 0;
-        m_rows.push_back(std::move(*row));
-        delete row;
-        if (m_cfg.sorted && m_cfg.sortOnEveryUpdate)
-            SortItems();
-        m_list.SetItemCountEx((int)m_rows.size(), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
-        if (m_cfg.scrollDownOnNewLine && !m_rows.empty())
-            m_list.EnsureVisible((int)m_rows.size() - 1, FALSE);
-        UpdateStatus();
+        if (!m_drainPending && SetTimer(kDrainTimer, kDrainMs))
+            m_drainPending = true;
+        else if (!m_drainPending)
+            DrainEvents();
         return 0;
+    }
+
+    void OnTimer(UINT_PTR id)
+    {
+        if (id != kDrainTimer)
+        {
+            SetMsgHandled(FALSE);
+            return;
+        }
+        KillTimer(kDrainTimer);
+        m_drainPending = false;
+        DrainEvents();
+    }
+
+    void DrainEvents()
+    {
+        std::vector<DbgRow> batch = m_events->TakeAll();
+        if (batch.empty()) return;
+        m_rows.reserve(m_rows.size() + batch.size());
+        for (DbgRow& r : batch)
+            m_rows.push_back(std::move(r));
+        const bool resorted = m_cfg.sorted && m_cfg.sortOnEveryUpdate;
+        if (resorted)
+            SortItems();
+        m_list.SetItemCountEx(static_cast<int>(m_rows.size()), LVSICF_NOSCROLL | (resorted ? 0 : LVSICF_NOINVALIDATEALL));
+        if (resorted)
+            m_list.Invalidate();   // rows already shown moved
+        if (m_cfg.scrollDownOnNewLine && !m_rows.empty())
+            m_list.EnsureVisible(static_cast<int>(m_rows.size()) - 1, FALSE);
+        UpdateStatus();
     }
 
     LRESULT OnDbgStatus(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
@@ -255,25 +294,22 @@ public:
         switch (static_cast<SpdStatus>(wParam))
         {
         case SpdStatus::SPD_STARTED:
-        {
-            wchar_t buf[600];
-            swprintf(buf, 600, L"SimpleProgramDebugger  -  [%u]  %s", static_cast<unsigned>(lParam), m_targetName.c_str());
-            SetWindowTextW(buf);
+            SetWindowTextW(rews::FormatW(L"SimpleProgramDebugger  -  [%u]  %s", static_cast<unsigned>(lParam),
+                                         m_targetName.c_str()).c_str());
             break;
-        }
         case SpdStatus::SPD_ENDED:
+            DrainEvents();
             SetWindowTextW(L"SimpleProgramDebugger");
             break;
         case SpdStatus::SPD_ERROR:
         {
             wchar_t* msg = nullptr;
             ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                nullptr, (DWORD)lParam, 0, (LPWSTR)&msg, 0, nullptr);
-            wchar_t buf[600];
-            swprintf(buf, 600, L"Error %u: %s", static_cast<unsigned>(lParam), msg ? msg : L"");
+                nullptr, static_cast<DWORD>(lParam), 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+            const std::wstring text = rews::FormatW(L"Error %u: %s", static_cast<unsigned>(lParam), msg ? msg : L"");
             if (msg) ::LocalFree(msg);
             SetWindowTextW(L"SimpleProgramDebugger");
-            MessageBoxW(buf, L"Error", MB_OK | MB_ICONERROR);
+            MessageBoxW(text.c_str(), L"Error", MB_OK | MB_ICONERROR);
             break;
         }
         }
@@ -329,11 +365,11 @@ public:
 
     void UpdateStatus()
     {
-        wchar_t buf[128];
-        int sel = m_list.GetSelectedCount();
-        if (sel > 0) wsprintfW(buf, L"%d item(s), %d Selected", (int)m_rows.size(), sel);
-        else         wsprintfW(buf, L"%d item(s)", (int)m_rows.size());
-        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+        const int sel = m_list.GetSelectedCount();
+        const int count = static_cast<int>(m_rows.size());
+        const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                          : rews::FormatW(L"%d item(s)", count);
+        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
     }
 
     // ---- selection helpers ---------------------------------------------
@@ -420,7 +456,7 @@ public:
     {
         auto sel = SelectedItems();
         if (sel.empty()) return 0;
-        CopyToClipboard(BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt()));
+        static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(sel, m_cfg.visibleColumns, ExportFormat::Tab, expOpt())));
         return 0;
     }
 
@@ -439,20 +475,23 @@ public:
         if (dlg.DoModal(m_hWnd) != IDOK) return 0;
         m_cfg.saveFilterIndex = dlg.m_ofn.nFilterIndex;
         ExportFormat fmt = FormatFromFilterIndex(dlg.m_ofn.nFilterIndex);
-        WriteReport(dlg.m_szFileName, items, m_cfg.visibleColumns, fmt, expOpt());
+        static_cast<void>(WriteReport(dlg.m_szFileName, items, m_cfg.visibleColumns, fmt, expOpt()));
         return 0;
     }
 
     LRESULT OnHtmlAll(WORD, WORD, HWND, BOOL&) { ShowHtml(m_rows); return 0; }
     LRESULT OnHtmlSel(WORD, WORD, HWND, BOOL&) { auto s = SelectedItems(); ShowHtml(s.empty() ? m_rows : s); return 0; }
 
+    // The original's fixed %TEMP%\report.html, now made link-safe: an earlier
+    // file or a planted link there is removed and the report is created new (S-M7).
     void ShowHtml(const std::vector<DbgRow>& items)
     {
-        wchar_t dir[MAX_PATH];
-        ::GetTempPathW(MAX_PATH, dir);
-        std::wstring html = std::wstring(dir) + L"report.html";
-        WriteReport(html, items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, expOpt());
-        ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        std::optional<rews::TempReport> report = rews::CreateTempReportNamed(L"report.html");
+        if (!report) return;
+        const bool ok = WriteReportTo(report->file.get(), items, m_cfg.visibleColumns, ExportFormat::HtmlHorizontal, expOpt());
+        report->file.reset();
+        if (ok)
+            ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     LRESULT OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -494,8 +533,14 @@ public:
     LRESULT OnFind(WORD, WORD, HWND, BOOL&)
     {
         if (m_pFind) { m_pFind->SetFocus(); return 0; }
+        // WTL's CFindReplaceDialog deletes itself when its window closes, so
+        // only a dialog that failed to open is deleted here (B-L12).
         m_pFind = new CFindReplaceDialog();
-        m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+        if (!m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd))
+        {
+            delete m_pFind;
+            m_pFind = nullptr;
+        }
         return 0;
     }
     void OnFindReplaceMsg(LPARAM lParam)
@@ -545,23 +590,10 @@ public:
         return 0;
     }
 
-    void CopyToClipboard(const std::wstring& text)
-    {
-        if (!::OpenClipboard(m_hWnd)) return;
-        ::EmptyClipboard();
-        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-        if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-        {
-            memcpy(::GlobalLock(h), text.c_str(), bytes);
-            ::GlobalUnlock(h);
-            ::SetClipboardData(CF_UNICODETEXT, h);
-        }
-        ::CloseClipboard();
-    }
-
     void OnDestroy()
     {
         m_debugger.stop();
+        if (m_drainPending) KillTimer(kDrainTimer);
         SyncWidths();
         m_cfg.placement.length = sizeof(m_cfg.placement);
         if (GetWindowPlacement(&m_cfg.placement)) m_cfg.havePlacement = true;

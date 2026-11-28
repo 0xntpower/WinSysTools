@@ -1,8 +1,11 @@
 // WmiQuery.cpp -- the WMI (WQL) engine.
 #include "WmiQuery.h"
+#include "../common/Format.h"
+#include "../common/Wipe.h"
 #include <atlbase.h>
 #include <wbemidl.h>
 #include <cwchar>
+#include <string>
 
 #pragma comment(lib, "wbemuuid.lib")
 
@@ -83,53 +86,52 @@ namespace
         return true;
     }
 
-    // Append one scalar SAFEARRAY element (as text) to a joined string.
-    void appendArrayElement(std::wstring& out, VARTYPE elemType, void* p, long i)
+    // Append one scalar SAFEARRAY element (as text) to a joined string. Each
+    // type prints with its own sign and width (S-M25, deliberate deviation): the
+    // original prints unsigned 32- and 16-bit elements as signed and 8-bit
+    // signed ones as unsigned, and leaves real elements empty (IDA sub_140002B04).
+    void appendArrayElement(std::wstring& out, VARTYPE elemType, const void* p, long i)
     {
-        wchar_t b[32];
+        const size_t k = static_cast<size_t>(i);
         switch (elemType)
         {
         case VT_BSTR:
-        {
-            BSTR v = ((BSTR*)p)[i];
-            out += bstrToStr(v);
+            out += bstrToStr(static_cast<const BSTR*>(p)[k]);
             break;
-        }
         case VT_I4:
-        case VT_UI4:
         case VT_INT:
+            out += std::to_wstring(static_cast<const LONG*>(p)[k]);
+            break;
+        case VT_UI4:
         case VT_UINT:
-            _itow(((LONG*)p)[i], b, 10);
-            out += b;
+            out += std::to_wstring(static_cast<const ULONG*>(p)[k]);
             break;
         case VT_I2:
+            out += std::to_wstring(static_cast<const SHORT*>(p)[k]);
+            break;
         case VT_UI2:
-            _itow(((SHORT*)p)[i], b, 10);
-            out += b;
+            out += std::to_wstring(static_cast<const USHORT*>(p)[k]);
             break;
         case VT_I1:
+            out += std::to_wstring(static_cast<const signed char*>(p)[k]);
+            break;
         case VT_UI1:
-            _itow(((BYTE*)p)[i], b, 10);
-            out += b;
+            out += std::to_wstring(static_cast<const BYTE*>(p)[k]);
             break;
         case VT_BOOL:
-            out += ((VARIANT_BOOL*)p)[i] ? L"True" : L"False";
+            out += static_cast<const VARIANT_BOOL*>(p)[k] ? L"True" : L"False";
             break;
         case VT_I8:
-            _i64tow(((LONGLONG*)p)[i], b, 10);
-            out += b;
+            out += std::to_wstring(static_cast<const LONGLONG*>(p)[k]);
             break;
         case VT_UI8:
-            _ui64tow(((ULONGLONG*)p)[i], b, 10);
-            out += b;
+            out += std::to_wstring(static_cast<const ULONGLONG*>(p)[k]);
             break;
         case VT_R4:
-            _snwprintf(b, 31, L"%f", ((float*)p)[i]);
-            out += b;
+            out += rews::FormatW(L"%f", static_cast<double>(static_cast<const float*>(p)[k]));
             break;
         case VT_R8:
-            _snwprintf(b, 31, L"%f", ((double*)p)[i]);
-            out += b;
+            out += rews::FormatW(L"%f", static_cast<const double*>(p)[k]);
             break;
         default:
             break;
@@ -211,7 +213,7 @@ namespace
             else
             {
                 c.kind = Cell::Int;
-                swscanf(c.str.c_str(), L"%I64d", &c.i64);
+                c.i64 = _wcstoi64(c.str.c_str(), nullptr, 10);
             }
             return c;
         }
@@ -311,9 +313,11 @@ namespace
         }
         obj->EndEnumeration();
     }
+
+    void addRow(IWbemClassObject* obj, WmiResult& result);
 } // namespace
 
-WmiResult RunWmiQuery(const WmiQueryParams& p)
+WmiResult RunWmiQuery(const WmiQueryParams& p, std::stop_token stop)
 {
     WmiResult result;
     DWORD start = ::GetTickCount();
@@ -335,21 +339,56 @@ WmiResult RunWmiQuery(const WmiQueryParams& p)
     CComPtr<IWbemServices> services;
     CComBSTR nsPath(ns.c_str());
     CComBSTR user, pass;
-    if (p.connectComputer == 2 && !p.userName.empty())
+    const bool alternate = p.connectComputer == 2 && !p.userName.empty();
+    if (alternate)
     {
         user = p.userName.c_str();
         pass = p.password.c_str();
     }
     result.hr = locator->ConnectServer(nsPath, user, pass, nullptr, 0, nullptr, nullptr, &services);
+    if (pass.m_str != nullptr)
+    {
+        ::SecureZeroMemory(pass.m_str, ::SysStringByteLen(pass.m_str)); // S-M22
+    }
     if (FAILED(result.hr) || !services)
     {
         return result;
     }
 
-    // Set the proxy security on the connection (needed for remote, harmless
-    // locally), matching the original's CoSetProxyBlanket use.
-    ::CoSetProxyBlanket(services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
-                        RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+    // The proxy security, as the original's sub_1400170F8: NTLM at call level
+    // for the current user, or, with alternate credentials, the default service
+    // at packet privacy with a SEC_WINNT_AUTH_IDENTITY for domain\user (S-L3).
+    if (!alternate)
+    {
+        result.hr = ::CoSetProxyBlanket(services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                                        RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+    }
+    else
+    {
+        std::wstring account = p.userName;
+        std::wstring domain;
+        if (const size_t slash = account.find(L'\\'); slash != std::wstring::npos)
+        {
+            domain = account.substr(0, slash);
+            account.erase(0, slash + 1);
+        }
+        std::wstring secret = p.password;
+        SEC_WINNT_AUTH_IDENTITY_W id{};
+        id.User = reinterpret_cast<unsigned short*>(account.data());
+        id.UserLength = static_cast<unsigned long>(account.size());
+        id.Domain = domain.empty() ? nullptr : reinterpret_cast<unsigned short*>(domain.data());
+        id.DomainLength = static_cast<unsigned long>(domain.size());
+        id.Password = reinterpret_cast<unsigned short*>(secret.data());
+        id.PasswordLength = static_cast<unsigned long>(secret.size());
+        id.Flags = SEC_WINNT_AUTH_IDENTITY_UNICODE;
+        result.hr = ::CoSetProxyBlanket(services, RPC_C_AUTHN_DEFAULT, RPC_C_AUTHZ_DEFAULT, COLE_DEFAULT_PRINCIPAL,
+                                        RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, &id, EOAC_NONE);
+        rews::SecureWipe(secret);
+    }
+    if (FAILED(result.hr))
+    {
+        return result;
+    }
 
     // A class name (no spaces) becomes "SELECT * FROM <class>". Anything with a
     // space is treated as a full WQL query, as the original does.
@@ -378,16 +417,48 @@ WmiResult RunWmiQuery(const WmiQueryParams& p)
         return result;
     }
 
-    for (;;)
+    // Objects in blocks of kBlock (N-M1), each wait bounded so a stop request
+    // ends a slow or hung query within kWaitMs (Q-M18).
+    constexpr ULONG kBlock = 100;
+    constexpr long kWaitMs = 5000;
+    for (bool more = true; more;)
     {
-        CComPtr<IWbemClassObject> obj;
-        ULONG got = 0;
-        HRESULT hrn = e->Next(WBEM_INFINITE, 1, &obj, &got);
-        if (hrn != WBEM_S_NO_ERROR || got == 0 || !obj)
+        if (stop.stop_requested())
         {
+            result.hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
             break;
         }
+        IWbemClassObject* raw[kBlock] = {};
+        ULONG got = 0;
+        const HRESULT hrn = e->Next(kWaitMs, kBlock, raw, &got);
+        if (FAILED(hrn))
+        {
+            result.hr = hrn;
+            break;
+        }
+        more = hrn == WBEM_S_NO_ERROR || hrn == WBEM_S_TIMEDOUT;
+        for (ULONG k = 0; k < got; ++k)
+        {
+            CComPtr<IWbemClassObject> obj;
+            obj.Attach(raw[k]);
+            addRow(obj, result);
+        }
+    }
 
+    result.queryTimeMs = ::GetTickCount() - start;
+    return result;
+}
+
+namespace
+{
+    // One result object as a row. A property not in the column set (free-query
+    // rows can differ) adds a column and widens every existing row.
+    void addRow(IWbemClassObject* obj, WmiResult& result)
+    {
+        if (!obj)
+        {
+            return;
+        }
         // For a free query the columns come from the first returned object.
         if (result.columns.empty())
         {
@@ -402,9 +473,10 @@ WmiResult RunWmiQuery(const WmiQueryParams& p)
         VARIANT v;
         VariantInit(&v);
         CIMTYPE t = 0;
+        int hint = 0;
         while (obj->Next(0, &name, &v, &t, nullptr) == WBEM_S_NO_ERROR)
         {
-            int col = result.columnIndex(bstrToStr(name));
+            int col = result.columnIndex(bstrToStr(name), hint);
             if (col < 0)
             {
                 // A property not already in the column set (free-query rows can
@@ -422,6 +494,7 @@ WmiResult RunWmiQuery(const WmiQueryParams& p)
                 col = (int)result.columns.size() - 1;
             }
             row.cells[col] = makeCell(v, t);
+            hint = col + 1;
             name.Empty();
             VariantClear(&v);
             t = 0;
@@ -430,7 +503,4 @@ WmiResult RunWmiQuery(const WmiQueryParams& p)
 
         result.rows.push_back(std::move(row));
     }
-
-    result.queryTimeMs = ::GetTickCount() - start;
-    return result;
 }

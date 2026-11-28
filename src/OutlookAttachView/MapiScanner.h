@@ -40,6 +40,10 @@ struct ScanParams
     std::function<void(const std::wstring&)> onFolder;  // status, current folder
 };
 
+// Cells 6 and 20 (Created Time, Delivery Time) for a stored FILETIME key, so a
+// Show Time In GMT toggle reformats the rows instead of scanning the mailbox again.
+[[nodiscard]] std::wstring FormatAttachTime(long long key, bool gmt);
+
 // Returns true if the mapi32.dll entry points are available on this system.
 bool MapiAvailable();
 

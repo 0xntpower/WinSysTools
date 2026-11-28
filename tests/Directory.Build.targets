@@ -1,0 +1,72 @@
+<Project>
+  <!--
+    Test policy (T-M11). The root targets are imported explicitly (F0a-6), so a
+    test build carries the same /W4 /WX /permissive- /sdl, defines, /utf-8 and
+    mitigations as the shipped tools. On top of that:
+
+      every configuration  C++20, tests\common and src\ on the include path,
+                           NOMINMAX, console subsystem. The per-project
+                           opt-outs (RewsPermissive, RewsCrtDeprecated,
+                           RewsDisableWarnings) never apply here, so a tool file
+                           compiled into a test meets the full policy.
+      Asan                 AddressSanitizer, no optimisation, /Zi. The ASan
+                           runtime DLL is copied beside the test exe and the
+                           System32-only dependent load flag is dropped, because
+                           that flag would keep the loader from finding it.
+      Analyze              /analyze (PREfast) over every file the project
+                           compiles. Build only. Its C6xxx diagnostics are
+                           warnings, so /WX turns them into build errors.
+
+    Debug, Release, Asan and Analyze are the configuration names a test project
+    may declare. run-tests.ps1 builds every one a project lists and runs the
+    exe of each except Analyze.
+  -->
+  <PropertyGroup>
+    <RewsPermissive>false</RewsPermissive>
+    <RewsCrtDeprecated>false</RewsCrtDeprecated>
+    <RewsDisableWarnings></RewsDisableWarnings>
+  </PropertyGroup>
+
+  <Import Project="$(MSBuildThisFileDirectory)..\Directory.Build.targets" />
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalIncludeDirectories>$(RewsTestsDir)common;$(RewsSrcDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    </ClCompile>
+    <Link>
+      <SubSystem Condition="'%(Link.SubSystem)'==''">Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Asan'">
+    <ClCompile>
+      <EnableASAN>true</EnableASAN>
+      <Optimization>Disabled</Optimization>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+    </ClCompile>
+    <Link>
+      <AdditionalOptions>$([System.String]::Copy('%(AdditionalOptions)').Replace('/DEPENDENTLOADFLAG:0x800',''))</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Analyze'">
+    <ClCompile>
+      <EnablePREfast>true</EnablePREfast>
+      <Optimization>Disabled</Optimization>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <Target Name="RewsCopyAsanRuntime" AfterTargets="Build" Condition="'$(Configuration)'=='Asan'">
+    <PropertyGroup>
+      <_RewsAsanArch Condition="'$(Platform)'=='x64'">x86_64</_RewsAsanArch>
+      <_RewsAsanArch Condition="'$(Platform)'=='Win32'">i386</_RewsAsanArch>
+      <_RewsAsanDll>$(VCToolsInstallDir)bin\Host$(PreferredToolArchitecture)\$(PlatformTarget)\clang_rt.asan_dynamic-$(_RewsAsanArch).dll</_RewsAsanDll>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(_RewsAsanDll)')" Text="The ASan runtime $(_RewsAsanDll) is missing. Install the C++ AddressSanitizer component for this toolset." />
+    <Copy SourceFiles="$(_RewsAsanDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

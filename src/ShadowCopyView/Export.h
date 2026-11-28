@@ -30,7 +30,10 @@ struct ExportRequest
     const wchar_t* reportTitle = L"Shadow Copies List"; // STRINGTABLE 8
 };
 
-std::wstring BuildReport(const ExportRequest& req, ExportFormat format);
+[[nodiscard]] std::wstring BuildReport(const ExportRequest& req, ExportFormat format);
+// The file bytes: UTF-8 with a BOM for CSV, UTF-16LE with a BOM for the rest.
+[[nodiscard]] std::string ReportBytes(const ExportRequest& req, ExportFormat format);
+// An empty path writes to standard output. False when a write or the flush fails.
 bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
 
 // Map a /s* switch to a format. Returns false for anything else.

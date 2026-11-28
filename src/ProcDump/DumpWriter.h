@@ -5,6 +5,8 @@
 
 #include "ProcDumpCommon.h"
 
+#include "../common/FileOut.h"
+
 namespace procdump
 {
     // MINIDUMP_TYPE flag words as the original computes them for a modern dbghelp
@@ -15,7 +17,6 @@ namespace procdump
     constexpr DWORD kFlagsFull = 0x00469927;
     constexpr DWORD kFlagsTriage = 0x001285A0;
     constexpr DWORD kFlagsMiniPlus = 0x00469925;
-    constexpr DWORD kFlagsCallback = 0x00469925;
 
     // The original retries with MiniDumpWithIptTrace cleared when the first write
     // fails with E_INVALIDARG on a dbghelp predating that flag (sub_140014620).
@@ -38,8 +39,6 @@ namespace procdump
             return kFlagsTriage;
         case DumpType::MiniPlus:
             return kFlagsMiniPlus;
-        case DumpType::Callback:
-            return kFlagsCallback;
         case DumpType::Custom:
             return cfg.customMask;
         }
@@ -199,6 +198,59 @@ namespace procdump
         return total;
     }
 
+    // The dump DACL (S-M21): full access for SYSTEM, Administrators and the
+    // account ProcDump runs as, protected from inheritance. A dump holds the
+    // target's memory, so the folder's own ACL, which may let every user read,
+    // does not decide who reads it. Empty when the token cannot be read.
+    [[nodiscard]] inline std::wstring DumpSddl()
+    {
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+        {
+            return std::wstring();
+        }
+        const rews::UniqueHandle token(rawToken);
+        std::vector<BYTE> buffer(sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE);
+        DWORD got = 0;
+        LPWSTR text = nullptr;
+        if (!GetTokenInformation(token.get(), TokenUser, buffer.data(), static_cast<DWORD>(buffer.size()), &got) ||
+            !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &text))
+        {
+            return std::wstring();
+        }
+        const rews::UniqueLocal owned(text);
+        return L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + std::wstring(text) + L")";
+    }
+
+    // Create the dump file link-safe (S-M6, S-M21) through rews::CreateLinkSafe:
+    // always CREATE_NEW with FILE_FLAG_OPEN_REPARSE_POINT, no sharing and the dump
+    // DACL, so nothing planted at the name or on the way to it is followed. The
+    // full path is checked, so every directory counts. With -o an existing name is
+    // removed first, the name itself and never what a link points at, so an
+    // existing dump is still replaced as the original's CREATE_ALWAYS did. A path
+    // through a junction, or a new file with a second link, is refused with
+    // ERROR_CANT_ACCESS_FILE. The DACL is built before anything is removed.
+    [[nodiscard]] inline rews::UniqueFile CreateDumpFile(const std::wstring& path, bool replace)
+    {
+        wchar_t full[MAX_PATH * 4] = {};
+        const DWORD fullLength = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(full)), full, nullptr);
+        if (fullLength == 0 || fullLength >= std::size(full))
+        {
+            return rews::UniqueFile();
+        }
+        const std::wstring sddl = DumpSddl();
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (sddl.empty() ||
+            !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr))
+        {
+            return rews::UniqueFile();
+        }
+        const rews::UniqueLocal sdOwner(sd);
+        SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+        return rews::CreateLinkSafe(std::wstring(full, fullLength), GENERIC_WRITE | DELETE, 0, &sa,
+                                    FILE_ATTRIBUTE_NORMAL, replace ? rews::IfExists::Replace : rews::IfExists::Fail);
+    }
+
     // Load dbghelp, resolve MiniDumpWriteDump, write one dump and print the
     // initiated / writing / complete status lines.
     [[nodiscard]] inline bool WriteOneDump(const Config& cfg, const Target& target, HANDLE proc, int dumpNumber,
@@ -225,9 +277,8 @@ namespace procdump
         const std::wstring path = BuildDumpPath(cfg, target, exceptionCode);
         std::fprintf(stdout, "%s Dump %d initiated: %s\n", TimeStamp().c_str(), dumpNumber, Narrow(path).c_str());
 
-        ScopedHandle file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                                      cfg.overwrite ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-        if (!file.Valid())
+        const rews::UniqueFile file = CreateDumpFile(path, cfg.overwrite);
+        if (!file)
         {
             std::fprintf(stdout, "Error creating dump file:\n");
             return false;
@@ -242,8 +293,8 @@ namespace procdump
         }
 
         DWORD flags = DumpFlags(cfg);
-        const DWORD start = GetTickCount();
-        BOOL ok = miniDump(proc, target.pid, file.Get(), static_cast<MINIDUMP_TYPE>(flags), exInfo, nullptr, nullptr);
+        const ULONGLONG start = GetTickCount64();
+        BOOL ok = miniDump(proc, target.pid, file.get(), static_cast<MINIDUMP_TYPE>(flags), exInfo, nullptr, nullptr);
         if (ok == 0)
         {
             DWORD err = GetLastError();
@@ -254,9 +305,9 @@ namespace procdump
             if (err == 0x80070057 && (flags & kMiniDumpWithIptTrace) != 0)
             {
                 flags &= ~kMiniDumpWithIptTrace;
-                SetFilePointer(file.Get(), 0, nullptr, FILE_BEGIN);
+                SetFilePointer(file.get(), 0, nullptr, FILE_BEGIN);
                 ok =
-                    miniDump(proc, target.pid, file.Get(), static_cast<MINIDUMP_TYPE>(flags), exInfo, nullptr, nullptr);
+                    miniDump(proc, target.pid, file.get(), static_cast<MINIDUMP_TYPE>(flags), exInfo, nullptr, nullptr);
             }
             if (ok == 0)
             {
@@ -271,10 +322,10 @@ namespace procdump
                 return false;
             }
         }
-        const DWORD elapsed = GetTickCount() - start;
+        const ULONGLONG elapsed = GetTickCount64() - start;
 
         LARGE_INTEGER fileSize{};
-        GetFileSizeEx(file.Get(), &fileSize);
+        GetFileSizeEx(file.get(), &fileSize);
         const unsigned long mb = static_cast<unsigned long>(
             (static_cast<unsigned long long>(fileSize.QuadPart) + kBytesPerMb - 1) / kBytesPerMb);
         std::fprintf(stdout, "%s Dump %d complete: %lu MB written in %0.1f seconds\n", TimeStamp().c_str(), dumpNumber,

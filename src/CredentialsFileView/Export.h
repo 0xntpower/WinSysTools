@@ -24,7 +24,11 @@ struct ExportOptions
 std::wstring BuildReport(const std::vector<CredRecord>& items, const std::vector<int>& columns, ExportFormat format,
                          const ExportOptions& opt);
 
-bool WriteReport(const std::wstring& path, const std::vector<CredRecord>& items, const std::vector<int>& columns,
+// The report bytes as written: the BOM, then the text in the chosen encoding.
+[[nodiscard]] std::string EncodeReport(const std::vector<CredRecord>& items, const std::vector<int>& columns, ExportFormat format,
+                                       const ExportOptions& opt);
+
+[[nodiscard]] bool WriteReport(const std::wstring& path, const std::vector<CredRecord>& items, const std::vector<int>& columns,
                  ExportFormat format, const ExportOptions& opt);
 
 // Map a /s* switch to a format. Returns false if the switch is not an export.

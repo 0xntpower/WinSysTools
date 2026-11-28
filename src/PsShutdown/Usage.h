@@ -6,11 +6,16 @@
 namespace psshutdown
 {
     // User32 BuildReasonArray fills a pointer array of reason entries, each a DWORD
-    // code followed by its title string. Recovered from sub_140005B30.
+    // code followed by its title string. Recovered from sub_140005B30, which reads
+    // the pointer and the count. BuildReasonArray also writes the array's capacity
+    // after the count. On x64 that lands in the padding after count, on x86 it ran
+    // past an 8-byte struct and over the stack (F0a-1). PsShutdownTests checks that
+    // the call writes nothing past this struct on either architecture.
     struct ReasonList
     {
         int** reasons = nullptr;
         unsigned int count = 0;
+        unsigned int capacity = 0;
     };
     using BuildReasonArrayFn = BOOL(__stdcall*)(ReasonList*, int, int);
 
@@ -53,8 +58,9 @@ namespace psshutdown
         std::printf("\n");
 
         const HMODULE user32 = ::GetModuleHandleA("User32.dll");
-        const auto build =
-            reinterpret_cast<BuildReasonArrayFn>(reinterpret_cast<void*>(::GetProcAddress(user32, "BuildReasonArray")));
+        const auto build = user32 == nullptr ? nullptr
+                                             : reinterpret_cast<BuildReasonArrayFn>(reinterpret_cast<void*>(
+                                                   ::GetProcAddress(user32, "BuildReasonArray")));
         ReasonList list;
         if (build != nullptr && build(&list, 0, 0) != 0)
         {

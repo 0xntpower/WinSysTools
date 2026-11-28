@@ -3,6 +3,7 @@
 // (/stext /stab /stabular /shtml /sverhtml /sxml).
 #pragma once
 #include "Addin.h"
+#include <windows.h>
 #include <string>
 #include <vector>
 
@@ -16,10 +17,20 @@ enum class ExportFormat
     Xml,            // /sxml     -- one <item> per record
 };
 
-std::wstring BuildReport(const std::vector<Addin>& items,
-                         const std::vector<int>& columns,
-                         ExportFormat format);
+// The report as UTF-16, for the clipboard.
+[[nodiscard]] std::wstring BuildReport(const std::vector<Addin>& items,
+                                       const std::vector<int>& columns,
+                                       ExportFormat format);
 
+// The report as the original writes it to a file: every value narrowed to the
+// code page, then escaped.
+[[nodiscard]] std::string BuildReportAnsi(const std::vector<Addin>& items,
+                                          const std::vector<int>& columns,
+                                          ExportFormat format,
+                                          UINT codePage);
+
+// Writes BuildReportAnsi in the ANSI code page. False when the file cannot be
+// created or a write or the final flush fails.
 bool WriteReport(const std::wstring& path,
                  const std::vector<Addin>& items,
                  const std::vector<int>& columns,

@@ -1,9 +1,10 @@
-// Export.cpp -- report builders for the save formats, matching the original's output
-// byte for byte (verified against the original's own /scomma, /stab, /stabular, /sxml
-// and /shtml output). The comma report is UTF-8 with a BOM, every other report is
-// UTF-16LE with a BOM, unless SaveFileEncoding forces ANSI, UTF-16 or UTF-8.
+// Export.cpp -- report builders for the save formats. The framing, header row and
+// encoding match the original's /scomma, /stab, /stabular, /sxml and /shtml output
+// on an empty result set. Row output has not been compared with a populated
+// original export (D-H2). The comma report is UTF-8 with a BOM, every other report
+// is UTF-16LE with a BOM, unless SaveFileEncoding forces ANSI, UTF-16 or UTF-8.
 //
-// Verified structure:
+// Structure seen on the empty result set:
 //  - /scomma  header row of titles, fields joined by "," (no trailing comma)
 //  - /stab    header row of titles, each field followed by a tab (trailing tab)
 //  - /stabular  no header, fixed-width columns
@@ -11,6 +12,8 @@
 //  - /sxml    <?xml version="1.0" ?> / <files_list> / per-item <tag>value</tag>
 //  - /shtml   HTML 3.2 bordered table, <th>Title header cells
 #include "Export.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
 #include <windows.h>
 #include <fstream>
 #include <algorithm>
@@ -254,23 +257,67 @@ std::wstring BuildReport(const ExportRequest& req, ExportFormat format)
     return out;
 }
 
-bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format)
+namespace
 {
-    std::wstring body = BuildReport(req, format);
+    std::wstring fromAnsi(const std::string& s)
+    {
+        if (s.empty())
+        {
+            return {};
+        }
+        const int n = ::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0)
+        {
+            return {};
+        }
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        if (::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), out.data(), n) != n)
+        {
+            return {};
+        }
+        return out;
+    }
 
+    // ANSI output: each cell takes the code page's form before it is escaped, so
+    // a best-fit character cannot become markup after the escaper ran (S-M16).
+    std::string ansiReport(const ExportRequest& req, ExportFormat format)
+    {
+        ExportRequest narrowed = req;
+        narrowed.cell = [&req](int row, int col)
+        {
+            return fromAnsi(rews::ToAnsi(req.cell(row, col), CP_ACP, rews::AnsiMapping::BestFit));
+        };
+        return toMulti(BuildReport(narrowed, format), CP_ACP);
+    }
+}
+
+std::string ReportBytes(const ExportRequest& req, ExportFormat format)
+{
     int enc = req.encoding;
     if (enc == 0)
     {
         enc = (format == ExportFormat::Comma) ? 3 : 2;
     }
+    if (enc == 2)
+    {
+        const std::wstring body = BuildReport(req, format);
+        std::string out("\xFF\xFE");
+        out.append(reinterpret_cast<const char*>(body.data()), body.size() * sizeof(wchar_t));
+        return out;
+    }
+    if (enc == 3)
+    {
+        return std::string("\xEF\xBB\xBF") + toMulti(BuildReport(req, format), CP_UTF8);
+    }
+    return ansiReport(req, format);
+}
 
-    // An empty filename ("") sends the output to stdout.
+bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format)
+{
+    // An empty filename ("") sends the output to stdout, in the ANSI code page.
     if (path.empty())
     {
-        std::string a = toMulti(body, CP_ACP);
-        DWORD written = 0;
-        ::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE), a.data(), (DWORD)a.size(), &written, nullptr);
-        return true;
+        return rews::WriteAll(::GetStdHandle(STD_OUTPUT_HANDLE), ansiReport(req, format));
     }
 
     std::ofstream f(path, std::ios::binary);
@@ -278,27 +325,9 @@ bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportForma
     {
         return false;
     }
-
-    if (enc == 2)
-    {
-        static const unsigned char bom[2] = {0xFF, 0xFE};
-        f.write(reinterpret_cast<const char*>(bom), 2);
-        f.write(reinterpret_cast<const char*>(body.data()),
-                static_cast<std::streamsize>(body.size() * sizeof(wchar_t)));
-    }
-    else if (enc == 3)
-    {
-        static const unsigned char bom[3] = {0xEF, 0xBB, 0xBF};
-        f.write(reinterpret_cast<const char*>(bom), 3);
-        std::string u8 = toMulti(body, CP_UTF8);
-        f.write(u8.data(), static_cast<std::streamsize>(u8.size()));
-    }
-    else
-    {
-        std::string a = toMulti(body, CP_ACP);
-        f.write(a.data(), static_cast<std::streamsize>(a.size()));
-    }
-    return f.good();
+    const std::string bytes = ReportBytes(req, format);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return rews::FlushOk(f);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

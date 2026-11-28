@@ -119,21 +119,23 @@ File based since version 1.03, read with GetPrivateProfileIntA and
 GetPrivateProfileStringA. Keys: ShowGridLines, SaveFilterIndex, ExcludeDuplicates,
 BeepOnNewPassword, AddExportHeaderLine, AddToWindowsFirewall, CaptureMethod,
 PCapAdapterName, AdapterName, NetMonAdapterName, NetMon3AdapterName, plus the WinPos and
-Columns hex blobs and the Sort integer. A legacy registry key
-`HKCU\Software\NirSoft\SniffPass` still exists only for `/noloadsettings` and
-`/deleteregkey` cleanup.
+Columns hex blobs and the Sort integer. The original's `/deleteregkey` removes the legacy
+key `HKCU\Software\NirSoft\SniffPass`. The recreation's removes
+`HKCU\Software\0xntpower\SniffPass` (see Recreation credit).
 
 ## Export
 Seven formats, filter and order from STRINGTABLE 501..507: Text, Tab delimited, Tabular,
 HTML Horizontal, HTML Vertical, XML, Comma delimited. Report title "Sniffed Passwords"
 (STRINGTABLE 8). The HTML follows the HTML 3.2 template with the "Created by using"
-nirsoft link, and the XML declares ISO-8859-1. Output is single byte ANSI with no byte
+line, whose link now points at this repository instead of nirsoft.net (see Recreation
+credit), and the XML declares ISO-8859-1. Output is single byte ANSI with no byte
 order mark, matching the ANSI build. The Tab and Comma formats carry a header line only
 when Add Header Line is on.
 
 ## Command line switches
 Present in this binary: `/noloadsettings`, `/noreg`, `/nocapdriver`, `/savelangfile`,
-`/deleteregkey`. This x64 v1.13 binary carries no `/stext` style save-and-quit switches.
+`/deleteregkey`. The recreation parses all of them except `/nocapdriver`, which has
+nothing to skip because the recreation loads no capture driver at startup. This x64 v1.13 binary carries no `/stext` style save-and-quit switches.
 The export engine is reached through File > Save in the original. The recreation keeps the
 original switches and adds the standard NirSoft `/s*` headless export plus a `/selftest`
 mode, both for offline validation. The `/s*` and `/selftest` paths are the recreation's
@@ -167,11 +169,13 @@ warnings are D9025 "/Ob2 overridden with /Ob3", emitted for every tool by the sh
 `Directory.Build.targets`. The Release binary is x64, 454656 bytes, static CRT, with the
 requireAdministrator manifest embedded from the extracted `res\SniffPass.rc`.
 
-### Export format match
-`/selftest <dir>` writes the seven formats from synthetic rows. Checked against the
-binary's own template strings: HTML 3.2 DOCTYPE, `<table border="1" cellpadding="5">`,
+### Export format match (framing only)
+`/selftest <dir>` writes the seven formats from synthetic rows. This compares the framing
+with the binary's own template strings, not populated output: the original has no `/s*`
+switch and captures live, so no populated export of the original was ever compared.
+Checked against the binary's own template strings: HTML 3.2 DOCTYPE, `<table border="1" cellpadding="5">`,
 header row `bgcolor="E0E0E0"`, data cells `<td bgcolor=#FFFFFF nowrap>`, the "Created by
-using" nirsoft anchor, the vertical layout `<tr><td nowrap><b>%s</b>`, the XML header
+using" anchor (now the repository link), the vertical layout `<tr><td nowrap><b>%s</b>`, the XML header
 `<?xml version="1.0"  encoding="ISO-8859-1" ?>` with lowercased tag names joined by `_`, the text
 layout `%-18s: %s` with `=` separators, and tab and comma header lines. All match. Files
 are single byte ANSI with no byte order mark.
@@ -185,8 +189,8 @@ The rebuild carries the comctl32 v6 manifest, so the three edit toolbar fix is a
 PinToLightMode before InitCommonControls, PinToolbarLight after the toolbar is made, and
 the WM_ERASEBKGND handler returning FillFrameBtnFace. The ToolbarWindow32 child of the
 elevated rebuild was captured and its empty area reads 240,240,240 at x = 560, 600, 610
-and 620. Cropped top strip screenshot (toolbar and menu only, empty list):
-`analysis/SniffPass-toolbar.png`.
+and 620. That pixel read is the evidence. The cropped screenshot this line used to name
+was never committed.
 
 ## Anything that did not match
 - The original x64 v1.13 binary has no `/s*` save-and-quit switches. The recreation adds
@@ -201,7 +205,8 @@ and 620. Cropped top strip screenshot (toolbar and menu only, empty list):
 
 ## Runtime validation
 
-Date 2026-11-17. Npcap is installed, but this build performs no live capture by design (see
+Date 2026-11-17. Framing only: the parser was fed one loopback exchange through a probe,
+and no populated export of the original was compared. Npcap is installed, but this build performs no live capture by design (see
 "No live capture in the recreation"). SECURITY-CRITICAL tool, so the credential path was
 driven with a real loopback exchange fed into the tool's own parser, using only invented
 values. No real login, mail server or account was involved.
@@ -286,4 +291,52 @@ risk a behaviour change, which the surgical rule rules out.
 
 ## Runtime DLL search restricted (2026-11-22)
 
-The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`wpcap.dll`, `npptools.dll`, `NmApi.dll`, `iphlpapi.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.
+Reworded 2026-11-22 (D-M12): the evidence line at the end of this section comes from a
+standalone probe that loads `VssApi.dll`, not from SniffPass itself. SniffPass's own
+loads are covered by `tests\SniffPassTests` since the review fix pass below.
+
+The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`wpcap.dll`, `npptools.dll`, `NmApi.dll`, `iphlpapi.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it. Corrected 2026-11-22: "no visible change" did not hold for Network Monitor 3.x, see the next section.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line and moved the registry root to `HKCU\Software\0xntpower\SniffPass`. HTML rows in the validation tables above predate that commit and no longer match byte for byte. The text, tab, tabular, comma and XML formats are unaffected. For SniffPass the registry key is only what `/deleteregkey` removes, the settings live in `SniffPass.cfg`.
+
+## Review fix pass (2026-11-22)
+
+Evidence came from the original in IDA (idalib, scratch copy) and Ghidra 12.1.2 through rea: `sub_14000DCF0` (parser), `sub_140001CA8` and `sub_140001C6C` (Base64), `sub_14000DBB8` (space split), `sub_140004DFC` (case-insensitive find), `sub_140004F98` (bounded copy), `sub_14000AC4C` and `sub_140004CE0` (save and its error box), `sub_1400098D0` and `sub_1400051C4` (report path).
+
+Parser and Base64 brought in line with the original (T-M4). The recreation's model departed from the decompiled code in these places, each now pinned by a test:
+- Base64. The original reads its input as a C string, decodes nothing under three characters, decodes a group while at least three characters remain (a short last group reads the terminator as 0), and stops after one or two bytes at a `=` in the third or fourth place. `Zm` gave 3 bytes and now gives none, `Zm9v\r\nYmFy` gave 9 and now gives 6. The other non-canonical inputs already matched.
+- An empty `PASS ` line no longer closes a POP3 or FTP record with an empty password. The original copies the value and emits only when both values are non-empty.
+- An IMAP LOGIN whose tag is empty matches the next line, because the original compares `strlen(tag)` characters.
+- The IMAP token split is now a literal port: the end of the line closes an open quote (`strchr("\"", c)` also matches the terminator), and leading spaces inside quotes are dropped by the original's counting loop, which stops early on a long run.
+- Decoded HTTP and SMTP values end at the first NUL, as the original's C strings do, so a colon after a decoded NUL is not seen.
+- A `+` reply right after the username marks POP3 and skips the SMTP check for that line, as in the original.
+
+Other changes:
+- I-1. `EnumerateAdapters` uses the real `IP_ADAPTER_INFO` from `<iphlpapi.h>`. The packed private copy had the right offsets only up to `Description`, which was all it read. `GetAdaptersInfo` is still resolved at run time.
+- D-M12, Network Monitor 3.x. A probe in `tests\SniffPassTests` puts a stand-in `NmApi.dll` in a folder on PATH: the default search finds it, the hardened search does not. Network Monitor 3.x installs `NmApi.dll` in `%ProgramFiles%\Microsoft Network Monitor 3`, which the original reached through PATH, so after `HardenDllSearch()` that backend was reported missing. The probe now tries the bare name first and then that folder by full path, with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`. Program Files is admin-owned. Not checked against a real Network Monitor 3.4 install, none is on this machine. A copy installed elsewhere is still not found. The comment in `Capture.cpp` now says what the hardened search covers.
+- T-H3. The same test project plants `wpcap.dll` and `Packet.dll` (copies of `version.dll`) beside a copy of the test exe and in its current folder, then runs the WinPcap probe: unhardened it takes the plant and fails, hardened it takes System32's Npcap copy and resolves every entry point. A `dll-plant.ps1` run of the shipped binary would pass without testing anything, because no command-line path of SniffPass loads `wpcap.dll`.
+- T-M9 and a config fix. The `.cfg` the original wrote (`tests\fixtures\cfg\SniffPass_original.cfg`, the adapter id replaced by an invented one of the same length) loads with the right values and saves to a new file byte for byte. That needed one fix: the recreation wrote Sort, Columns, WinPos in that order and the original writes WinPos, Columns, Sort, so a new `.cfg` came out in a different order. An existing `.cfg` was already updated in place.
+- Q-M13 and the save error. `WriteReport` creates the file with CreateFileW and writes through `rews::WriteAll`. A failed save now shows the original's box: `Error %d: %s`, caption `Error`, MB_ICONWARNING (`sub_14000AC4C`, `sub_140004CE0`). The recreation had been silent.
+- S-M7 and S-M20. The HTML report comes from `rews::CreateTempReport(L"spw", L".html")`, link-safe, and is deleted when the tool exits.
+- S-L34 and 1A-L4. Copy goes through `rews::CopyTextToClipboard` with `Privacy::Secret`, so copied passwords stay out of clipboard history and cloud sync.
+- XML (S-L10, lead decision). C0 controls other than tab, CR and LF are dropped from XML cells, so the file is well-formed. HTML keeps them as the original does.
+- Shared units: `narrow`, `htmlEscape` and `csvField` are now thin calls into `common\Escape.h` (same bytes, the narrowing still comes first), the toolbar erase handler is `rews::LightToolbarFrame`, B-L12 the find dialog is handed over only after `Create` succeeds. `Config.h` and the Column Settings dialog stay local (A-H1 asks to move them when touched, and the only `Config.h` change was the write order).
+- `/selftest` now fails when an export cannot be written, and the recreation-only `/s*` path exits 1 on a failed write.
+- 2B.S-M2 does not apply to SniffPass: its display cells are built once in `MakeRecord`, `column()` returns a reference, and the comparator only runs `_wcsicmp` on stored strings. Nothing is formatted per comparison, so the sort was left as it is.
+
+Validation:
+- `tests\SniffPassTests`, 101 checks in Debug and Release x64, Asan x64 (the plant case is skipped there because a copied exe cannot find the ASan runtime) and the Analyze build: RFC 4648 vectors, 2,000 random encodings against CryptStringToBinaryA, the eight non-canonical inputs as the original's bytes, the five shipped vectors, eleven negative and quirk vectors, fourteen hostile connections and 20,000 random fragment connections, the shared hostile sentinels in all seven formats (HTML and XML free of raw markup, XML parses with IXmlReader under DTD prohibition), the config round trip, the NmApi search and the WinPcap plant.
+- The shipped `/selftest` of the Release x64 build before and after this pass, run elevated through the launcher (one console flash, logged at 16:54:52): parser ALL PASS on both, and all seven export files plus the report are byte-identical.
+- No regress case: the original needs elevation and has no `/s*` switch, and `regress.ps1` has no elevated lane.
+
+## Deviations
+
+Recorded 2026-11-22. Earlier ones are in "Anything that did not match" above.
+- Fixed buffers. The original copies a line into 1022 characters, the user and password into 127, the IMAP tag into 30, and decodes into 1000 (HTTP) or 256 (SMTP) bytes. The recreation keeps every value whole.
+- HTML reports are deleted when the tool exits (S-M20, lead decision), because they hold passwords. The original writes `report.html` beside its exe, or in `%TEMP%` when the exe folder carries the read-only attribute, and leaves it. The recreation writes a uniquely named file in `%TEMP%`.
+- XML cells lose C0 controls other than tab, CR and LF.
+- Copied text is kept out of clipboard history and cloud sync.
+- The recreation-only `/s*` switches exit 1 when the file cannot be written, and `/selftest` fails on a write error.
+- A failed save shows the original's error box, which the recreation did not show before. This restores the original rather than departing from it.

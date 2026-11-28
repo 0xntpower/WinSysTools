@@ -10,6 +10,7 @@
 #include "MainFrame.h"
 #include "ResourceScan.h"
 #include "IconSave.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -74,9 +75,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
     if (runSaveLangFile(a)) return 0;
     if (runSave(a)) return 0;
 
-    ::OleInitialize(nullptr);              // SHBrowseForFolder / shell APIs
+    // SHBrowseForFolder with BIF_NEWDIALOGSTYLE needs an STA. The original calls no
+    // COM initialisation, so a failure here is not fatal (B-L2).
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
     PinToLightMode();
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{ sizeof(icc), 0xFFFF };
     ::InitCommonControlsEx(&icc);
 
@@ -103,6 +105,5 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
         _Module.RemoveMessageLoop();
     }
     _Module.Term();
-    ::OleUninitialize();
     return 0;
 }

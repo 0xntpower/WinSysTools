@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace strings
 {
@@ -30,7 +31,11 @@ namespace strings
         std::fflush(stdout);
     }
 
-    inline void PrintPrefix(const Config& cfg, const char* name, int offset, const char* offsetFormat)
+    // The original keeps 32-bit offsets, so past 4 GiB it prints the offset modulo
+    // 2^32 (checked on a 5 GiB sparse file). The offset is carried in 64 bits here
+    // so nothing overflows (S-L31), and printed in the original's two 32-bit forms:
+    // "%04u:" inside a window and "%04d:" at a window flush.
+    inline void PrintPrefix(const Config& cfg, const char* name, long long offset, bool flushForm)
     {
         if (cfg.showName)
         {
@@ -38,7 +43,15 @@ namespace strings
         }
         if (cfg.printOffset)
         {
-            std::fprintf(stdout, offsetFormat, offset);
+            const auto low = static_cast<unsigned int>(offset);
+            if (flushForm)
+            {
+                std::fprintf(stdout, "%04d:", static_cast<int>(low));
+            }
+            else
+            {
+                std::fprintf(stdout, "%04u:", low);
+            }
         }
     }
 
@@ -52,17 +65,18 @@ namespace strings
             return;
         }
 
-        ScopedHandle file(
+        const rews::UniqueFile file(
             CreateFileA(name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
-        if (!file.Valid())
+        if (!file)
         {
             std::fprintf(stdout, "\rFailed to open %s: ", name);
             const DWORD error = GetLastError();
             char* message = nullptr;
-            FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM, nullptr, error,
-                           MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&message), 0, nullptr);
+            FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                           nullptr, error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&message),
+                           0, nullptr);
+            const rews::UniqueLocal owned(message);
             std::fprintf(stdout, "%s\n", message != nullptr ? message : "");
-            LocalFree(message);
             return;
         }
 
@@ -72,7 +86,7 @@ namespace strings
         {
             LARGE_INTEGER move{};
             move.QuadPart = cfg.startOffset;
-            SetFilePointer(file.Get(), move.LowPart, &move.HighPart, FILE_BEGIN);
+            SetFilePointer(file.get(), move.LowPart, &move.HighPart, FILE_BEGIN);
         }
 
         DWORD firstRead = kChunkSize;
@@ -81,16 +95,19 @@ namespace strings
             firstRead = static_cast<DWORD>(cfg.maxBytes);
         }
 
-        char buffer[kBufferSize] = {};
+        char* const buffer = cfg.buffer.data();
         DWORD bytesRead = 0;
-        int base = 0;        // file position of buffer[0] relative to the scan start
+        long long base = 0;  // file position of buffer[0] relative to the scan start
         int asciiStart = -1; // buffer index where the live ASCII run began
         int uniStart = -1;   // buffer index where the live Unicode run began
 
-        if (!ReadFile(file.Get(), buffer, firstRead, &bytesRead, nullptr))
+        if (!ReadFile(file.get(), buffer, firstRead, &bytesRead, nullptr))
         {
             return;
         }
+        // The scan looks one byte past what was read. A fresh per-file buffer had
+        // zero there, and the shared one must too, not the last file's byte.
+        buffer[bytesRead] = '\0';
 
         DWORD nextRead = firstRead;
         do
@@ -105,9 +122,12 @@ namespace strings
             {
                 if (cfg.unicodeSearch && (asciiStart == -1 || pos - asciiStart < cfg.minLength))
                 {
+                    // The high byte may be the one past the read, the zeroed spare
+                    // byte of the buffer, as in the original.
                     const unsigned int wide =
                         static_cast<unsigned char>(buffer[i]) |
-                        (static_cast<unsigned int>(static_cast<unsigned char>(buffer[i + 1])) << 8);
+                        (static_cast<unsigned int>(static_cast<unsigned char>(cfg.buffer[static_cast<size_t>(i) + 1]))
+                         << 8);
                     if (IsPrintableWide(wide))
                     {
                         if (uniStart == -1)
@@ -121,7 +141,7 @@ namespace strings
                     {
                         if (pos - uniStart >= 2 * cfg.minLength)
                         {
-                            PrintPrefix(cfg, name, uniStart + base, "%04u:");
+                            PrintPrefix(cfg, name, uniStart + base, false);
                             for (int j = uniStart; j < i; j += 2)
                             {
                                 std::fputc(static_cast<unsigned char>(buffer[j]), stdout);
@@ -141,11 +161,8 @@ namespace strings
                         {
                             if (pos - asciiStart >= cfg.minLength)
                             {
-                                PrintPrefix(cfg, name, asciiStart + base, "%04u:");
-                                for (int k = asciiStart; k < i; ++k)
-                                {
-                                    std::fputc(static_cast<unsigned char>(buffer[k]), stdout);
-                                }
+                                PrintPrefix(cfg, name, asciiStart + base, false);
+                                std::fwrite(buffer + asciiStart, 1, static_cast<size_t>(i - asciiStart), stdout);
                                 std::fputc('\n', stdout);
                                 cfg.foundAny = true;
                             }
@@ -167,7 +184,7 @@ namespace strings
             if (cfg.unicodeSearch && ((bytesRead < kChunkSize && uniStart != -1) || uniStart == 0) &&
                 pos - uniStart >= 2 * cfg.minLength)
             {
-                PrintPrefix(cfg, name, uniStart + base, "%04d:");
+                PrintPrefix(cfg, name, uniStart + base, true);
                 for (int j = uniStart; j < pos; j += 2)
                 {
                     std::fputc(static_cast<unsigned char>(buffer[j]), stdout);
@@ -183,11 +200,8 @@ namespace strings
             if (cfg.asciiSearch && ((bytesRead < kChunkSize && asciiStart != -1) || asciiStart == 0) &&
                 pos - asciiStart >= cfg.minLength)
             {
-                PrintPrefix(cfg, name, asciiStart + base, "%04d:");
-                for (int k = asciiStart; k < pos; ++k)
-                {
-                    std::fputc(static_cast<unsigned char>(buffer[k]), stdout);
-                }
+                PrintPrefix(cfg, name, asciiStart + base, true);
+                std::fwrite(buffer + asciiStart, 1, static_cast<size_t>(pos - asciiStart), stdout);
                 if (asciiStart != 0)
                 {
                     std::fputc('\n', stdout);
@@ -196,7 +210,7 @@ namespace strings
                 cfg.foundAny = true;
             }
 
-            base += static_cast<int>(bytesRead);
+            base += static_cast<long long>(bytesRead);
 
             // On a full window with a run still open, rewind the file to the run
             // start and re-read from there so the run is seen whole. The base is
@@ -207,7 +221,7 @@ namespace strings
                 {
                     if (uniStart > 0)
                     {
-                        SetFilePointer(file.Get(), static_cast<LONG>(uniStart - static_cast<int>(kChunkSize)), nullptr,
+                        SetFilePointer(file.get(), static_cast<LONG>(uniStart - static_cast<int>(kChunkSize)), nullptr,
                                        FILE_CURRENT);
                         base += uniStart - static_cast<int>(bytesRead);
                         uniStart = 0;
@@ -215,7 +229,7 @@ namespace strings
                 }
                 else
                 {
-                    SetFilePointer(file.Get(), static_cast<LONG>(asciiStart - static_cast<int>(kChunkSize)), nullptr,
+                    SetFilePointer(file.get(), static_cast<LONG>(asciiStart - static_cast<int>(kChunkSize)), nullptr,
                                    FILE_CURRENT);
                     base += asciiStart - static_cast<int>(bytesRead);
                     asciiStart = 0;
@@ -227,7 +241,7 @@ namespace strings
             {
                 nextRead = static_cast<DWORD>(cfg.maxBytes - base);
             }
-        } while (ReadFile(file.Get(), buffer, nextRead, &bytesRead, nullptr));
+        } while (ReadFile(file.get(), buffer, nextRead, &bytesRead, nullptr));
     }
 
     [[nodiscard]] inline std::string DirectoryOf(const std::string& pattern)
@@ -238,6 +252,40 @@ namespace strings
             return std::string();
         }
         return pattern.substr(0, slash + 1);
+    }
+
+    // One enumeration of pattern. scanFiles scans each match. subdirs, when given,
+    // collects the subdirectories in enumeration order, so one pass serves both
+    // when the two patterns are the same (C-L7). A directory that is a reparse
+    // point (a junction or a directory link) is not descended into, so -s stays
+    // inside the tree it was given and cannot loop (S-L31).
+    inline void Enumerate(const std::string& pattern, Config& cfg, bool scanFiles, std::vector<std::string>* subdirs)
+    {
+        const std::string dir = DirectoryOf(pattern);
+        WIN32_FIND_DATAA find{};
+        const FindHandle handle(FindFirstFileExA(pattern.c_str(), FindExInfoStandard, &find, FindExSearchNameMatch,
+                                                 nullptr, FIND_FIRST_EX_LARGE_FETCH));
+        if (!handle)
+        {
+            return;
+        }
+        do
+        {
+            if (std::strcmp(find.cFileName, ".") == 0 || std::strcmp(find.cFileName, "..") == 0)
+            {
+                continue;
+            }
+            const std::string full = dir + find.cFileName;
+            if (scanFiles)
+            {
+                ScanFile(find.dwFileAttributes, full.c_str(), cfg);
+            }
+            if (subdirs != nullptr && (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (find.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+            {
+                subdirs->push_back(full);
+            }
+        } while (FindNextFileA(handle.get(), &find));
     }
 
     // Expand one path argument. A path with a wildcard, or any path under -s, is
@@ -276,39 +324,16 @@ namespace strings
             subdirPattern = filePattern;
         }
 
-        const std::string fileDir = DirectoryOf(filePattern);
-
-        WIN32_FIND_DATAA find{};
+        std::vector<std::string> subdirs;
+        const bool onePass = cfg.recurse && filePattern == subdirPattern;
+        Enumerate(filePattern, cfg, true, onePass ? &subdirs : nullptr);
+        if (cfg.recurse && !onePass)
         {
-            ScopedHandle handle(FindFirstFileA(filePattern.c_str(), &find));
-            if (handle.Valid())
-            {
-                do
-                {
-                    if (std::strcmp(find.cFileName, ".") != 0 && std::strcmp(find.cFileName, "..") != 0)
-                    {
-                        const std::string full = fileDir + find.cFileName;
-                        ScanFile(find.dwFileAttributes, full.c_str(), cfg);
-                    }
-                } while (FindNextFileA(handle.Get(), &find));
-            }
+            Enumerate(subdirPattern, cfg, false, &subdirs);
         }
-
-        if (cfg.recurse)
+        for (const std::string& sub : subdirs)
         {
-            const std::string subDir = DirectoryOf(subdirPattern);
-            ScopedHandle handle(FindFirstFileA(subdirPattern.c_str(), &find));
-            if (handle.Valid())
-            {
-                do
-                {
-                    if ((find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                        std::strcmp(find.cFileName, ".") != 0 && std::strcmp(find.cFileName, "..") != 0)
-                    {
-                        Walk(subDir + find.cFileName, cfg, false);
-                    }
-                } while (FindNextFileA(handle.Get(), &find));
-            }
+            Walk(sub, cfg, false);
         }
     }
 } // namespace strings

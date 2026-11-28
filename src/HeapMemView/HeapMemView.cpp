@@ -1,7 +1,6 @@
 // HeapMemView.cpp -- entry point. Recreation of HeapMemView v1.05 (x64).
-// WinMain mirrors the original sub_14000C614: it refuses pre-Windows 2000 systems,
-// handles /savelangfile and /deleteregkey as quit-early actions, and honours
-// /nosaveload. The GUI then runs the main window and its message loop.
+// WinMain mirrors the original sub_14000C614: it handles /savelangfile and
+// /deleteregkey as quit-early actions and honours /nosaveload. The GUI then runs the main window and its message loop.
 #include <atlbase.h>
 #include <atlapp.h>
 #include <vector>
@@ -9,6 +8,7 @@
 #include <fstream>
 #include "MainFrame.h"
 #include "Config.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -56,28 +56,14 @@ namespace
         ::RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\0xntpower\\HeapMemView");
     }
 
-    bool preVistaOrOlderUnsupported()
-    {
-        OSVERSIONINFOW vi{sizeof(vi)};
-#pragma warning(push)
-#pragma warning(disable : 4996)
-        ::GetVersionExW(&vi);
-#pragma warning(pop)
-        // The original requires Windows 2000 or later (platform NT, major >= 5).
-        return !(vi.dwPlatformId == VER_PLATFORM_WIN32_NT && vi.dwMajorVersion >= 5);
-    }
 } // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _In_ int nCmdShow)
 {
     const auto a = args();
 
-    if (preVistaOrOlderUnsupported())
-    {
-        ::MessageBoxW(nullptr, L"This utility cannot work on operating system earlier than Windows 2000", L"Error",
-                      MB_ICONERROR);
-        return 0;
-    }
+    // The original refuses systems older than Windows 2000 (GetVersionEx). The
+    // rebuild runs on Windows 10 and later only, so that check is gone (B-L5).
 
     if (hasSwitch(a, L"/savelangfile"))
     {
@@ -92,10 +78,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
     const bool noSaveLoad = hasSwitch(a, L"/nosaveload");
 
     PinToLightMode();
-    ::InitCommonControls();
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_COOL_CLASSES};
     ::InitCommonControlsEx(&icc);
-    ::CoInitialize(nullptr);
+    // STA for SHBrowseForFolder in Export Memory Data (B-L2).
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
 
     _Module.Init(nullptr, hInstance);
     {
@@ -116,6 +102,5 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR,
         _Module.RemoveMessageLoop();
     }
     _Module.Term();
-    ::CoUninitialize();
     return 0;
 }

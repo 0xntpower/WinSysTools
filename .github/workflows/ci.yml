@@ -1,0 +1,144 @@
+# CI for the rews recreations. Hosted runners only: the originals, the VM and the
+# elevated lanes stay local (see tests/README.md). Every action is pinned by commit SHA.
+# ci-ok is the single check a branch ruleset should require.
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  schedule:
+    - cron: '23 4 * * 1' # weekly, catches runner-image drift with no push
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  guard:
+    name: sensitive-data guard
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A child pwsh, so the script's own exit code is the step's result. Its last
+      # git grep exits 1 when nothing matches, which an in-process call would leak.
+      - name: tests/check-sensitive.ps1
+        run: pwsh -NoProfile -File tests/check-sensitive.ps1
+
+  build:
+    name: build matrix and hardening
+    # windows-latest and windows-2025 carry the v143 toolset without ATL.
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain (VS 2022 17.14 with v143 and ATL)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msb = & $vswhere -latest -version '[17.14,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msb) { throw 'No VS 2022 17.14 instance with the v143 tools and ATL on this runner' }
+          Write-Host "MSBuild: $msb"
+          & $msb -nologo -version
+          & $msb src/MIMEView/MIMEView.vcxproj -nologo -p:Configuration=Release -p:Platform=x64 -getProperty:VCToolsVersion -getProperty:TargetPlatformVersion -getProperty:WtlIncludeDir
+      # Every configuration of every src project with /t:Rebuild, any warning fails,
+      # then tests/check-hardening.ps1 over every binary it built. WTL is vendored,
+      # so nothing is downloaded.
+      - name: tests/build-matrix.ps1
+        run: pwsh -NoProfile -File tests/build-matrix.ps1 -Out "$env:RUNNER_TEMP\rews-build" -Throttle 4
+
+  tests:
+    name: unit tests (non-elevated)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Every tests/<Tool>Tests project, the shipped /selftest smoke checks and the
+      # integration scripts. No -Elevated: the elevated launcher exists only on the dev box.
+      - name: tests/run-tests.ps1
+        run: pwsh -NoProfile -File tests/run-tests.ps1 -Root "$env:RUNNER_TEMP\rews-tests"
+
+  format:
+    name: clang-format on changed lines (advisory)
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Only the lines a push or pull request changed, so finished tools are never
+      # reformatted (CLAUDE.md). The VS 2022 17.14 copy of clang-format is used, the
+      # same major as on the dev box. Findings are warnings and never fail the run.
+      - name: Check changed lines against .clang-format
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $cf = & $vswhere -latest -version '[17.14,18.0)' -find 'VC\Tools\Llvm\x64\bin\clang-format.exe' | Select-Object -First 1
+          if (-not $cf) {
+            Write-Host '::warning::clang-format from VS 2022 17.14 not found, format check skipped'
+            exit 0
+          }
+          $ver = "$(& $cf --version)"
+          Write-Host $ver
+          if ($ver -notmatch 'version 19\.') { Write-Host "::warning::expected clang-format 19 to match the dev box, got $ver" }
+          $base = $env:BASE
+          if (-not $base -or $base -match '^0+$') { $base = "$(git merge-base HEAD origin/main)" }
+          git cat-file -e "$base^{commit}" 2>$null
+          if ($LASTEXITCODE) {
+            Write-Host 'No base commit to compare with, format check skipped'
+            exit 0
+          }
+          $files = @(git diff --name-only --diff-filter=AMR $base HEAD -- '*.cpp' '*.h' | Where-Object { $_ -notmatch '^third_party/' })
+          $hits = 0
+          foreach ($f in $files) {
+            $ranges = @(git diff -U0 $base HEAD -- $f | ForEach-Object {
+                if ($_ -match '^@@ [^+]*\+(\d+)(?:,(\d+))? @@') {
+                  $start = [int]$Matches[1]
+                  $n = if ($Matches[2]) { [int]$Matches[2] } else { 1 }
+                  if ($n -gt 0) { "--lines=${start}:$($start + $n - 1)" }
+                }
+              })
+            if (-not $ranges.Count) { continue }
+            foreach ($line in (& $cf --dry-run --style=file @ranges $f 2>&1)) {
+              if ("$line" -match ':(\d+):(\d+): warning: (.*)$') {
+                Write-Host "::warning file=$f,line=$($Matches[1]),col=$($Matches[2])::$($Matches[3])"
+                $hits++
+              }
+            }
+          }
+          Write-Host "clang-format: $hits findings in $($files.Count) changed files (advisory)"
+          exit 0
+
+  ci-ok:
+    if: always()
+    needs: [guard, build, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required job passed
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for r in $RESULTS
+          do
+            [ "$r" = success ] || exit 1
+          done

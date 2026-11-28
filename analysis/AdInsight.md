@@ -24,12 +24,16 @@ Entry and bootstrap:
 - Command-line switches recovered: `-q`, `-o` (turn off capture), `-t`, `-run32`,
   `-s`, `-e`, `-d`, `-fps`, `-f <TraceFile>`, `-fi <IncludeString>`,
   `-fe <ExcludeString>`, `-?` (help), plus `-accepteula` and `/accepteula`.
+- The recreation reconstructs `-o` and `-accepteula` (both spellings), adds
+  `-inject <pid>` for validation, which the original does not have, and ignores
+  every other switch.
 
 EULA and registry (function `sub_140002F60`):
 - The license key is formed as `Software\Sysinternals\%s` with the app name
   `ADInsight`, so acceptance is stored at
-  `HKCU\Software\Sysinternals\ADInsight`, value `EulaAccepted` (REG_DWORD 1). A
-  suite-level `HKCU\Software\Sysinternals\EulaAccepted` is also honoured. The
+  `HKCU\Software\Sysinternals\ADInsight`, value `EulaAccepted` (REG_DWORD 1). The
+  check (`sub_1400036C0`) also honours `EulaAccepted` under HKLM and HKCU
+  `Software\Sysinternals`. The
   config save path uses both `Software\Sysinternals\AdInsight` and
   `Software\Sysinternals\ADInsight` spellings, which refer to the same key because
   the registry is case insensitive.
@@ -65,8 +69,8 @@ Operation decode (function `sub_140014DC0`, large):
   `SSPI`/`DIGEST` and the rest, `LDAP_MOD_ADD`/`DELETE`/`REPLACE`, and field names
   such as `DistinguishedName`, `Message` and `ResultMessage`.
 
-Main list columns (from a reference capture of the original, see
-`analysis/AdInsight-original.png`):
+Main list columns (from a reference capture of the original, whose image was not
+kept):
 `ID | Process | Request | Domain Controller | User | Input | Output | Result | Duration`,
 over a detail pane with columns `Parameters | In/Out | Value`.
 
@@ -103,8 +107,9 @@ Hook DLL `ADInsightDll.dll` (x64):
 - Each call is logged on entry (request phase) and on return (response phase) with
   the LDAP result code and a duration measured with `QueryPerformanceCounter`, so
   the GUI pairs them by sequence number.
-- The embedded DLL is the Release build, carried as the GUI's `BINRES` resource
-  id `1170` under `res/AdInsightDll.dll`.
+- The embedded DLL is the one built for the same configuration, carried as the
+  GUI's `BINRES` resource id `1170`. The project stages it in `$(IntDir)hook\`
+  before the resource compile (see Build).
 
 ## Security
 
@@ -123,14 +128,14 @@ Hook DLL `ADInsightDll.dll` (x64):
 
 Tiny test client `test/ldaptest.cpp` makes a loop of `ldap_initW`,
 `ldap_connect`, `ldap_simple_bind_sW` (placeholder DN and placeholder password),
-`ldap_search_sW` and `ldap_unbind` against `localhost:389`. Harness
-`validate.ps1`:
+`ldap_search_sW` and `ldap_unbind` against `localhost:389`. The harness was a
+scratch script that was not kept. Its steps were:
 1. Launched `AdInsight.exe -accepteula` (capture auto-on, pipe server up).
 2. Spawned `ldaptest.exe`, read its PID.
 3. Ran `AdInsight.exe -inject <pid>` to place the hook DLL into the test process.
 4. Confirmed the GUI captured the calls.
 
-Results (see `analysis/AdInsight-rebuild.png`):
+Results (the screenshot was not kept, the values below are what it showed):
 - Captured rows read through the listview: **9** calls, each from `ldaptest.exe`
   with the correct `Request` (`ldap_search_sW`, `ldap_initW`, `ldap_connect`,
   `ldap_simple_bind_sW`, `ldap_unbind`), the `Domain Controller` host for the
@@ -140,9 +145,8 @@ Results (see `analysis/AdInsight-rebuild.png`):
 - Toolbar `ToolbarWindow32` empty area sampled at RGB **240,240,240** (light,
   matching the original).
 - Main window geometry `1920 x 1023`, the same default size the original opens at
-  on this display (`analysis/AdInsight-original.png`).
-- About box renders the exact credit line and `Author: 0xntpower`
-  (`analysis/AdInsight-about.png`).
+  on this display.
+- About box renders the exact credit line and `Author: 0xntpower`.
 - Column layout matches the original one for one.
 
 ### Re-validated after the MainFrame.cpp split (2026-11-18)
@@ -173,9 +177,13 @@ All configurations build clean:
 - `AdInsight.vcxproj` (Application) Debug and Release.
 - `test/ldaptest.vcxproj` (console validation client) Debug and Release.
 
-Build order matters, because the GUI embeds the DLL: build the DLL, copy
-`AdInsightDll/x64/Release/ADInsightDll.dll` to `res/AdInsightDll.dll`, then build
-the GUI. The projects are not added to any solution.
+`AdInsight.vcxproj` references `AdInsightDll.vcxproj` and both are in
+`sysinternals.sln`. Build one configuration of the GUI and the DLL for that
+configuration is built first, then staged into `$(IntDir)hook\ADInsightDll.dll` by
+the `RewsStageHookDll` target, where rc.exe finds it through the resource include
+path. Nothing is copied into `res\`, so a stale or planted DLL there cannot be
+embedded (O-M6, since 2026-11-22). Before, a post-build step copied whichever DLL
+was built last into `res\`, and a Debug GUI could embed a Release DLL.
 
 ## Out of scope (stubbed and documented)
 
@@ -200,3 +208,72 @@ the GUI. The projects are not added to any solution.
 Deliberate deviation for safety, no visible change. `ExtractHookDll` reused any `%TEMP%\ADInsightDll.dll` whose size matched, and capture starts at launch, so an elevated AdInsight loaded and injected a DLL that any same-user process could plant. It now returns a `HookFile`. The file is reused only when its bytes equal the embedded resource, a freshly written copy is read back and compared, and the file stays open with write and delete sharing denied for the life of the GUI (or of the `-inject` run). Loads and injection use the locked handle's final path, so a link swapped in afterwards cannot redirect them.
 
 Validated with the Release build and `-inject 999999`, where extraction runs and the injection fails harmlessly. A same-size impostor is replaced with the real DLL, an identical copy is reused, and an impostor held open by another process is unlinked and replaced, with the holder left on the old file.
+
+## Review fix pass (2026-11-22)
+
+Rows from `.full-review\fix-index.md`, group G2, checked against `ADInsight64.exe` in IDA
+where behaviour was in question. Every run used only the benign `ldaptest` client
+against `localhost:389`, where nothing answers.
+
+- **Pipe server (S-M2).** `PipeServer.h` (moved out of `MainFrame.h`) creates each
+  instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`, one instance as in the original,
+  `PIPE_REJECT_REMOTE_CLIENTS`, and a protected DACL for the token owner and SYSTEM
+  only. A process that created `ADInsightPipe` first now makes capture fail with
+  `Could not create the capture pipe \\.\pipe\ADInsightPipe. Another program may
+  already be using it.` instead of sharing the name (tested with a second server).
+- **Pipe client (S-M2).** The hook DLL opens the pipe at identification level
+  (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`) and sends records only when
+  `GetNamedPipeServerProcessId` is the process that armed it. The GUI's own copy is
+  armed by `AdmonTraceInit`. An injected copy is armed by a new export,
+  `AdmonSetServer`, which the injector runs in the target with the GUI's pid. The
+  headless `-inject` path arms it with the pid of the running AdInsight window, or
+  leaves it unarmed when none runs.
+- **Injector (S-M26, B-L3).** A remote thread that does not end within the wait is
+  left alone with its memory, `STILL_ACTIVE` is never taken for a module, and the
+  load is confirmed by finding the DLL in the target with `EnumProcessModulesEx`. The
+  handles are `rews::UniqueHandle`.
+- **Hook install (S-M27).** `DllMain` starts a thread that installs the hooks, through
+  `InitOnceExecuteOnce`, so `LoadLibrary` and the module walk never run under the
+  loader lock, and the install runs once whether that thread or `AdmonTraceInit` comes
+  first.
+- **Long arguments (S-M15).** Every hook formats its detail with
+  `_snwprintf_s(..., _TRUNCATE, ...)`, so a long DN or filter is cut instead of ending
+  the monitored process.
+- **Records (S-L1, I-L1, Q-M17, B-L8).** The server terminates every text field of a
+  record before the window sees it (tested with unterminated fields, a wrong magic
+  and a short message). Records reach the window in batches through
+  `common\WorkerPost.h`, with no heap copy per record. The list is owner-data over the
+  stored rows, and a request's index entry goes once its response arrives. The server
+  thread is a `std::jthread`.
+- **Embedded hook DLL (O-M6, A-M10).** See Build. The staged and embedded bytes were
+  checked equal for Release x64 (146,432 bytes).
+- **Shared units.** EULA gate through `common\Eula.h` (A-M3) with the original's checks
+  from `sub_1400036C0` (HKLM and HKCU `Software\Sysinternals`, then the per-tool key,
+  any nonzero value, written on every accepted run). Before, HKLM was not read.
+  Settings through the shared `RegKey`, the toolbar erase through `LightToolbarFrame`
+  (A-H1).
+
+Validation:
+
+- `tests\AdInsightTests` (Debug, Release and Asan pass, the Analyze build is clean):
+  record termination, the owner and SYSTEM SDDL, the pipe server against hostile
+  records and a second server, the injector refusing a missing process.
+- `tests\AdInsightTests\integration.ps1`: a same-size impostor at
+  `%TEMP%\ADInsightDll.dll` is replaced with the embedded bytes by `-inject 999999` and
+  never loaded (T-H3), and ldaptest injected through the tool's injector reports
+  `ldap_initW`, `ldap_connect`, `ldap_simple_bind_sW`, `ldap_search_sW` and
+  `ldap_unbind` with `Credentials: (present)` and never the placeholder password
+  (T-L2).
+- GUI on the hidden desktop, previous build against this one, with ldaptest injected
+  by `-inject <pid>`: the same 7 rows, operation, user, result and input cells
+  identical. Frame 1920 x 1023 and toolbar 240,240,240 for both with the settings key
+  cleared.
+
+## Deviations
+
+- 2026-11-22: capture reports a pipe that another process created first (new message
+  box) instead of sharing it, and the hook DLL reports only to the process that armed
+  it. The `AdmonSetServer` export is new.
+- 2026-11-22, earlier the same day: the extracted hook DLL is reused only when its
+  bytes match and stays locked (see "Hook DLL extraction hardened").
+- Earlier: the out-of-scope items listed above.

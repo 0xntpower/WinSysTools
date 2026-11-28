@@ -29,22 +29,19 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
-    <IncludePath>C:\WTL10_10320_Release\Include;$(VCToolsInstallDir)atlmfc\include;$(IncludePath)</IncludePath>
-    <LibraryPath>$(VCToolsInstallDir)atlmfc\lib\$(PlatformTarget);$(LibraryPath)</LibraryPath>
+    <IncludePath>$(WtlIncludeDir);$(IncludePath)</IncludePath>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <WarningLevel>Level3</WarningLevel>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <ConformanceMode>false</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NOMINMAX;STRICT;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;STRICT;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>comctl32.lib;shell32.lib;advapi32.lib;comdlg32.lib;ole32.lib;oleaut32.lib;gdi32.lib;user32.lib;uxtheme.lib;activeds.lib;adsiid.lib;wldap32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>comctl32.lib;shell32.lib;advapi32.lib;comdlg32.lib;ole32.lib;oleaut32.lib;gdi32.lib;user32.lib;uxtheme.lib;activeds.lib;adsiid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -70,6 +67,7 @@
     <ClInclude Include="MainFrame.h" />
     <ClInclude Include="Dialogs.h" />
     <ClInclude Include="AdClient.h" />
+    <ClInclude Include="Settings.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

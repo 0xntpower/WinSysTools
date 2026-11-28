@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include "../common/CfgIni.h"
 #include "ResourceScan.h"
 #include "Columns.h"
 
@@ -23,14 +24,8 @@ struct AppConfig
     ScanOptions       search;                  // Search.*
     int               scanMode = 1;            // Search.ScanMode (1 files, 2 process)
 
-    std::wstring path() const
-    {
-        wchar_t buf[MAX_PATH];
-        GetModuleFileNameW(nullptr, buf, MAX_PATH);
-        std::wstring p = buf;
-        if (auto dot = p.find_last_of(L'.'); dot != std::wstring::npos) p.erase(dot);
-        return p + L".cfg";
-    }
+    // <exe path without extension>.cfg, at any path length.
+    std::wstring path() const { return cfgini::DefaultPath(); }
 
     static std::wstring toHex(const std::vector<BYTE>& bytes)
     {
@@ -58,17 +53,17 @@ struct AppConfig
         return out;
     }
 
-    void Load()
+    void Load() { Load(path()); }
+    void Save() { Save(path()); }
+
+    // Values are read at any length (cfgini). The hex blobs keep the original's
+    // "%02X" pairs with single spaces and no trailing space, which differs from
+    // cfgini::PutBlob, so the blob helpers stay local.
+    void Load(const std::wstring& f)
     {
-        const std::wstring f = path();
-        const wchar_t* S = L"General";
-        wchar_t buf[2048];
+        winPos = fromHex(cfgini::GetStr(f, L"WinPos"));
 
-        GetPrivateProfileStringW(S, L"WinPos", L"", buf, 2048, f.c_str());
-        winPos = fromHex(buf);
-
-        GetPrivateProfileStringW(S, L"Columns", L"", buf, 2048, f.c_str());
-        if (auto blob = fromHex(buf); blob.size() >= 4)
+        if (auto blob = fromHex(cfgini::GetStr(f, L"Columns")); blob.size() >= 4)
             for (size_t i = 0; i + 3 < blob.size(); i += 4)
             {
                 int width = blob[i] | (blob[i + 1] << 8);
@@ -76,59 +71,52 @@ struct AppConfig
                 if (col >= 0 && col < kColumnCount) columnWidths[col] = width;
             }
 
-        lvMode = GetPrivateProfileIntW(S, L"LVMode", 0, f.c_str());
-        sort = GetPrivateProfileIntW(S, L"Sort1", 0, f.c_str());
-        scanMode = GetPrivateProfileIntW(S, L"Search.ScanMode", 1, f.c_str());
-        saveCursorsAsIco = GetPrivateProfileIntW(S, L"Save.CursorsAsico", 0, f.c_str()) != 0;
+        lvMode = cfgini::GetInt(f, L"LVMode", 0);
+        sort = cfgini::GetInt(f, L"Sort1", 0);
+        scanMode = cfgini::GetInt(f, L"Search.ScanMode", 1);
+        saveCursorsAsIco = cfgini::GetInt(f, L"Save.CursorsAsico", 0) != 0;
 
-        GetPrivateProfileStringW(S, L"Save.Folder", L"", buf, 2048, f.c_str());
-        saveFolder = buf;
-        GetPrivateProfileStringW(S, L"Search.Wildcard", wildcard.c_str(), buf, 2048, f.c_str());
-        wildcard = buf;
+        saveFolder = cfgini::GetStr(f, L"Save.Folder");
+        wildcard = cfgini::GetStr(f, L"Search.Wildcard", wildcard.c_str());
 
-        search.icons = GetPrivateProfileIntW(S, L"Search.SearchIcons", 1, f.c_str()) != 0;
-        search.cursors = GetPrivateProfileIntW(S, L"Search.SearchCursors", 1, f.c_str()) != 0;
-        search.subdirs = GetPrivateProfileIntW(S, L"Search.SubDir", 0, f.c_str()) != 0;
-        search.filterSize = GetPrivateProfileIntW(S, L"Search.FindWidthHeight", 0, f.c_str()) != 0;
-        search.filterColor = GetPrivateProfileIntW(S, L"Search.FindColors", 0, f.c_str()) != 0;
-        search.width = GetPrivateProfileIntW(S, L"Search.FindWidthValue", 32, f.c_str());
-        search.height = GetPrivateProfileIntW(S, L"Search.FindHeightValue", 32, f.c_str());
-        search.colorBits = GetPrivateProfileIntW(S, L"Search.FindColorsValue", 8, f.c_str());
+        search.icons = cfgini::GetInt(f, L"Search.SearchIcons", 1) != 0;
+        search.cursors = cfgini::GetInt(f, L"Search.SearchCursors", 1) != 0;
+        search.subdirs = cfgini::GetInt(f, L"Search.SubDir", 0) != 0;
+        search.filterSize = cfgini::GetInt(f, L"Search.FindWidthHeight", 0) != 0;
+        search.filterColor = cfgini::GetInt(f, L"Search.FindColors", 0) != 0;
+        search.width = cfgini::GetInt(f, L"Search.FindWidthValue", 32);
+        search.height = cfgini::GetInt(f, L"Search.FindHeightValue", 32);
+        search.colorBits = cfgini::GetInt(f, L"Search.FindColorsValue", 8);
     }
 
-    void Save()
+    // Writes the keys in the original's order, so a new file matches it byte for byte.
+    void Save(const std::wstring& f) const
     {
-        const std::wstring f = path();
-        const wchar_t* S = L"General";
-        auto setInt = [&](const wchar_t* k, int v) {
-            WritePrivateProfileStringW(S, k, std::to_wstring(v).c_str(), f.c_str());
-        };
-
-        WritePrivateProfileStringW(S, L"WinPos", toHex(winPos).c_str(), f.c_str());
+        cfgini::PutStr(f, L"WinPos", toHex(winPos));
 
         std::vector<BYTE> blob;
         for (int c = 0; c < kColumnCount; ++c)
         {
-            blob.push_back(columnWidths[c] & 0xFF);
-            blob.push_back((columnWidths[c] >> 8) & 0xFF);
-            blob.push_back(c & 0xFF);
-            blob.push_back((c >> 8) & 0xFF);
+            blob.push_back(static_cast<BYTE>(columnWidths[c] & 0xFF));
+            blob.push_back(static_cast<BYTE>((columnWidths[c] >> 8) & 0xFF));
+            blob.push_back(static_cast<BYTE>(c & 0xFF));
+            blob.push_back(static_cast<BYTE>((c >> 8) & 0xFF));
         }
-        WritePrivateProfileStringW(S, L"Columns", toHex(blob).c_str(), f.c_str());
+        cfgini::PutStr(f, L"Columns", toHex(blob));
 
-        setInt(L"LVMode", lvMode);
-        setInt(L"Sort1", sort);
-        WritePrivateProfileStringW(S, L"Save.Folder", saveFolder.c_str(), f.c_str());
-        setInt(L"Save.CursorsAsico", saveCursorsAsIco ? 1 : 0);
-        WritePrivateProfileStringW(S, L"Search.Wildcard", wildcard.c_str(), f.c_str());
-        setInt(L"Search.FindColors", search.filterColor ? 1 : 0);
-        setInt(L"Search.FindWidthHeight", search.filterSize ? 1 : 0);
-        setInt(L"Search.SearchCursors", search.cursors ? 1 : 0);
-        setInt(L"Search.SearchIcons", search.icons ? 1 : 0);
-        setInt(L"Search.SubDir", search.subdirs ? 1 : 0);
-        setInt(L"Search.FindColorsValue", search.colorBits);
-        setInt(L"Search.FindHeightValue", search.height);
-        setInt(L"Search.FindWidthValue", search.width);
-        setInt(L"Search.ScanMode", scanMode);
+        cfgini::PutInt(f, L"LVMode", lvMode);
+        cfgini::PutInt(f, L"Sort1", sort);
+        cfgini::PutStr(f, L"Save.Folder", saveFolder);
+        cfgini::PutInt(f, L"Save.CursorsAsico", saveCursorsAsIco ? 1 : 0);
+        cfgini::PutStr(f, L"Search.Wildcard", wildcard);
+        cfgini::PutInt(f, L"Search.FindColors", search.filterColor ? 1 : 0);
+        cfgini::PutInt(f, L"Search.FindWidthHeight", search.filterSize ? 1 : 0);
+        cfgini::PutInt(f, L"Search.SearchCursors", search.cursors ? 1 : 0);
+        cfgini::PutInt(f, L"Search.SearchIcons", search.icons ? 1 : 0);
+        cfgini::PutInt(f, L"Search.SubDir", search.subdirs ? 1 : 0);
+        cfgini::PutInt(f, L"Search.FindColorsValue", search.colorBits);
+        cfgini::PutInt(f, L"Search.FindHeightValue", search.height);
+        cfgini::PutInt(f, L"Search.FindWidthValue", search.width);
+        cfgini::PutInt(f, L"Search.ScanMode", scanMode);
     }
 };

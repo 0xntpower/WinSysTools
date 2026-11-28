@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <cwchar>
+#include <cwctype>
 
 namespace ar
 {
@@ -76,13 +78,11 @@ namespace ar
             }
         }
 
-        // Hide Microsoft keys off a Microsoft signer or company. A verified
-        // signer that names Microsoft, or an unverified image whose company
-        // names Microsoft, counts as a Microsoft entry.
-        [[nodiscard]] bool IsMicrosoft() const
+        // The publisher name the filters read: the verified signer, or the
+        // version-info company when there is none.
+        [[nodiscard]] const std::wstring& PublisherName() const
         {
-            const std::wstring& who = (sig == SigState::Verified && !signer.empty()) ? signer : company;
-            return who.find(L"Microsoft") != std::wstring::npos;
+            return (sig == SigState::Verified && !signer.empty()) ? signer : company;
         }
     };
 
@@ -95,6 +95,53 @@ namespace ar
         Category category = Category::Logon;
         std::vector<AutorunEntry> entries;
     };
+
+    // The Hide Microsoft and Hide Windows tests, as the original runs them with
+    // signature verification on (Autoruns64.exe 0x1400588D0): the publisher
+    // name upper-cased must contain MICROSOFT, and for a Windows entry WINDOWS
+    // too, the image must be verified, and an image that is a script host or a
+    // loader (the original's list at 0x14010D440) is never hidden, since what it
+    // runs is in its arguments.
+    namespace detail
+    {
+        [[nodiscard]] inline std::wstring Upper(const std::wstring& s)
+        {
+            std::wstring u = s;
+            for (wchar_t& c : u)
+            {
+                c = static_cast<wchar_t>(std::towupper(c));
+            }
+            return u;
+        }
+
+        [[nodiscard]] inline bool IsScriptHost(const std::wstring& imagePath)
+        {
+            static constexpr const wchar_t* kHosts[] = {
+                L"\\CMD.EXE",     L"\\REGSVR32.EXE",     L"\\RUNDLL.EXE", L"\\RUNDLL32.EXE",
+                L"\\CSCRIPT.EXE", L"\\WSCRIPT.EXE",      L"\\POWERSHELL.EXE", L"\\PWSH.EXE",
+                L"\\MSHTA.EXE",   L"\\PCALUA.EXE",       L"\\SCRIPTRUNNER.EXE", L"\\INFDEFAULTINSTALL.EXE"};
+            const std::wstring upper = Upper(imagePath);
+            for (const wchar_t* h : kHosts)
+            {
+                if (upper.find(h) != std::wstring::npos)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    [[nodiscard]] inline bool IsMicrosoftEntry(const AutorunEntry& e)
+    {
+        return e.sig == SigState::Verified && detail::Upper(e.PublisherName()).find(L"MICROSOFT") != std::wstring::npos &&
+               !detail::IsScriptHost(e.imagePath);
+    }
+
+    [[nodiscard]] inline bool IsWindowsEntry(const AutorunEntry& e)
+    {
+        return IsMicrosoftEntry(e) && detail::Upper(e.PublisherName()).find(L"WINDOWS") != std::wstring::npos;
+    }
 
     inline const wchar_t* CategoryName(Category c)
     {

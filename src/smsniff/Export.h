@@ -35,7 +35,11 @@ struct ExportRequest
 std::string BuildReportA(const ExportRequest& req, ExportFormat format);
 
 // Write the report to a file with no byte-order mark. An empty path writes to stdout.
-bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
+// False on any create or write failure, with GetLastError set.
+[[nodiscard]] bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
+
+// The same into an open file, for a report made with rews::CreateTempReport.
+[[nodiscard]] bool WriteReport(void* file, const ExportRequest& req, ExportFormat format);
 
 // Map a /s* switch to a format. Returns false for anything else.
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out);

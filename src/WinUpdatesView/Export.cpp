@@ -4,6 +4,8 @@
 // is UTF-8 with a BOM.
 #include "Export.h"
 #include "Columns.h"
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
 #include <windows.h>
 #include <fstream>
 #include <algorithm>
@@ -11,6 +13,11 @@
 namespace
 {
     const wchar_t* kReportTitle = L"Windows Updates History";
+
+    // The original's credit line links to its nirsoft.net page. This one links
+    // to the recreation (D-H1, analysis\WinUpdatesView.md).
+    const wchar_t* kCredit = L"<br/><h4>Created by using <a href=\"https://github.com/0xntpower/WinSysTools\" "
+                             L"target=\"newwin\">Windows Updates History Viewer</a></h4>";
 
     std::wstring htmlEscape(const std::wstring& s)
     {
@@ -27,18 +34,11 @@ namespace
         return out;
     }
 
+    // As htmlEscape, and C0 controls other than tab, CR and LF are dropped, which
+    // XML 1.0 does not allow (S-L10, lead decision).
     std::wstring xmlEscape(const std::wstring& s)
     {
-        std::wstring out;
-        for (wchar_t c : s)
-            switch (c)
-            {
-            case L'&': out += L"&amp;"; break;
-            case L'<': out += L"&lt;"; break;
-            case L'>': out += L"&gt;"; break;
-            default:   out += c; break;
-            }
-        return out;
+        return rews::EscapeXml(s, rews::Quotes::Keep, rews::Controls::DropC0);
     }
 
     // The original's JSON writer only escapes the double quote. Newlines and
@@ -70,22 +70,20 @@ namespace
 
     // One HTML table cell's inner markup. URL values are turned into links and
     // empty values render as a non-breaking space, as the original does.
+    // The href value also escapes the double quote, so a URL cannot close the
+    // attribute (S-M18). The link text keeps the original's escaping.
     std::wstring htmlCell(const std::wstring& raw)
     {
         std::wstring esc = nlToBr(htmlEscape(raw));
         if (raw.rfind(L"http://", 0) == 0 || raw.rfind(L"https://", 0) == 0)
-            return L"<a href=\"" + esc + L"\">" + esc + L"</a>";
+            return L"<a href=\"" + nlToBr(rews::EscapeHtmlAttr(raw)) + L"\">" + esc + L"</a>";
         return esc.empty() ? std::wstring(L"&nbsp;") : esc;
     }
 
     // CSV field: quote when it contains a comma, quote or line break.
     std::wstring csvField(const std::wstring& s)
     {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos) return s;
-        std::wstring out = L"\"";
-        for (wchar_t c : s) { if (c == L'"') out += L'"'; out += c; }
-        out += L'"';
-        return out;
+        return rews::CsvField(s);
     }
 
     // XML element name from a column title: lowercase, spaces -> underscore.
@@ -181,7 +179,8 @@ std::wstring BuildReport(const std::vector<UpdateRecord>& items,
         out += L".mytable  td {padding: 5px ; border: 1px groove}\r\n";
         out += L".mytable th {padding: 10px; border: 1px groove;}\r\n";
         out += L"</style></head>\r\n<body>\r\n <h3>"; out += kReportTitle; out += L"</h3>\r\n";
-        out += L"<br/><h4>Created by using Windows Updates History Viewer</h4><p/><table style=\"width: ";
+        out += kCredit;
+        out += L"<p/><table style=\"width: ";
         out += std::to_wstring(total); out += L"px\" class=\"mytable\"><tr style=\"background-color:#E0E0E0;\">\r\n";
         for (int c : columns)
             out += L"<th style=\"width: " + std::to_wstring(kColumns[c].htmlWidth) + L"px\">" +
@@ -207,16 +206,18 @@ std::wstring BuildReport(const std::vector<UpdateRecord>& items,
         out += L".mytable  td {padding: 5px ; border: 1px groove}\r\n";
         out += L".mytable th {padding: 10px; border: 1px groove;}\r\n";
         out += L"</style></head>\r\n<body>\r\n <h3>"; out += kReportTitle; out += L"</h3>\r\n";
-        out += L"<br/><h4>Created by using Windows Updates History Viewer</h4><p/>\r\n";
+        out += kCredit;
+        out += L"<p/>";
         for (const auto& it : items)
         {
             out += L"<table class=\"mytable\">\r\n";
             for (int c : columns)
-                out += L"<tr><td style=\"background-color:#E0E0E0;\">" + std::wstring(kColumns[c].title) +
-                       L"</td><td style=\"background-color:#FFFFFF;\">" + htmlCell(it.column(c, d)) + L"</td></tr>\r\n";
-            out += L"</table><br>\r\n";
+                out += L"<tr><td style=\"font-weight:700;white-space: nowrap; background-color:#E0E0E0;\">" +
+                       std::wstring(kColumns[c].title) + L"</td><td style=\"background-color:#FFFFFF;\">" +
+                       htmlCell(it.column(c, d)) + L"</td></tr>\r\n";
+            out += L"</table><p/>\r\n";
         }
-        out += L"</body></html>";
+        out += L"\r\n</body></html>";
         break;
     }
     case ExportFormat::Xml:
@@ -255,33 +256,34 @@ std::wstring BuildReport(const std::vector<UpdateRecord>& items,
     return out;
 }
 
+std::string ReportBytes(const std::vector<UpdateRecord>& items,
+                        const std::vector<int>& columns,
+                        ExportFormat format,
+                        const ExportOptions& opt)
+{
+    const std::wstring body = BuildReport(items, columns, format, opt);
+    if (format == ExportFormat::Csv)
+    {
+        // CSV is UTF-8 with a BOM.
+        return std::string("\xEF\xBB\xBF") + toUtf8(body);
+    }
+    // Text, tab, HTML, XML and JSON are UTF-16LE with a BOM.
+    std::string out("\xFF\xFE");
+    out.append(reinterpret_cast<const char*>(body.data()), body.size() * sizeof(wchar_t));
+    return out;
+}
+
 bool WriteReport(const std::wstring& path,
                  const std::vector<UpdateRecord>& items,
                  const std::vector<int>& columns,
                  ExportFormat format,
                  const ExportOptions& opt)
 {
-    std::wstring body = BuildReport(items, columns, format, opt);
     std::ofstream f(path, std::ios::binary);
     if (!f) return false;
-
-    if (format == ExportFormat::Csv)
-    {
-        // CSV is UTF-8 with a BOM.
-        static const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
-        f.write(reinterpret_cast<const char*>(bom), 3);
-        std::string u8 = toUtf8(body);
-        f.write(u8.data(), static_cast<std::streamsize>(u8.size()));
-    }
-    else
-    {
-        // Text, tab, HTML, XML and JSON are UTF-16LE with a BOM.
-        static const unsigned char bom[2] = { 0xFF, 0xFE };
-        f.write(reinterpret_cast<const char*>(bom), 2);
-        f.write(reinterpret_cast<const char*>(body.data()),
-                static_cast<std::streamsize>(body.size() * sizeof(wchar_t)));
-    }
-    return f.good();
+    const std::string bytes = ReportBytes(items, columns, format, opt);
+    f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return rews::FlushOk(f);
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

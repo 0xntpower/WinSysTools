@@ -4,8 +4,8 @@
 // bodies are unchanged: the toolbar and status bar build, the owner-data upper
 // list, the draggable splitter, the lower-pane hex/ascii/url render, the export
 // and find commands, the config load and save, and the toolbar-light fix
-// (PinToolbarLight after the toolbar is made, OnEraseBkgnd filling the frame
-// with button-face).
+// (PinToolbarLight after the toolbar is made, and rews::LightToolbarFrame filling
+// the frame with button-face).
 #include "MainFrame.h"
 
 #include "Columns.h"
@@ -15,10 +15,13 @@
 #include "Dialogs.h"
 #include "PcapLoader.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <fstream>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -33,11 +36,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
         return TRUE;
     }
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
-}
-
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
 }
 
 // ---- creation -------------------------------------------------------
@@ -305,9 +303,11 @@ void CMainFrame::Rebuild()
 
 void CMainFrame::ApplyFilterAndSort()
 {
+    // The view holds indices into m_all, so filtering never copies a payload (2B.S-M1).
     m_view.clear();
-    for (const Connection& c : m_all)
+    for (size_t i = 0; i < m_all.size(); ++i)
     {
+        const Connection& c = m_all[i];
         if (c.protocol == PROTO_TCP && !m_cfg.displayTcp)
         {
             continue;
@@ -320,36 +320,52 @@ void CMainFrame::ApplyFilterAndSort()
         {
             continue;
         }
-        m_view.push_back(c);
+        m_view.push_back(i);
     }
     SortView();
-    m_list.SetItemCount((int)m_view.size());
+    m_list.SetItemCount(static_cast<int>(m_view.size()));
     m_list.Invalidate();
+    m_renderedItem = -1;
     RenderLower();
     UpdateStatus();
 }
 
 void CMainFrame::SortView()
 {
-    int col = m_cfg.cols.sortColumn;
-    bool asc = m_cfg.cols.sortAscending;
-    DisplayOptions d = disp();
-    std::stable_sort(m_view.begin(), m_view.end(),
-                     [&](const Connection& a, const Connection& b)
+    // Each key is computed once per row, then the indices are sorted with the same
+    // comparison as before, so the order does not change (2B.S-M2). A numeric column
+    // compares numbers, any other the formatted text with _wcsicmp.
+    const int col = m_cfg.cols.sortColumn;
+    const bool asc = m_cfg.cols.sortAscending;
+    const DisplayOptions d = disp();
+    const size_t n = m_view.size();
+    std::vector<long long> num(n, 0);
+    std::vector<std::wstring> text(n);
+    bool numeric = false;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const Connection& c = m_all[m_view[i]];
+        num[i] = c.sortKey(col, numeric);
+        if (!numeric)
+        {
+            text[i] = c.column(col, d);
+        }
+    }
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b)
                      {
-                         bool na = false, nb = false;
-                         long long ka = a.sortKey(col, na), kb = b.sortKey(col, nb);
-                         int c;
-                         if (na && nb)
-                         {
-                             c = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
-                         }
-                         else
-                         {
-                             c = _wcsicmp(a.column(col, d).c_str(), b.column(col, d).c_str());
-                         }
+                         const int c = numeric ? ((num[a] < num[b]) ? -1 : (num[a] > num[b]) ? 1 : 0)
+                                               : _wcsicmp(text[a].c_str(), text[b].c_str());
                          return asc ? (c < 0) : (c > 0);
                      });
+    std::vector<size_t> sorted(n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        sorted[i] = m_view[order[i]];
+    }
+    m_view = std::move(sorted);
 }
 
 void CMainFrame::LoadPacketsFromFile(const std::wstring& path)
@@ -370,96 +386,17 @@ void CMainFrame::LoadPacketsFromFile(const std::wstring& path)
 void CMainFrame::RenderLower()
 {
     int sel = m_list.GetNextItem(-1, LVNI_FOCUSED);
-    if (sel < 0 || sel >= (int)m_view.size())
+    if (sel < 0 || sel >= static_cast<int>(m_view.size()))
     {
+        m_renderedItem = -1;
         m_lower.SetWindowTextW(L"");
         return;
     }
-    const std::vector<uint8_t>& data = m_view[sel].payload;
-
-    std::wstring text;
-    int mode = m_cfg.displayMode;
-    if (mode == 1) // Automatic: hex when control bytes are present, otherwise ascii
-    {
-        bool binary = false;
-        for (uint8_t b : data)
-        {
-            if (b < 0x20 && b != '\r' && b != '\n' && b != '\t')
-            {
-                binary = true;
-                break;
-            }
-        }
-        mode = binary ? 3 : 2;
-    }
-
-    if (mode == 4) // URL List
-    {
-        std::string s(data.begin(), data.end());
-        for (const char* key : {"http://", "https://"})
-        {
-            size_t p = 0;
-            while ((p = s.find(key, p)) != std::string::npos)
-            {
-                size_t e = p;
-                while (e < s.size() && s[e] > 0x20 && s[e] != '"' && s[e] != '\'')
-                {
-                    ++e;
-                }
-                std::string url = s.substr(p, e - p);
-                text.append(url.begin(), url.end());
-                text += L"\r\n";
-                p = e;
-            }
-        }
-    }
-    else if (mode == 2) // Ascii
-    {
-        for (uint8_t b : data)
-        {
-            if (b == '\r' || b == '\n' || b == '\t')
-            {
-                text += (wchar_t)b;
-            }
-            else if (b >= 0x20 && b < 0x7F)
-            {
-                text += (wchar_t)b;
-            }
-            else
-            {
-                text += L'.';
-            }
-        }
-    }
-    else // Hex dump
-    {
-        wchar_t line[128];
-        for (size_t off = 0; off < data.size(); off += 16)
-        {
-            std::wstring hex, asc;
-            for (size_t i = 0; i < 16; ++i)
-            {
-                if (off + i < data.size())
-                {
-                    uint8_t b = data[off + i];
-                    swprintf(line, 128, L"%02X ", b);
-                    hex += line;
-                    asc += (b >= 0x20 && b < 0x7F) ? (wchar_t)b : L'.';
-                }
-                else
-                {
-                    hex += L"   ";
-                }
-            }
-            swprintf(line, 128, L"%08X  ", (unsigned)off);
-            text += line + hex + L" " + asc + L"\r\n";
-        }
-    }
-    if (text.empty())
-    {
-        text = L"(no data in this conversation)";
-    }
-    m_lower.SetWindowTextW(text.c_str());
+    m_renderedItem = sel;
+    const Connection& conn = viewAt(sel);
+    m_lower.SetWindowTextW(LowerPaneText(conn, LowerPaneOptions{m_cfg.displayMode, m_cfg.hexDumpMaxSize,
+                                                                m_cfg.maxDataSizeDisplay, m_cfg.autoModeCharsToCheck})
+                               .c_str());
 }
 
 // ---- owner-data -----------------------------------------------------
@@ -477,7 +414,7 @@ LRESULT CMainFrame::OnGetDispInfo(int, LPNMHDR p, BOOL&)
         return 0;
     }
     int col = (di->item.iSubItem < (int)m_cfg.cols.visible.size()) ? m_cfg.cols.visible[di->item.iSubItem] : 0;
-    text = m_view[item].column(col, disp());
+    text = viewAt(item).column(col, disp());
     di->item.pszText = const_cast<LPWSTR>(text.c_str());
     return 0;
 }
@@ -505,9 +442,15 @@ LRESULT CMainFrame::OnColumnClick(int, LPNMHDR p, BOOL&)
     return 0;
 }
 
-LRESULT CMainFrame::OnItemChanged(int, LPNMHDR, BOOL&)
+LRESULT CMainFrame::OnItemChanged(int, LPNMHDR p, BOOL&)
 {
-    RenderLower();
+    // LVN_ITEMCHANGED fires for every row whose state changes, twice per arrow key. The
+    // lower pane is rebuilt only when the focused row is a different one (2B.S-M3).
+    const auto* nm = reinterpret_cast<const NMLISTVIEW*>(p);
+    if ((nm->uChanged & LVIF_STATE) != 0 && (nm->uNewState & LVIS_FOCUSED) != 0 && nm->iItem != m_renderedItem)
+    {
+        RenderLower();
+    }
     UpdateStatus();
     return 0;
 }
@@ -568,7 +511,7 @@ ExportRequest CMainFrame::buildRequest()
     DisplayOptions d = disp();
     r.cell = [this, d](int row, int col)
     {
-        return m_view[row].column(col, d);
+        return viewAt(row).column(col, d);
     };
     return r;
 }
@@ -597,9 +540,14 @@ LRESULT CMainFrame::OnSavePackets(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    std::vector<uint8_t> bytes = BuildSspBytes(m_packets, m_captureIp);
-    std::ofstream f(dlg.m_szFileName, std::ios::binary);
-    f.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+    // Streamed packet by packet with checked writes (2B.S-L1). A failure shows the
+    // original's error box.
+    const rews::UniqueFile f{::CreateFileW(dlg.m_szFileName, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (!f || !WriteSspFile(f.get(), m_packets, m_captureIp))
+    {
+        ShowError(::GetLastError());
+    }
     return 0;
 }
 
@@ -612,25 +560,46 @@ LRESULT CMainFrame::OnSaveSummaries(WORD, WORD, HWND, BOOL&)
                     L"Comma Delimited Text File (*.csv)\0*.csv\0",
                     m_hWnd);
     dlg.m_ofn.lpstrTitle = L"Select a filename to save";
-    dlg.m_ofn.nFilterIndex = m_cfg.saveFilterIndex;
+    dlg.m_ofn.nFilterIndex = m_cfg.saveFilterIndex > 0 ? m_cfg.saveFilterIndex : 1;
     if (dlg.DoModal() != IDOK)
     {
         return 0;
     }
     m_cfg.saveFilterIndex = dlg.m_ofn.nFilterIndex;
-    WriteReport(dlg.m_szFileName, buildRequest(), FormatFromFilterIndex(dlg.m_ofn.nFilterIndex));
+    if (!WriteReport(dlg.m_szFileName, buildRequest(), FormatFromFilterIndex(dlg.m_ofn.nFilterIndex)))
+    {
+        ShowError(::GetLastError());
+    }
     return 0;
+}
+
+// "Error %d: %s" with the system text, caption "Error", MB_ICONWARNING, the original's
+// shared error box (its "Error %d: %s" string).
+void CMainFrame::ShowError(DWORD code)
+{
+    wchar_t* sys = nullptr;
+    const DWORD n = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                     nullptr, code, 0, reinterpret_cast<LPWSTR>(&sys), 0, nullptr);
+    std::wstring msg = L"Error " + std::to_wstring(static_cast<int>(code)) + L": ";
+    msg += (n != 0 && sys != nullptr) ? sys : L"Unknown Error";
+    if (sys != nullptr)
+    {
+        ::LocalFree(sys);
+    }
+    MessageBoxW(msg.c_str(), L"Error", MB_OK | MB_ICONWARNING);
 }
 
 LRESULT CMainFrame::OnHtmlReport(WORD, WORD, HWND, BOOL&)
 {
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"sns", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
-    WriteReport(html, buildRequest(), ExportFormat::HtmlHorizontal);
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // Created link-safe in %TEMP% (S-M7) and written through the handle it returns.
+    auto report = rews::CreateTempReport(L"sns", L".html");
+    if (!report || !WriteReport(report->file.get(), buildRequest(), ExportFormat::HtmlHorizontal))
+    {
+        ShowError(::GetLastError());
+        return 0;
+    }
+    report->file.reset();
+    ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return 0;
 }
 
@@ -649,12 +618,18 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         return base.cell(rows[row], col);
     };
-    std::string ansi = BuildReportA(r, ExportFormat::Tab);
+    const std::string ansi = BuildReportA(r, ExportFormat::Tab);
     std::wstring wide;
-    int n = ::MultiByteToWideChar(CP_ACP, 0, ansi.data(), (int)ansi.size(), nullptr, 0);
-    wide.resize(n);
-    ::MultiByteToWideChar(CP_ACP, 0, ansi.data(), (int)ansi.size(), wide.data(), n);
-    CopyToClipboard(wide);
+    const int n = ::MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), nullptr, 0);
+    if (n > 0)
+    {
+        wide.resize(static_cast<size_t>(n));
+        if (::MultiByteToWideChar(CP_ACP, 0, ansi.data(), static_cast<int>(ansi.size()), wide.data(), n) != n)
+        {
+            wide.clear();
+        }
+    }
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, wide));
     return 0;
 }
 
@@ -682,7 +657,7 @@ LRESULT CMainFrame::OnProperties(WORD, WORD, HWND, BOOL&)
     DisplayOptions d = disp();
     for (int c : m_cfg.cols.visible)
     {
-        rows.emplace_back(kColumns[c].title, m_view[i].column(c, d));
+        rows.emplace_back(kColumns[c].title, viewAt(i).column(c, d));
     }
     CPropertiesDlg(std::move(rows)).DoModal(m_hWnd);
     return 0;
@@ -958,8 +933,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
-    m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    // The dialog deletes itself once its window exists, so it is handed over only after
+    // Create succeeded (B-L12).
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0;
+    }
+    m_pFind = dlg.release();
     return 0;
 }
 void CMainFrame::OnFindReplaceMsg(LPARAM lParam)
@@ -991,7 +972,7 @@ void CMainFrame::FindText(const std::wstring& what, bool down)
         int i = down ? (start + step) % n : ((start - step) % n + n) % n;
         for (int c : m_cfg.cols.visible)
         {
-            std::wstring v = m_view[i].column(c, d);
+            std::wstring v = viewAt(i).column(c, d);
             std::transform(v.begin(), v.end(), v.begin(), towlower);
             if (v.find(needle) != std::wstring::npos)
             {
@@ -1037,23 +1018,6 @@ void CMainFrame::SyncChecks()
     chk(ID_PROTO_UDP, m_cfg.displayUdp);
     chk(ID_PROTO_ICMP, m_cfg.displayIcmp);
     menu.CheckMenuRadioItem(ID_MODE_AUTO, ID_MODE_URL, ID_MODE_AUTO + (m_cfg.displayMode - 1), MF_BYCOMMAND);
-}
-
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
 }
 
 void CMainFrame::OnDestroy()

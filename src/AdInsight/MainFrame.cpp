@@ -5,18 +5,20 @@
 // the pipe record handling that pairs requests with responses, the report list
 // and detail pane, the draggable splitter, the find, clear, copy, save, font
 // and always-on-top commands, the config load and save, and the toolbar-light
-// fix (PinToolbarLight after the toolbar is made, OnEraseBkgnd filling the
-// frame with button-face).
+// fix (PinToolbarLight after the toolbar is made, the LightToolbarFrame mixin
+// filling the frame with button-face).
 #include "MainFrame.h"
 
 #include "TraceProtocol.h"
 #include "Injector.h"
 #include "Dialogs.h"
-#include "Eula.h"
 #include "../common/UiUtil.h"
+#include "../common/RegKey.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,11 +31,6 @@ BOOL CMainFrame::PreTranslateMessage(MSG* pMsg)
     return CFrameWindowImpl<CMainFrame>::PreTranslateMessage(pMsg);
 }
 
-LRESULT CMainFrame::OnEraseBkgnd(CDCHandle dc)
-{
-    return FillFrameBtnFace(m_hWnd, dc);
-}
-
 // ---- creation -----------------------------------------------------------
 int CMainFrame::OnCreate(LPCREATESTRUCT)
 {
@@ -44,7 +41,8 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     CreateSimpleStatusBar();
 
     m_list.Create(m_hWnd, rcDefault, nullptr,
-                  WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL, 0, IDC_LIST);
+                  WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_OWNERDATA, 0,
+                  IDC_LIST);
     m_list.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER);
     BuildColumns();
 
@@ -160,22 +158,37 @@ void CMainFrame::BuildColumns()
 }
 
 // ---- record handling ----------------------------------------------------
-LRESULT CMainFrame::OnRecord(UINT, WPARAM, LPARAM lp, BOOL&)
+// One wake-up per batch (I-L1): every record received so far is applied, then
+// the owner-data list is resized and scrolled once.
+LRESULT CMainFrame::OnRecord(UINT, WPARAM, LPARAM, BOOL&)
 {
-    auto* rec = reinterpret_cast<adin::TraceRecord*>(lp);
-    if (rec == nullptr)
+    const std::vector<adin::TraceRecord> batch = m_pipe.Take();
+    if (batch.empty())
     {
         return 0;
     }
-    if (static_cast<adin::Phase>(rec->phase) == adin::Phase::Request)
+    const size_t before = m_rows.size();
+    for (const adin::TraceRecord& rec : batch)
     {
-        AddRequest(*rec);
+        if (static_cast<adin::Phase>(rec.phase) == adin::Phase::Request)
+        {
+            AddRequest(rec);
+        }
+        else
+        {
+            MergeResponse(rec);
+        }
     }
-    else
+    const int count = static_cast<int>(m_rows.size());
+    if (m_rows.size() != before)
     {
-        MergeResponse(*rec);
+        m_list.SetItemCountEx(count, LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+        if (m_autoscroll && count > 0)
+        {
+            m_list.EnsureVisible(count - 1, FALSE);
+        }
     }
-    delete rec;
+    m_list.Invalidate(FALSE); // responses change cells of rows already shown
     UpdateStatus();
     return 0;
 }
@@ -191,29 +204,8 @@ bool CMainFrame::IsConnectOp(const wchar_t* op)
 
 void CMainFrame::AddRequest(const adin::TraceRecord& rec)
 {
-    const int i = static_cast<int>(m_rows.size());
-    m_rows.push_back(rec);
-    m_seqIndex[rec.seq] = i;
-
-    wchar_t buf[32] = {};
-    swprintf_s(buf, L"%u", rec.seq);
-    m_list.InsertItem(i, buf);               // ID
-    m_list.SetItemText(i, 1, rec.process);   // Process
-    m_list.SetItemText(i, 2, rec.operation); // Request
-    if (IsConnectOp(rec.operation))          // Domain Controller
-    {
-        m_list.SetItemText(i, 3, rec.dn);
-    }
-    if (IsBindOp(rec.operation)) // User (bind DN)
-    {
-        m_list.SetItemText(i, 4, rec.dn);
-    }
-    m_list.SetItemText(i, 5, rec.detail); // Input (request parameters)
-
-    if (m_autoscroll)
-    {
-        m_list.EnsureVisible(i, FALSE);
-    }
+    m_seqIndex[rec.seq] = m_rows.size();
+    m_rows.push_back(Row{rec, false});
 }
 
 void CMainFrame::MergeResponse(const adin::TraceRecord& rec)
@@ -223,25 +215,81 @@ void CMainFrame::MergeResponse(const adin::TraceRecord& rec)
     {
         return;
     }
-    const int i = it->second;
-    if (i < 0 || i >= static_cast<int>(m_rows.size()))
+    const size_t i = it->second;
+    m_seqIndex.erase(it); // one response per request, so the entry is done
+    if (i >= m_rows.size())
     {
         return;
     }
-    m_rows[i].resultCode = rec.resultCode;
-    m_rows[i].durationUs = rec.durationUs;
-    wchar_t buf[32] = {};
-    swprintf_s(buf, L"%d", rec.resultCode);
-    m_list.SetItemText(i, 7, buf); // Result
-    swprintf_s(buf, L"%llu", static_cast<unsigned long long>(rec.durationUs));
-    m_list.SetItemText(i, 8, buf); // Duration
+    m_rows[i].rec.resultCode = rec.resultCode;
+    m_rows[i].rec.durationUs = rec.durationUs;
+    m_rows[i].responded = true;
 
-    if (m_list.GetSelectedIndex() == i)
+    if (m_list.GetSelectedIndex() == static_cast<int>(i))
     {
-        ShowDetail(i);
+        ShowDetail(static_cast<int>(i));
     }
 }
 
+// The cells as the list showed them when it held its own text: Domain
+// Controller only for connect calls, User only for binds, Result and Duration
+// once the response has arrived.
+std::wstring CMainFrame::CellText(const Row& row, int col) const
+{
+    const adin::TraceRecord& r = row.rec;
+    wchar_t buf[32] = {};
+    switch (col)
+    {
+    case 0:
+        swprintf_s(buf, L"%u", r.seq);
+        return buf;
+    case 1:
+        return r.process;
+    case 2:
+        return r.operation;
+    case 3:
+        return IsConnectOp(r.operation) ? std::wstring(r.dn) : std::wstring();
+    case 4:
+        return IsBindOp(r.operation) ? std::wstring(r.dn) : std::wstring();
+    case 5:
+        return r.detail;
+    case 7:
+        if (row.responded)
+        {
+            swprintf_s(buf, L"%d", r.resultCode);
+            return buf;
+        }
+        return {};
+    case 8:
+        if (row.responded)
+        {
+            swprintf_s(buf, L"%llu", static_cast<unsigned long long>(r.durationUs));
+            return buf;
+        }
+        return {};
+    default:
+        return {};
+    }
+}
+
+LRESULT CMainFrame::OnGetDispInfo(int, LPNMHDR p, BOOL& handled)
+{
+    if (p->hwndFrom != m_list.m_hWnd)
+    {
+        handled = FALSE;
+        return 0;
+    }
+    auto* di = reinterpret_cast<NMLVDISPINFOW*>(p);
+    const int item = di->item.iItem;
+    if (item < 0 || static_cast<size_t>(item) >= m_rows.size() || (di->item.mask & LVIF_TEXT) == 0)
+    {
+        return 0;
+    }
+    static std::wstring text;
+    text = CellText(m_rows[static_cast<size_t>(item)], di->item.iSubItem);
+    di->item.pszText = const_cast<LPWSTR>(text.c_str());
+    return 0;
+}
 std::wstring CMainFrame::FormatTime(uint64_t ft100ns)
 {
     if (ft100ns == 0)
@@ -293,7 +341,7 @@ void CMainFrame::ShowDetail(int i)
     {
         return;
     }
-    const adin::TraceRecord& r = m_rows[i];
+    const adin::TraceRecord& r = m_rows[static_cast<size_t>(i)].rec;
     std::wstring t;
     t += L"Operation:\t";
     t += r.operation;
@@ -342,7 +390,7 @@ void CMainFrame::StartCapture()
             return;
         }
     }
-    if (!m_pipe.Start(m_hWnd))
+    if (!m_pipe.Start(m_hWnd)) // a create failure later arrives as kMsgError
     {
         ::MessageBoxW(m_hWnd, L"Could not open the capture pipe.", L"AdInsight error", MB_ICONERROR);
         return;
@@ -351,7 +399,7 @@ void CMainFrame::StartCapture()
     // LoadLibrary plus AdmonTraceInit plus AdmonMonitorStart sequence.
     if (m_hook.module == nullptr)
     {
-        adin::LoadSelf(m_hookFile.path, m_hook);
+        static_cast<void>(adin::LoadSelf(m_hookFile.path, m_hook)); // a failed load leaves the exports null
     }
     if (m_hook.traceInit != nullptr)
     {
@@ -383,9 +431,9 @@ LRESULT CMainFrame::OnAutoscroll(WORD, WORD, HWND, BOOL&)
 
 LRESULT CMainFrame::OnClear(WORD, WORD, HWND, BOOL&)
 {
-    m_list.DeleteAllItems();
     m_rows.clear();
     m_seqIndex.clear();
+    m_list.SetItemCount(0);
     m_detail.SetWindowTextW(L"");
     UpdateStatus();
     return 0;
@@ -410,7 +458,7 @@ LRESULT CMainFrame::OnInject(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    if (!m_hookFile.valid() || !adin::InjectIntoPid(pid, m_hookFile.path))
+    if (!m_hookFile.valid() || !adin::InjectIntoPid(pid, m_hookFile.path, ::GetCurrentProcessId()))
     {
         ::MessageBoxW(m_hWnd, L"Injection into the target process failed.", L"AdInsight", MB_ICONWARNING);
     }
@@ -431,7 +479,7 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
     for (int step = 1; step <= count; ++step)
     {
         const int i = (start + step) % count;
-        if (RowMatches(m_rows[i], needle))
+        if (RowMatches(m_rows[static_cast<size_t>(i)].rec, needle))
         {
             m_list.SelectItem(i);
             m_list.EnsureVisible(i, FALSE);
@@ -456,7 +504,7 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
-    const adin::TraceRecord& r = m_rows[i];
+    const adin::TraceRecord& r = m_rows[static_cast<size_t>(i)].rec;
     std::wstring line = std::wstring(r.operation) + L"\t" + r.process + L"\t" + r.dn + L"\t" + r.detail;
     CopyToClipboard(line);
     return 0;
@@ -515,8 +563,9 @@ void CMainFrame::SaveToFile(const wchar_t* path)
         ::WriteFile(f, s.data(), static_cast<DWORD>(s.size() * sizeof(wchar_t)), &written, nullptr);
     };
     emit(L"#\tProcess\tPID\tOperation\tDN\tTime\tResult\tDuration(us)\r\n");
-    for (const adin::TraceRecord& r : m_rows)
+    for (const Row& row : m_rows)
     {
+        const adin::TraceRecord& r = row.rec;
         wchar_t head[64] = {};
         swprintf_s(head, L"%u\t", r.seq);
         std::wstring line = head;
@@ -710,58 +759,51 @@ void CMainFrame::OnLButtonUp(UINT, CPoint)
 }
 
 // ---- config -------------------------------------------------------------
+// HKCU\Software\Sysinternals\ADInsight, through the shared RegKey. The DWORD
+// values are read with no type check, as before.
 void CMainFrame::LoadConfig()
 {
-    HKEY k = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kCfgKey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+    rews::RegKey k;
+    if (!k.open(HKEY_CURRENT_USER, kCfgKey, KEY_QUERY_VALUE))
     {
         return;
     }
-    DWORD v = 0;
-    DWORD cb = sizeof(v);
-    DWORD type = 0;
-    if (::RegQueryValueExW(k, L"Autoscroll", nullptr, &type, reinterpret_cast<LPBYTE>(&v), &cb) == ERROR_SUCCESS)
+    if (const std::optional<DWORD> v = k.queryFlags(L"Autoscroll"))
     {
-        m_autoscroll = v != 0;
+        m_autoscroll = *v != 0;
     }
-    cb = sizeof(v);
-    if (::RegQueryValueExW(k, L"AlwaysOnTop", nullptr, &type, reinterpret_cast<LPBYTE>(&v), &cb) == ERROR_SUCCESS)
+    if (const std::optional<DWORD> v = k.queryFlags(L"AlwaysOnTop"))
     {
-        m_alwaysOnTop = v != 0;
+        m_alwaysOnTop = *v != 0;
     }
-    WINDOWPLACEMENT wp = {};
-    cb = sizeof(wp);
-    if (::RegQueryValueExW(k, L"WindowPlacement", nullptr, &type, reinterpret_cast<LPBYTE>(&wp), &cb) ==
-            ERROR_SUCCESS &&
-        cb == sizeof(wp) && wp.length == sizeof(wp))
+    if (const std::optional<std::vector<BYTE>> wp = k.queryBinary(L"WindowPlacement"); wp && wp->size() == sizeof(m_placement))
     {
-        m_placement = wp;
-        m_havePlacement = true;
+        WINDOWPLACEMENT placement = {};
+        std::memcpy(&placement, wp->data(), sizeof(placement));
+        if (placement.length == sizeof(placement))
+        {
+            m_placement = placement;
+            m_havePlacement = true;
+        }
     }
-    ::RegCloseKey(k);
 }
 
 void CMainFrame::SaveConfig()
 {
-    HKEY k = nullptr;
-    if (::RegCreateKeyExW(HKEY_CURRENT_USER, kCfgKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) !=
-        ERROR_SUCCESS)
+    rews::RegKey k;
+    if (!k.create(HKEY_CURRENT_USER, kCfgKey, KEY_SET_VALUE))
     {
         return;
     }
-    auto setDw = [&](const wchar_t* name, DWORD val)
-    {
-        ::RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
-    };
-    setDw(L"Autoscroll", m_autoscroll ? 1 : 0);
-    setDw(L"AlwaysOnTop", m_alwaysOnTop ? 1 : 0);
+    // The window is closing, so a failed write has nowhere to be shown.
+    static_cast<void>(k.setDword(L"Autoscroll", m_autoscroll ? 1 : 0));
+    static_cast<void>(k.setDword(L"AlwaysOnTop", m_alwaysOnTop ? 1 : 0));
     WINDOWPLACEMENT wp = {};
     wp.length = sizeof(wp);
     if (GetWindowPlacement(&wp))
     {
-        ::RegSetValueExW(k, L"WindowPlacement", 0, REG_BINARY, reinterpret_cast<const BYTE*>(&wp), sizeof(wp));
+        static_cast<void>(k.setBinary(L"WindowPlacement", &wp, sizeof(wp)));
     }
-    ::RegCloseKey(k);
 }
 
 void CMainFrame::OnDestroy()

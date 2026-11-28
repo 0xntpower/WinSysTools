@@ -6,6 +6,8 @@
 
 #include "Startup.h"
 
+#include "../common/FileOut.h"
+
 namespace livekd
 {
     // NtSystemDebugControl command for the native live kernel dump.
@@ -46,6 +48,44 @@ namespace livekd
     static_assert(offsetof(SysDbgLiveDumpControl, flags) == 0x38, "Flags offset");
     static_assert(offsetof(SysDbgLiveDumpControl, addPagesControl) == 0x3C, "AddPagesControl offset");
 
+    // The ANSI path as the A file functions see it: the ANSI code page, or the
+    // OEM one after SetFileApisToOEM. Empty when the text does not convert.
+    [[nodiscard]] inline std::wstring FileApiWide(const std::string& path)
+    {
+        const UINT cp = AreFileApisANSI() ? CP_ACP : CP_OEMCP;
+        const int n = MultiByteToWideChar(cp, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+        if (n <= 0)
+        {
+            return std::wstring();
+        }
+        std::wstring wide(static_cast<size_t>(n), L'\0');
+        if (MultiByteToWideChar(cp, 0, path.data(), static_cast<int>(path.size()), wide.data(), n) != n)
+        {
+            return std::wstring();
+        }
+        return wide;
+    }
+
+    // Create the dump file link-safe (S-M3). The original opened it with
+    // CREATE_ALWAYS, which writes through a planted symbolic or hard link, and then
+    // set its DACL. rews::CreateLinkSafe removes an existing name first (the name
+    // itself, never what it points at), so an existing file is still replaced as
+    // before, and the dump is a new file made with CREATE_NEW,
+    // FILE_FLAG_OPEN_REPARSE_POINT, no sharing and the protected DACL from the
+    // start. A path through a junction, or a new file with a second link, is
+    // refused with ERROR_CANT_ACCESS_FILE.
+    [[nodiscard]] inline rews::UniqueFile CreateDumpFile(const std::string& path, DWORD attrs, SECURITY_ATTRIBUTES& sa)
+    {
+        const std::wstring wide = FileApiWide(path);
+        if (wide.empty())
+        {
+            SetLastError(ERROR_INVALID_NAME);
+            return rews::UniqueFile();
+        }
+        return rews::CreateLinkSafe(wide, GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC, 0, &sa, attrs,
+                                    rews::IfExists::Replace);
+    }
+
     [[nodiscard]] inline bool BuildDumpSecurity(SECURITY_ATTRIBUTES& sa, PSECURITY_DESCRIPTOR& sd)
     {
         sd = nullptr;
@@ -72,8 +112,8 @@ namespace livekd
             return false;
         }
 
-        ScopedHandle cancelEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-        if (!cancelEvent.Valid())
+        const rews::UniqueHandle cancelEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!cancelEvent)
         {
             std::fprintf(stdout, "CreateEvent failed - error %lu.\n", GetLastError());
             return false;
@@ -99,11 +139,9 @@ namespace livekd
         }
 
         const DWORD attrs = normalFileAttr ? FILE_ATTRIBUTE_NORMAL : (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-        ScopedHandle dumpFile(CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, CREATE_ALWAYS,
-                                          attrs, nullptr));
+        const rews::UniqueFile dumpFile = CreateDumpFile(path, attrs, sa);
         LocalFree(sd);
-        if (!dumpFile.Valid())
+        if (!dumpFile)
         {
             std::fputs("Error creating livekd dump data:\n", stdout);
             return false;
@@ -111,8 +149,8 @@ namespace livekd
 
         SysDbgLiveDumpControl control;
         control.version = 1;
-        control.dumpFileHandle = dumpFile.Get();
-        control.cancelEventHandle = cancelEvent.Get();
+        control.dumpFileHandle = dumpFile.get();
+        control.cancelEventHandle = cancelEvent.get();
         if (processHandle != nullptr)
         {
             control.flags |= kFlagIncludeUserSpacePages;

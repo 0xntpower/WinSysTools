@@ -18,8 +18,13 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
+#include <thread>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
+#include "../common/ComInit.h"
+#include "../common/WorkerPost.h"
 #include "Records.h"
 #include "Columns.h"
 #include "Config.h"
@@ -29,7 +34,7 @@
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>, public rews::LightToolbarFrame<CMainFrame>, public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"ShadowCopyView", IDR_MAIN_MENU)
@@ -42,6 +47,10 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     bool m_noSaveLoad = false;
 
     std::vector<SnapshotRecord> m_snaps;
+    static constexpr UINT kScanDoneMsg = WM_APP + 22; // a finished VSS query, lParam owns a ScanResult
+    WPARAM m_scanGen = 0;                             // generation of the newest query
+    std::jthread m_scan;                              // the running query, joined on reset
+    std::wstring m_scanError;                         // why the last query failed (A-M5)
     std::vector<FileRecord> m_files;
     std::wstring m_curFolder; // folder inside the selected snapshot, empty is root
     int m_selSnap = -1;
@@ -69,7 +78,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
+    MESSAGE_HANDLER(kScanDoneMsg, OnScanDone)
     if (uMsg == m_uFindMsg)
     {
         OnFindReplaceMsg(lParam);
@@ -113,7 +123,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     COMMAND_ID_HANDLER(ID_SCV_EXIT, OnExit)
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
-    LRESULT OnEraseBkgnd(CDCHandle dc);
 
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
@@ -135,6 +144,8 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
 
     // ---- data -----------------------------------------------------------
     void Refresh();
+    LRESULT OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&);
+    void ApplySnapshots();
     void LoadFiles();
 
     template <class Rec> void SortList(std::vector<Rec>& items, const ColumnState& st)

@@ -19,6 +19,10 @@ struct TaskRecord
     std::array<std::wstring, kColumnCount> cells;
     std::wstring taskPath;   // Task Scheduler path (folder + name), for enable/disable/run
 
+    // the raw run times, so Show Time In GMT re-renders cells 4 and 5 (N-M4)
+    DATE lastRunDate = 0;
+    DATE nextRunDate = 0;
+
     // typed sort keys (filled alongside the cells)
     long long lastRunKey = 0;
     long long nextRunKey = 0;

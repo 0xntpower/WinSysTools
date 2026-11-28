@@ -1,0 +1,8 @@
+# SHA-256 of the ASCII 5x5 key strings that tests/check-sensitive.ps1 allows.
+# Only published Microsoft generic keys and synthetic test vectors belong here.
+# Add a line only after checking the key against a Microsoft source. Format: hash, two spaces, note.
+7273F70BBB22BE4418DC8AE35F4525A3335307522790C4FC7383E95BEF19C9ED  decoder example for an all-zero region, src/ProductKeyScanner/Decoder.h
+D94C10FE488DD4B22DD9DD0179A8A205C8A3E13A37DF6E437639977AFEEF7D40  synthetic decoder self-test vector 1, src/ProductKeyScanner/ProductKeyScanner.cpp
+6B53DAA3CDB760F92DF4EF43166FF9D7E6687B2C122374814F3EA1512EA80D7F  synthetic decoder self-test vector 2 (N insertion), src/ProductKeyScanner/ProductKeyScanner.cpp
+A0158F8C5A31261328A4C6AA117BB5A79376A4B68AABE4330B38711F42AC0738  Microsoft published KMS client setup key, Windows 10/11 Pro for Workstations (learn.microsoft.com kms-client-activation-keys)
+1A9CA9B394597BBBAEEC3D62B20610ADBD520CC6C92E32DAE93D69754A3218D3  placeholder made of five XXXXX groups in analysis/ProductKeyScanner.md

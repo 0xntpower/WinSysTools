@@ -36,8 +36,10 @@ Win32/
 *.nam
 *.til
 
-# ---- Original vendor binaries (NirSoft freeware, not redistributed) ----
+# ---- Original vendor binaries (NirSoft freeware and Microsoft Sysinternals tools, not redistributed) ----
 targets/
+# Blobs extracted from the originals' resources stay out of the tree too.
+src/*/res/*.bin
 
 # ---- Reverse-engineering working artifacts (regenerable) ----
 analysis/snapshots/
@@ -55,3 +57,37 @@ analysis/*.png
 # ---- scratch ----
 *.tmp
 *.bak
+
+# ---- exports, captures, dumps, screenshots (sensitive-data guardrail) ----
+# The tools write exports wherever they are told. None of these belong in git.
+# tests\check-sensitive.ps1 blocks the same types in the pre-commit hook.
+*.csv
+*.tsv
+*.htm
+*.html
+*.xml
+*.json
+*.txt
+*.ssp
+*.pcap
+*.pcapng
+*.cap
+*.etl
+*.evtx
+*.dmp
+*.mdmp
+*.pst
+*.ost
+*.msg
+*.eml
+*.rdp
+*.reg
+*.cfg
+*.bin
+*.png
+*.jpg
+# Resource text files, vendored headers and synthetic test vectors are allowed.
+!src/*/res/*.txt
+!third_party/**
+!tests/fixtures/**
+!.claude/settings.json

@@ -42,7 +42,7 @@ Sysinternals switches.
 | `sub_140002F30` | Limited user token, CreateRestrictedToken plus Low integrity (`-l`) |
 | `sub_140003720` | Group affinity, SetThreadGroupAffinity (`-g`) |
 | `sub_140003690` | Background priority, SetPriorityClass plus NtSetInformationProcess |
-| `sub_140003C90` | Print a Windows error, netmsg.dll for codes 2100 to 2483 |
+| `sub_140003C90` | Print a Windows error, netmsg.dll for codes 2100 to 2999 |
 | `sub_1400159A0` | Per-computer service exec, remote and local System or interactive |
 | `sub_140003800` | ForEachComputer, iterate `\\computer`, comma list, `@file`, `\\*` |
 | `sub_140002860` | printf to stdout, used for usage |
@@ -168,9 +168,9 @@ redirected streams for either binary, so there is nothing to diff there.
 
 ## Build
 
-VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
-`Directory.Build.targets` applies the Release hardening and speed flags. The only
-diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
+VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
+clean at the repo policy (`/W4 /WX /permissive-`). `tests\build-matrix.ps1 -Only
+PsExec` builds all four.
 
 ```
 MSBuild src\PsExec\PsExec.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -248,10 +248,9 @@ is left unreproduced.
    them to the same reproduced-not-exercised service path rather than inventing a
    direct local token path the original does not have. This keeps the local run safe,
    the switches never affect a real session.
-3. **Argument tail.** The child argument tail is joined from argv with single spaces
-   rather than sliced from the raw command line as the original does. This is
-   identical for unquoted arguments and covers the harmless validation cases. Quoted
-   inner arguments would differ.
+3. **Argument tail.** Superseded on 2026-11-22. The tail is now sliced from the raw
+   command line as the original does (S-L48), so quoted inner arguments reach the
+   child unchanged. The argv join remains only as a fallback, see the fix pass below.
 4. **Background priority.** `-background` is applied with `SetPriorityClass` and the
    `PROCESS_MODE_BACKGROUND_BEGIN` flag, the documented path, rather than the
    original's `SetPriorityClass(IDLE)` followed by two `NtSetInformationProcess`
@@ -261,12 +260,103 @@ is left unreproduced.
    fidelity through `std::string` instead, as the reconstruction guide allows.
 6. **OS version gate.** The original's Windows XP or higher check is dropped as always
    true on supported systems.
-7. **Error-message flags.** The rebuild routes error codes through
-   `pstools::PrintSystemError`, which omits `FORMAT_MESSAGE_IGNORE_INSERTS` that the
-   original sets. The error codes PsExec emits carry no insert tokens, so the output
-   matches byte for byte, as confirmed.
+7. **Error-message flags.** Superseded on 2026-11-22. `pstools::PrintSystemError`
+   now passes `FORMAT_MESSAGE_IGNORE_INSERTS` as the original does.
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are grouped separately.
-No commit was made.
+Built from `sysinternals.sln`.
+
+## Review fix pass (2026-11-22)
+
+Changes, each with its review row:
+
+- **`-u` with `-l` (S-M10).** The local path restricts the caller's own token
+  for `-l`, so `-u` was dropped and the program ran as the caller, with
+  Administrators deny-only and Low integrity. The original does the same
+  silently. The rebuild now refuses the pair before any launch with
+  `Run as a different user and limited user options are not compatible.` on
+  stderr and exit -1, in the style of the original's `-l -h` message. This was
+  listed as a known limitation (D-M13) and is now fixed.
+- **Limited token checks (S-L5).** `OpenProcessToken` is checked (a failure
+  prints `PsExec could not start <app>:` and the error), and a failed
+  `ConvertStringSidToSidW` or `SetTokenInformation(TokenIntegrityLevel)` now
+  returns no token, so `-l` prints `PsExec could not create a limited user
+  token:` instead of running the program at the caller's integrity. The header
+  comment no longer claims the DACL grant the rebuild does not make.
+- **Argument tail (S-L48).** Ghidra (rea) on `sub_140014030` shows the original
+  takes the tail from `GetCommandLineW()`: it finds each argv entry up to and
+  including the command in turn, skips one closing quote and one space, and keeps
+  the rest verbatim. `RawArgumentTail` does the same, so `psexec app "a b" c`
+  hands the child `"a b" c` where the rebuild used to join `a b c`. When a token
+  is not found, or the tail has no exact ANSI form, the old argv join is the
+  fallback.
+- **Exit code of the target loop (F0b-5).** Ghidra on `main` (0x14001A670) shows
+  the original returns the result of the shared loop `sub_140003800`. The
+  rebuild ignored it and returned the last remote code, so an `@file` that could
+  not be opened exited 0. Now one computer returns its per-computer result and a
+  list returns 0 or 1, with 1 for a missing or empty `@file`, as the original.
+- **Secrets (S-M22).** The `-p` copy in `Options` and the widened password
+  passed to `CreateProcessWithLogonW` are wiped on exit.
+- **Handles (B-L3).** `ScopedHandle` is gone in favour of `rews::UniqueHandle`.
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`.
+- **Banner comment (D-M9).** The comment no longer claims the banner is
+  byte-identical to the original's.
+
+### Exit codes
+
+`Eula declined.` returns 1 and a usage or parse error returns -1. The local
+direct path returns the child's exit code, the process id with `-d`, or the
+Win32 error when the launch fails. The service path returns the per-computer
+result for one computer. For a list (`@file`, `\\*`, a comma list) it returns 0
+when every computer succeeded and 1 otherwise, including an `@file` that cannot
+be opened or names no computer. Where some computers succeed and some fail, the
+original returns 0 because one succeeded, and the rebuild returns 1 on purpose
+(1B-L4, the shared fold in `PsTools.h`, a deliberate deviation). An `@file` line
+is read whole whatever its length.
+
+### Deliberate deviations (2026-11-22)
+
+1. **`-u` with `-l` refused** (S-M10 above).
+2. **Limited token fails closed.** Where the original ignores a failed
+   integrity drop and runs the program anyway, the rebuild stops.
+3. **Limited token DACL.** The original also copies the token's DACL, adds an
+   allow ACE for the token user, writes it back with `SetSecurityInfo` and sets it
+   as `TokenDefaultDacl` (rea on `sub_140002F30`). The rebuild does not, so
+   objects the limited child creates get the token's existing default DACL.
+   Recorded, not changed in this pass.
+4. **Partial list failure exits 1** (Exit codes above).
+5. **Unrepresentable arguments.** An argument the ANSI code page cannot hold
+   exactly is refused with one line on stderr and exit 1 (B-M5). The original
+   is a Unicode program, so it would pass such an argument through.
+
+### Validation (2026-11-22)
+
+No process was launched in this pass. The local launch uses
+`CREATE_NEW_CONSOLE`, and a new console can be handed to Windows Terminal on the
+user's desktop even from quietrun's hidden desktop, so the launch cases of the
+2026-11-18 table were not re-run.
+
+- `tests\build-matrix.ps1 -Only PsExec`: 4 of 4 clean, `check-hardening` 4
+  binaries clean.
+- `tests\run-tests.ps1 -Only PsExecTests`: Debug and Release for Win32 and x64
+  and Asan x64 pass, Analyze x64 builds clean. The raw tail on synthetic command
+  lines (stripped `-accepteula` and `-nobanner`, a quoted command, doubled
+  spaces, an empty tail, a missing token), the exact narrowing refusing a
+  fullwidth quote, seven rejected and two accepted argument lists, and the
+  limited token built from the test's own token read back at Low integrity with
+  Administrators deny-only.
+- `tests\regress.ps1 -Tool PsExec` against `PsExec64.exe`: 5 usage cases for
+  Release x64 and Win32, 10 of 10 identical.
+- By hand against `PsExec64.exe` (stderr only, request G7 R3): `-l -h`, a missing
+  `@file` and an empty `@file`, x64 and Win32, stdout, stderr and exit
+  identical. The build before this pass exited 0 for the two `@file` cases where
+  the original exits 1.
+- Before and after on the rebuild through quietrun (9 cases): identical except
+  those two exit codes. `-u x -p y -l cmd` now stops with the message above and
+  exit -1. It was not run on the old build, which would have launched `cmd`.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds. The banner field list under Output streams names the original's copyright and company lines, which the rebuild no longer prints.

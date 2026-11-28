@@ -117,7 +117,8 @@ old-generation ANSI layer. The format strings were taken from the binary:
 - HTML preamble `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">` then
   `<html><head>...<title>Packets Summary</title></head>` and `<h3>Packets Summary</h3>`.
 - the credit line `<br><h4>Created by using <a href="http://www.nirsoft.net/"
-  target="newwin">SmartSniff</a></h4><p>`.
+  target="newwin">SmartSniff</a></h4><p>` in the original. The recreation links to this
+  repository instead (see Recreation credit).
 - table open `<table border="1" cellpadding="5"><tr>` with `<th>` headers and
   `<td bgcolor=#FFFFFF nowrap>` row cells.
 - vertical rows `<tr><td nowrap><b>Title</b><td bgcolor=#FFFFFF>value`.
@@ -144,7 +145,20 @@ A SmartSniff.cfg INI next to the executable, section [General], read by `sub_140
 and `sub_1400022E8`. `src/smsniff/Config.h` loads and saves the view and display options,
 the protocol filter, the export settings, the capture method and adapter names, the capture
 and display filters, WinPos as a hex blob, Columns as a width-and-index blob and Sort as a
-signed index, matching the original value names and defaults.
+signed index, matching the original value names and defaults. Since 2026-11-22 it also
+reads and writes HexDumpMaxSize, MaxDataSizeDisplay and AutoModeCharsToCheck, the lower
+pane limits. The original writes about 50 keys (`sub_1400022E8`), the recreation the 31
+it uses. Keys it does not know survive in an existing `.cfg`, because each value is
+written in place.
+
+## Command line
+
+The original's switches (string table of the binary): `/stext`, `/stab`, `/stabular`,
+`/shtml`, `/sverhtml`, `/sxml`, `/LoadConfig`, `/StartCapture`, `/noloadsettings`,
+`/nocapdriver`, `/savelangfile`, `/deleteregkey`. The recreation parses the six export
+switches, `/nocapdriver`, `/noloadsettings`, `/deleteregkey` and `/savelangfile`, plus its
+own `/selftest`. `/LoadConfig` and `/StartCapture` are not implemented, so a headless run
+with a saved configuration is not possible.
 
 ## Build
 
@@ -159,17 +173,18 @@ signed index, matching the original value names and defaults.
   ICMP vectors, a non-IPv4 rejection, an `.ssp` write-then-read round trip, and connection
   grouping with correct endpoints, packet and byte totals, direction counts and service
   name. Run with `smsniff.exe /selftest <report>`.
-- Export format: the rebuild's headless `/shtml`, `/sxml`, `/stext` and `/stab` on a
-  synthetic `.ssp` reproduce the binary's format strings exactly (DOCTYPE, the nirsoft
-  credit line, the `<td bgcolor=#FFFFFF nowrap>` cells and the ISO-8859-1 XML declaration),
+- Export format (framing only, no populated export of the original was compared): the
+  rebuild's headless `/shtml`, `/sxml`, `/stext` and `/stab` on a synthetic `.ssp`
+  reproduce the binary's format strings (DOCTYPE, the credit line as it was before
+  commit 888668b, the `<td bgcolor=#FFFFFF nowrap>` cells and the ISO-8859-1 XML declaration),
   with correct data (a TCP flow 192.168.1.10:49152 to 93.184.216.34:80, 2 packets, total
   151 bytes, data 71 bytes, service http).
 - Launch geometry: config cleared, both launched elevated. Original 640 by 480, rebuild
   640 by 480. Position is CW_USEDEFAULT for both, so the OS cascade chooses it and it
   varies by launch order.
 - Light toolbar: the rebuild's ToolbarWindow32 empty area reads 240,240,240 at every
-  sampled point. Screenshot of the top strip at
-  `C:\Users\itag7\AppData\Local\Temp\claude\09ef33d2fe7ff07f\52a65869-da3e-48e8-af92-e3d78e1b4017\scratchpad\smsniff_toolbar_strip.png`.
+  sampled point. That pixel read is the evidence. The screenshot of the top strip was a
+  scratch file and was never committed.
 
 ## What did not match or was not reproduced
 
@@ -190,6 +205,7 @@ signed index, matching the original value names and defaults.
 
 ## Runtime validation
 
+Framing only: nothing in this section compares populated output with the original's.
 Date 2026-11-17, against the real Npcap now on this machine (npcap service running,
 `C:\Windows\System32\Npcap\wpcap.dll` present). The agent session is not elevated, so the
 requireAdministrator GUI ran through `.tools\launch-elevated.ps1`. No real adapter traffic
@@ -314,7 +330,7 @@ no change to any other tool. The CMainFrame window-class method bodies moved out
 MainFrame.h into a new MainFrame.cpp, so the header now carries only the class shape:
 members, the message map, DECLARE_FRAME_WND_CLASS, the WTL macros, the static kSplitBar
 constant and the method declarations. The one trivial accessor disp() stays inline. The
-golden template was src/WinObj (commit 4a3adc0).
+golden template was the WinObj split in commit 47e1349.
 
 - MainFrame.h 788 to 222 lines. New MainFrame.cpp is 1083 lines, both after clang-format.
   No other header in src/smsniff is over ~600 lines, so only MainFrame needed the move.
@@ -344,10 +360,43 @@ through the broker so it could read the requireAdministrator window.
 - The ToolbarWindow32 empty area reads 240,240,240 at five sampled points, so the
   dark-toolbar fix survives the split. The toolbar child was found with
   FindWindowExW(frame, 0, "ToolbarWindow32", null).
-- Full-window screenshot, empty of any packet data, at
-  `...\52a65869-da3e-48e8-af92-e3d78e1b4017\scratchpad\smsniff_toolbar_strip.png`.
+- A full-window screenshot, empty of any packet data, was taken as a scratch file and not
+  committed. The measured values above are the record.
 
 ## Runtime DLL search restricted (2026-11-22)
 
-The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`wpcap.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a probe: a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it.
+The entry point now calls `HardenDllSearch()` from `common/DllSearch.h` first, which sets `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)`. A runtime `LoadLibrary` by bare name (`wpcap.dll`) no longer searches the exe folder, the current directory or PATH, so a DLL planted beside the elevated tool is not loaded. `/DEPENDENTLOADFLAG` only ever covered the static imports. No visible change on a normal system. Checked with a standalone probe, not with smsniff itself (reworded 2026-11-22, D-M12): a bare-name `VssApi.dll` load picks a planted copy beside the exe without the policy and the System32 copy with it. smsniff's own loader is covered by `tests\smsniffTests` since the review fix pass below.
 smsniff also calls `AddSystemDllDirectory(L"Npcap")`, so the full-path `System32\Npcap\wpcap.dll` load still finds its `Packet.dll` now that the current directory is not searched. Checked: wpcap loads and resolves `pcap_findalldevs`, with `Packet.dll` taken from the Npcap folder.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line and moved the registry root to `HKCU\Software\0xntpower\SmartSniff`. HTML rows in the validation tables above predate that commit and no longer match byte for byte. The text, tab, tabular, comma and XML formats are unaffected. For smsniff the registry key is only what `/deleteregkey` removes, the settings live in the `.cfg`.
+
+## Review fix pass (2026-11-22)
+
+Evidence from the original in IDA (idalib, scratch copy): `sub_1400022E8` (config keys and defaults), `sub_1400198C8` (lower pane size limit), `sub_1400173C8` (automatic mode), `sub_1400219FC` (wpcap load), the string table and the switch strings.
+
+- 2B.S-M3, lower pane. The original never renders an item whose data size is above MaxDataSizeDisplay KB (default 1000) outside URL mode: it shows "The data size of this item is larger than %d KB." and "You can use the Export option to save this item to file." (STRINGTABLE 10 and 11). In automatic mode it shows no hex above HexDumpMaxSize KB (default 100) and decides hex or ascii from the first AutoModeCharsToCheck bytes (default 64), where the recreation had scanned every byte. All three now follow the original, with its defaults and its `.cfg` keys. The pane is rebuilt only when the focused row changes, not on every `LVN_ITEMCHANGED`, and the hex dump is built from a lookup table, same text as before (the test compares it with the old swprintf output). The text building moved into `LowerPaneText` in `Packet.cpp` so it can be tested.
+- 2B.S-M1. The view is a list of indices into the conversations, so filtering and sorting no longer copy payloads.
+- 2B.S-M2. Sort keys are computed once per row and the indices sorted with the same comparison (numbers, or `_wcsicmp` on the formatted text), so the order is unchanged.
+- 2B.S-L1 and Q-M13. Save Packets streams the `.ssp` packet by packet through a 64 KiB buffer and `rews::WriteAll`, and the summary writer uses CreateFileW plus `rews::WriteAll`. A failed save shows the original's `Error %d: %s` box, which the recreation had not shown.
+- B-H2, B-L9, D-M14. Every read in `ParseIp` and in the `.ssp` record parser goes through `rews::ByteReader`. The two uninitialised locals and the C-style cast are gone, and `Packet.cpp` opens with the trust contract. clang-tidy over `Packet.cpp` is now clean (it had 24 pointer-arithmetic hits, two uninitialised variables and the cast).
+- I-9. The process-wide `SetCurrentDirectoryA` pair around the Npcap load is gone. `AddSystemDllDirectory(L"Npcap")` already lets the full-path load find `Packet.dll`, and the test confirms Npcap loads and the current folder is untouched. The original does change the current folder, which is invisible to the user.
+- 1B-L9. `PcapApi` cannot be copied or moved, so its module cannot be freed twice.
+- T-H3. The planted-DLL case runs the loader from a copy of the test exe with `wpcap.dll` and `Packet.dll` planted beside it: unhardened the plant breaks the load, hardened Npcap loads. A run of the shipped binary would need an elevated window, because only the GUI loads wpcap.
+- S-M16 and T-H5. The exports escaped UTF-16 and narrowed at the end, so best fit could turn a fullwidth less-than sign into a raw `<` after the escaper ran. Each cell now passes through the ANSI code page before it is escaped. Every other byte is unchanged. XML cells drop C0 controls other than tab, CR and LF (S-L10, lead decision).
+- S-M7 and 1A-L4. The HTML report comes from `rews::CreateTempReport(L"sns", L".html")`, link-safe. Copy goes through `rews::CopyTextToClipboard`. B-L12: the find dialog is handed over only after `Create` succeeds. The toolbar erase is `rews::LightToolbarFrame`.
+- SaveFilterIndex. A stored 0 was turned into 1 on load and saved back as 1. It is now kept as stored and only the dialog treats 0 as 1.
+
+Validation:
+- `tests\smsniffTests`, 405 checks in Debug and Release x64, Asan x64 (the plant case is skipped there) and the Analyze build: `ParseIp` on GuardedBuffer at every length of a valid packet and 20,000 guarded mutations, hostile header fields, the `.ssp` reader on hostile and truncated files and 2,000 mutated files, the streaming writer against `BuildSspBytes`, the lower pane against the old hex output and the original's limits, the hostile sentinels in all seven formats with a strict XML parse, a synthetic `.cfg` in the original's key order loaded and saved in place byte for byte, the Npcap load and the plant case.
+- The shipped Release x64 before and after this pass, elevated through the launcher (one console flash logged at 17:18:16): `/selftest` and `/noloadsettings /sxml` on a synthetic three-packet `.ssp` give byte-identical files.
+- No regress case: the original needs elevation and cannot export an `.ssp` from the command line. T-C1 (an `.ssp` captured by the original from synthetic loopback traffic in WinLab) is still open, see the G3 report.
+
+## Deviations
+
+Recorded 2026-11-22.
+- XML cells lose C0 controls other than tab, CR and LF.
+- A cell that best fit turns into markup is escaped. The original lets it through raw.
+- The HTML report is a uniquely named file in `%TEMP%`, created link-safe. The original writes `report.html`.
+- The lower pane limits are read from and written to the `.cfg`, but the recreation has no Advanced Options dialog to change them.

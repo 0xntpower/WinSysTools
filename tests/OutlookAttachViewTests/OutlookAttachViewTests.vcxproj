@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OutlookAttachView tests: attachment file names, the export formats in every
+  encoding and the time cells. No Outlook profile is used. OutlookAttachView builds
+  x64 only. See tests\README.md.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Asan|x64"><Configuration>Asan</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Analyze|x64"><Configuration>Analyze</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{9EC7BB1B-714C-4F2A-AC37-ACE4F9F26558}</ProjectGuid>
+    <RootNamespace>OutlookAttachViewTests</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- OutlookAttachView's own defines, so its files compile as they do in the tool. -->
+      <PreprocessorDefinitions>NOMINMAX;STRICT;_WINDOWS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="OutlookAttachViewTests.cpp" />
+    <!-- The tool's files, compiled unchanged. -->
+    <ClCompile Include="$(RewsSrcDir)OutlookAttachView\MapiScanner.cpp" />
+    <ClCompile Include="$(RewsSrcDir)OutlookAttachView\Export.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

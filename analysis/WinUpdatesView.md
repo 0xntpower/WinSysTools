@@ -97,6 +97,11 @@ Errors, 914 Failed, 915 Aborted. ServerSelection 920 Default, 921 Managed
 Server, 922 Windows Update, 923 Others.
 
 ## Config -- `HKCU\Software\NirSoft\WinUpdatesView` (and optional `.cfg` INI via /cfg)
+
+> Superseded 2026-11-17. The original keeps no registry store. Its settings live in
+> `WinUpdatesView.cfg` beside the exe, see the Fidelity and HRC pass below. The value
+> names in this section are still correct.
+
 Value names recovered from the binary and its shipped `.cfg`: `ShowTimeInGMT`,
 `HideItemsCompatibility`, `HideWindowsDefender`, `MarkOddEvenRows`,
 `ShowGridLines`, `SaveFilterIndex`, `ShowInfoTip`, `LoadFrom`,
@@ -110,7 +115,8 @@ display order. `HideWindowsDefender` hides items whose Category is
 
 ## Command-line switches
 Export (each takes a filename): `/stext /stab /scomma /shtml /sverhtml /sxml
-/sjson`. Also `/cfg <file>`, `/sort <column|~column>` (repeatable, column index
+/sjson`. Also `/cfg <file>`, `/noloadsettings` (start from the defaults instead of
+the .cfg), `/nosort` (export in the scan order, added 2026-11-22), `/sort <column|~column>` (repeatable, column index
 or title), `/LoadFrom <1..4>`, `/ExternalFilename <file>`, `/ComputerName
 <name>`, `/StopWinUpdatesService <0|1>`. `/savelangfile` is present in the
 binary (language-file dump) and is not reconstructed.
@@ -155,15 +161,24 @@ shell32, advapi32, comdlg32, gdi32, version. CLSID and IID are declared from
   remote) are documented but not implemented. The recreation shows an
   information message and keeps the API path. The API path is the default and
   the validated core.
-- The recreation uses a stable sort. The original uses `qsort`, which is not
-  stable, so records that share an identical sort key (for example two history
-  entries with the same Title) can appear in a different relative order. Field
-  values are identical.
+- Credit link (2026-11-18, D-H1). The HTML credit line links to
+  `https://github.com/0xntpower/WinSysTools` where the original links to its
+  nirsoft.net page. Between commit 888668b and 2026-11-22 the line had no link at all.
+- XML control characters (2026-11-22, S-L10). The XML writer drops U+0000 to U+001F
+  except tab, CR and LF.
+- `href` quotes (2026-11-22, S-M18). A double quote inside a URL is written as an
+  entity in the `href` value, so a URL cannot close the attribute.
+- Open URL (2026-11-22, S-L19). Open Information URL and Open Support URL now open
+  columns 6 and 7. They read columns 15 and 5 before, so they never opened anything.
+  Only http and https values are handed to the shell.
+- Scan errors (2026-11-22, A-M5). A failed WUA step shows in the first status bar
+  part. An export of a failed scan is still an empty list, as in the original.
 - MainFont selection, Quick Filter toolbar, Run As Administrator and
   `/savelangfile` are not reconstructed.
 
 ## Status -- DONE, validated
 - Debug and Release both build for **x64**.
+- Superseded 2026-11-22, see the fix pass below: the tie order now matches.
 - `/stext` diff against the original: **1519 of 1519 records byte-identical as a
   set** (same file size 2,836,446 bytes, every field matches). The only textual
   difference is the relative order of records whose Title is identical, caused
@@ -174,7 +189,9 @@ shell32, advapi32, comdlg32, gdi32, version. CLSID and IID are declared from
   delta.
 - GUI launches, loads 1519 items via the WUA API, shows the correct columns in
   order, status bar `1519 item(s), 1 Selected` and the Windows version, no
-  crash. Screenshot at `analysis/winupdatesview-gui.png`.
+  crash. The screenshot taken then was not kept. Measured 2026-11-22 on the
+  hidden desktop with no config: 1920x1023, showCmd 1, toolbar empty area
+  240,240,240, the same as the original.
 
 ## Fidelity and HRC pass (2026-11-17)
 
@@ -198,3 +215,48 @@ round-trips to `WinUpdatesView.cfg`: seeded ShowGridLines, MarkOddEvenRows and
 ShowTimeInGMT are preserved, `WinPos` is written as `2C 00 00 00 ...` hex, and no
 registry key is created. The `/scomma` export still runs and produces the correct
 header and column order (unchanged code, 716498 bytes on this machine).
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b removed the nirsoft.net link from the HTML credit line. HTML output
+recorded before that commit no longer matches byte for byte. Since 2026-11-22 the line
+links to this project. The recreation keeps its settings in `WinUpdatesView.cfg` and
+writes no registry key, so the `Software\NirSoft` heading above names the original's
+legacy store only.
+
+## Elevation
+
+Neither the original nor the recreation needs administrator rights for the default
+source (`LoadFrom=1`, the Windows Update Agent API). Every run in this note was made
+from a standard, non-elevated user session.
+
+## Fix pass (2026-11-22)
+
+Rows: S-M18, S-L21, S-L19, N-L2, N-L3, S-L10, B-M1, B-M2, 1A-L4, S-M7, S-L9, Q-M13,
+T-H5, T-M9, B-M3, B-L12, B-L5, 1B-L1, A-M5, B-L2, D-H1, D-H4, D-M6, D-M8, D-M11, F0a-7.
+
+- New finding, sort. The original sorts with one CRT `qsort` over every key
+  (`sub_140012644` for `/sort`, `sub_14000D66C` for a column click) and applies Hide
+  Windows Defender after sorting. The recreation used `std::stable_sort` and filtered
+  first, so rows with equal keys came out in a different order. `Sort.h` now runs
+  `qsort_s` on row indices with the same comparisons, over every row, then filters.
+  On this machine's 1,519 history entries all eight regress cases are now
+  byte-identical to the original, ties included, where the baseline failed every case.
+  A second click on the same column reverses the rows, as `sub_14000D5B0` does.
+  `/nosort` is accepted as in the original.
+- New finding, vertical HTML. The title cells lacked the original's
+  bold no-wrap style (`font-weight:700` and `white-space: nowrap`), records ended in `</table><br>` instead
+  of `</table><p/>`, and the frame breaks differed. Now as the original.
+- S-L21 is not changed. The original's JSON writer escapes only the double quote
+  (IDA and the 2026-11 run). Escaping backslashes and controls would change every real
+  export with a line break, and the lead decision rules out a strict-JSON switch.
+- B-L2. Both paths use `ComInit` with `COINIT_APARTMENTTHREADED`, the original imports
+  `CoInitialize` and no `CoInitializeSecurity`.
+- T-M9. `tests\WinUpdatesViewTests\WinUpdatesView_original.cfg` was written by the
+  original with invented settings. Loading it and saving it back in place left two
+  lines changed, because `cfgini::PutBlob` ends a blob with a space and the original
+  does not. `Config.h` now writes blobs through `PutBlobExact` until the shared helper
+  is fixed (request G6 R1), and the round trip is byte-identical.
+- The rest: `RegKey.h` (dead) deleted, `wsprintfW`, `_snwprintf` and `_ultow` replaced,
+  the combo boxes direct-initialised, both opt-out lines removed, the clipboard,
+  temp report, flush check and Find dialog moved onto the shared units.

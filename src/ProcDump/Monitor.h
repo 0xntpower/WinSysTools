@@ -35,14 +35,14 @@ namespace procdump
 
     inline void FillImageInfo(DWORD pid, Target& out)
     {
-        ScopedHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-        if (!proc.Valid())
+        const rews::UniqueHandle proc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+        if (!proc)
         {
             return;
         }
         wchar_t path[MAX_PATH] = {};
         DWORD size = static_cast<DWORD>(std::size(path));
-        if (QueryFullProcessImageNameW(proc.Get(), 0, path, &size) != 0)
+        if (QueryFullProcessImageNameW(proc.get(), 0, path, &size) != 0)
         {
             out.imagePath = path;
             const std::wstring::size_type slash = out.imagePath.find_last_of(L"\\/");
@@ -61,15 +61,15 @@ namespace procdump
             withExe += L".exe";
         }
 
-        ScopedHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-        if (!snap.Valid())
+        const rews::UniqueFile snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+        if (!snap)
         {
             return 0;
         }
         PROCESSENTRY32W entry{};
         entry.dwSize = sizeof(entry);
         int matches = 0;
-        if (Process32FirstW(snap.Get(), &entry) != 0)
+        if (Process32FirstW(snap.get(), &entry) != 0)
         {
             do
             {
@@ -78,7 +78,7 @@ namespace procdump
                     ++matches;
                     foundPid = entry.th32ProcessID;
                 }
-            } while (Process32NextW(snap.Get(), &entry) != 0);
+            } while (Process32NextW(snap.get(), &entry) != 0);
         }
         return matches;
     }
@@ -91,8 +91,8 @@ namespace procdump
         if (AllDigits(cfg.target))
         {
             const DWORD pid = static_cast<DWORD>(_wtoi(cfg.target.c_str()));
-            ScopedHandle probe(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-            if (!probe.Valid())
+            const rews::UniqueHandle probe(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+            if (!probe)
             {
                 std::fputs("No process matching the specified PID can be found.\n", stdout);
                 PrintNotFoundHint();
@@ -261,9 +261,10 @@ namespace procdump
         {
             return 0;
         }
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        const unsigned long long cores = singleCore ? 1 : si.dwNumberOfProcessors;
+        // Every processor group counts, so the percentage is right above 64
+        // logical processors, where GetSystemInfo sees only the caller's group.
+        static const unsigned long long allCores = std::max<DWORD>(1, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+        const unsigned long long cores = singleCore ? 1 : allCores;
         return static_cast<int>((procDelta * 100) / (wallDelta * cores));
     }
 
@@ -502,8 +503,16 @@ namespace procdump
                     std::fprintf(stdout, "%s Exception: %08X.%s\n", TimeStamp().c_str(), rec.ExceptionCode,
                                  ExceptionName(rec.ExceptionCode));
 
+                    // The faulting thread's registers go into the exception stream,
+                    // which a debugger opening the dump needs to show the fault.
+                    CONTEXT context{};
+                    context.ContextFlags = CONTEXT_ALL;
+                    const rews::UniqueHandle thread(
+                        OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, ev.dwThreadId));
+                    const bool haveContext = thread && GetThreadContext(thread.get(), &context) != 0;
                     EXCEPTION_POINTERS pointers{};
                     pointers.ExceptionRecord = const_cast<EXCEPTION_RECORD*>(&rec);
+                    pointers.ContextRecord = haveContext ? &context : nullptr;
                     MINIDUMP_EXCEPTION_INFORMATION exInfo{};
                     exInfo.ThreadId = ev.dwThreadId;
                     exInfo.ExceptionPointers = &pointers;
@@ -522,6 +531,20 @@ namespace procdump
             case EXIT_PROCESS_DEBUG_EVENT:
                 std::fputs("The process has exited.\n", stdout);
                 running = false;
+                break;
+            // The debugger owns the image file handles these events carry, one per
+            // module load, and used to leak every one.
+            case CREATE_PROCESS_DEBUG_EVENT:
+                if (ev.u.CreateProcessInfo.hFile != nullptr)
+                {
+                    CloseHandle(ev.u.CreateProcessInfo.hFile);
+                }
+                break;
+            case LOAD_DLL_DEBUG_EVENT:
+                if (ev.u.LoadDll.hFile != nullptr)
+                {
+                    CloseHandle(ev.u.LoadDll.hFile);
+                }
                 break;
             default:
                 break;

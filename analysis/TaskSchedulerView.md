@@ -77,6 +77,9 @@ Description, 13 Source, 25 Task Owner, 26 Priority, 27 Running Instances, 35 Tas
 File Created Time, 36 Task File Modified Time, 37 Task Filename.
 
 ## Config -- `HKCU\Software\NirSoft\TaskSchedulerView` (and optional `.cfg` INI via /cfg)
+> Superseded 2026-11-17. The original keeps no registry store. Its settings live in
+> `TaskSchedulerView.cfg` beside the exe, see the Fidelity and HRC pass below. The
+> value names in this section are still correct.
 Value names recovered from the binary: `MarkOddEvenRows`, `ShowGridLines`,
 `SaveFilterIndex`, `ShowInfoTip`, `ShowTimeInGMT`, `BlackBackground`,
 `HideDisabledTasks`, `LoadFrom`, `ComputerName`, `AutoStartRemoteRegistry`,
@@ -103,10 +106,10 @@ Export, each taking a filename: `/stext /stab /stabular /shtml /sverhtml /sxml
 - `/stext` -- UTF-16LE with a BOM. Each record is wrapped in a 50-'=' rule and a blank line. Field names are left-justified to a minimum width of 18, then ": ".
 - `/stab` -- UTF-16LE with a BOM. Optional header line. Tab-separated with no trailing tab (the v1.74 fix for the extra empty field).
 - `/sxml` -- UTF-16LE with a BOM. `<?xml version="1.0" encoding="UTF-16" ?>`, root `tasks_list`, each `<item>` with slugged tag names.
-- `/shtml` and `/sverhtml` -- UTF-16LE with a BOM. NirSoft `mytable` template with a "Created by using" credit line to nirsoft.net.
+- `/shtml` and `/sverhtml` -- UTF-16LE with a BOM. NirSoft `mytable` template with a "Created by using" credit line, to nirsoft.net in the original and to this project in the recreation.
 - `/sjson` -- UTF-16LE with a BOM. Array of objects keyed by the full column titles.
 - `/stabular` -- UTF-16LE with a BOM, fixed-width columns.
-The `SaveFileEncoding` option forces ANSI, UTF-16 or UTF-8 for every format.
+The `SaveFileEncoding` option forces ANSI, UTF-16 or UTF-8 for a save from the window. The `/s*` export ignores it (2026-11-22).
 
 ## UI (resources)
 Main menu 102, context menu 104, tray menu 116, accelerators 103. Dialogs --
@@ -133,15 +136,15 @@ toolbar is built with `LoadToolbarImageList(IDB_TOOLBAR)` from the shared
 render correctly rather than as a dark box.
 
 ## Build environment note
-ATL ships only with the v145 toolset (14.51.36231) on this machine. The
-v143-compatible toolset (14.44.35207) that the other projects name has no
-`atlmfc` folder, so this project sets PlatformToolset to v145. The error from VC
-itself recommends v145 for this toolset version. The other projects in the tree
-would need the same bump or an ATL-for-v143 install to compile here.
+Superseded 2026-11-22. The project uses PlatformToolset v143, like every other
+project in the tree, built with the VS 2022 17.14 MSBuild, whose 14.44 toolset
+carries ATL. The v145 bump this section once described is gone. WTL comes from
+the vendored copy through `$(WtlIncludeDir)`. See the README Prerequisites for
+the ATL detail.
 
 ## Deviations
 - The direct task-file reading paths (local database and the remote `admin$` share) are documented but not implemented. The recreation uses the COM API for the local machine and a remote `Connect` for `LoadFrom = 2`, which is the default and validated core.
-- A task with several Exec actions that share one Path shows the first action's Arguments. The original selects a different action for one such task (MareBackup), so that one Executable Arguments cell differs.
+- Superseded 2026-11-22, see the fix pass: the next three entries and the stable-sort entry now match the original.- A task with several Exec actions that share one Path shows the first action's Arguments. The original selects a different action for one such task (MareBackup), so that one Executable Arguments cell differs.
 - The original emits an empty Task Filename for one task (OneDrive Per-Machine Standalone Update Task). The recreation emits the real path for it.
 - Quick Filter, custom font selection, the tray icon, Auto Refresh and Always On Top are carried in the settings but only partially wired in the window. `/savelangfile` and `/RunAsAdmin` are not reconstructed.
 - The recreation uses a stable sort. The original uses `qsort`, which is not stable, so records that share a sort key can appear in a different relative order while their field values match.
@@ -149,7 +152,7 @@ would need the same bump or an ATL-for-v143 install to compile here.
 ## Status -- DONE, validated
 - Debug and Release both build for **x64**.
 - `/scomma` back-to-back against the original -- the task set is **identical, 223 of 223 by Task Name and Task Folder**. Across the 37 columns the only stable-field difference is the single MareBackup Executable Arguments cell and the single OneDrive Task Filename cell noted above. The Last Run, Next Run, Missed Runs, Status and Running Instances fields drift between the two runs because tasks run and recompute next-run times, which is expected. The file created and modified times match once shown in UTC like the original.
-- GUI launches, loads 223 tasks through the COM API, shows the columns in the correct order, and the toolbar shows colour icons rather than a black box. Screenshot at `analysis/TaskSchedulerView-gui.png`.
+- GUI launches, loads 223 tasks through the COM API, shows the columns in the correct order, and the toolbar shows colour icons rather than a black box. The screenshot taken then was not kept. Measured 2026-11-22 on the hidden desktop with no config: 1920x1023, showCmd 1, toolbar empty area 240,240,240, the same as the original.
 
 ## Fidelity and HRC pass (2026-11-17)
 
@@ -177,3 +180,74 @@ MarkOddEvenRows and HideMicrosoftTasks are preserved, `WinPos` is written as
 `2C 00 00 00 ...` hex, and no registry key is created. The `/scomma` export still runs
 and produces the documented 37-column order (Task Name, Status, Hidden, Last Task
 Result, Last Run, Next Run, ...).
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML credit line with
+`https://github.com/0xntpower/WinSysTools`. HTML output recorded before that commit
+no longer matches byte for byte. The recreation keeps its settings in
+`TaskSchedulerView.cfg`. `HKCU\Software\0xntpower\TaskSchedulerView` is only the key
+`/deleteregkey` removes, renamed from `Software\NirSoft` by that commit.
+
+## Fix pass (2026-11-22)
+
+Rows: B-L1, B-L2, N-M4, S-M18, S-L21, Q-M22, N-L3, S-M4, S-M16, S-L10, B-M1, 1A-L4,
+S-M7, S-L9, Q-M13, T-H5, T-M9, B-M3, B-L12, A-H1, D-H1, D-M6, D-M11, F0a-7.
+
+Evidence came from IDA on the original and from runs of the original against the
+same input, ten regress cases on this machine's tasks (`tests\TaskSchedulerViewTests\regress.cases.psd1`)
+and one synthetic task (`integration.ps1`, created and deleted by the script, no other
+task touched). The baseline failed all ten regress cases. After the pass all ten are
+byte-identical to the original apart from the credit URL.
+
+What the original does, and the recreation now does too:
+
+- COM. `wWinMain` calls `CoInitializeEx(nullptr, 0)`, a multithreaded apartment, once
+  for both paths, then `CoInitializeSecurity(nullptr, -1, ..., RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+  RPC_C_IMP_LEVEL_IMPERSONATE, ..., EOAC_NONE)` when that returns `S_OK`. The recreation
+  had no `CoInitializeSecurity` and an unbalanced uninitialise (B-L2). B-L1 asked for an
+  STA GUI thread, the original is MTA, so MTA stays (lead decision: match the flag).
+- Sort. One CRT `qsort` over every key on the whole list, not a stable sort, so tasks
+  with equal keys land where the quicksort puts them. The recreation now runs
+  `qsort_s` on row indices with the same comparisons (`Sort.h`). Without `/sort` the
+  `/s*` export sorts by Task Name ascending whatever the `.cfg` Sort says. A second
+  click on the sort column reverses the rows.
+- The `/s*` export ignores the Hide Disabled, Hide Microsoft, Hide Hidden and Show Only
+  Running options and ignores `SaveFileEncoding` (0 to 3 all give UTF-8 CSV and UTF-16
+  for the rest). The options still apply in the window.
+- `/stabular` has no header line and fixed widths, 51 for Task Owner, Priority, Running
+  Instances, Running User Account and the three task file columns, 21 for the rest,
+  each cell cut to width minus one.
+- HTML. The table and `th` cells carry no width style, data cells are
+  white background and no-wrap styled (the vertical form ends that style
+  with a semicolon), titles in the vertical form are bold and unwrapped, records end
+  in `</table><p/>`. URL values are plain text, the original makes no links, so no
+  `href` is written at all (S-M18 has nothing left to escape).
+- HTML and XML escape the double quote as well as `&`, `<` and `>`.
+- JSON escapes the double quote and the backslash, nothing else. Tab and line break
+  stay raw as in the original (S-L21 settled by the synthetic task, no switch added).
+- Executable File, Arguments and Start Directory come from the last Run EXE action
+  (MareBackup has two). Task Filename is empty when the task file does not exist, and
+  the two file times are empty when its folder cannot be listed.
+
+Performance and safety, no visible change: one `GetRunningTasks` call replaces a
+`GetInstances` call per task, account names are cached by SID, Show Time In GMT
+re-renders Last Run and Next Run instead of walking the scheduler again (N-M4). The
+window keeps row indices instead of copies (N-L3). Explorer and `taskschd.msc` start
+by full path (S-M4). The shared clipboard, temp report, flush check, `RegKey` and
+`LightToolbarFrame` replace the local copies. The local Column Settings dialog stays,
+it has Select All and Deselect All, which the shared template lacks (request G6 R2).
+The opt-out line is gone.
+
+## Deviations (2026-11-22)
+
+- `/Disable`, `/Enable`, `/RunNow` and `/StopTask` exit 1 when an action fails (Q-M22).
+  The original's `wWinMain` always returns 0.
+- The XML writer drops U+0000 to U+001F except tab, CR and LF (S-L10). Task XML cannot
+  hold them, so no real export changes.
+- An ANSI save from the window (SaveFileEncoding 1) narrows each value before escaping
+  it (S-M16), so a fullwidth less-than sign is escaped like a real one. The original's
+  ANSI save from the window was not compared, its `/s*` path never writes ANSI.
+- The credit link points at this project (D-H1).
+- The deviations listed above for MareBackup, the OneDrive Task Filename and the
+  stable sort are superseded: all three now match the original.

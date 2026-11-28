@@ -10,11 +10,13 @@
 #include "IcmpPing.h"
 #include "TcpPing.h"
 
+#include "../common/AnsiArgs.h"
+
 namespace
 {
-    // Version-resource fields of psping64.exe v2.12, used for the banner and the
-    // EULA registry key. The original reads these from its own version resource
-    // at run time. Fixing them here does not change the output.
+    // Banner fields. Name, version and description are the original's version-resource
+    // values, so banner line one matches it. The last two slots carry the recreation
+    // credit in place of the copyright and company lines.
     constexpr pstools::Banner kBanner{
         "PsPing",
         "2.12",
@@ -27,7 +29,7 @@ namespace
     constexpr char kApp[] = "PsPing";
 } // namespace
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     using namespace psping;
 
@@ -84,4 +86,11 @@ int main(int argc, char** argv)
         ::CloseHandle(g_breakEvent);
     }
     return rc;
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

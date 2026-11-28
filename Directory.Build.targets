@@ -1,28 +1,77 @@
 <Project>
   <!--
-    Release builds get the full exploit-mitigation set and the most aggressive
-    optimization settings. This file is imported automatically after every
-    project in the tree, so the settings apply uniformly to all tools and
-    override each project's own Release configuration.
+    Shared build policy. This file is imported automatically after every project
+    in the tree, so its item definitions override each project's own settings.
+    Values read while Microsoft.Cpp.props is evaluated (SDK pin, host tools,
+    Spectre libraries, WtlIncludeDir) live in Directory.Build.props instead.
 
-    Mitigations: /GS stack cookies, /sdl, Control Flow Guard (/guard:cf),
-    Spectre (/Qspectre), ASLR (/DYNAMICBASE) with high-entropy VA on x64,
-    DEP (/NXCOMPAT), CET shadow stack (/CETCOMPAT), EH continuation metadata
-    (/guard:ehcont, x64), and System32-only dependent loading
-    (/DEPENDENTLOADFLAG:0x800). That flag covers only the static import table.
-    Runtime LoadLibrary calls by bare name are covered separately by
-    HardenDllSearch() in src/common/DllSearch.h, called first in the entry point
-    of the tools that load DLLs at run time while elevated.
+    Every configuration: /W4 /WX, /permissive- (ConformanceMode), /sdl,
+    _WIN32_WINNT and WINVER 0x0A00, /utf-8, ASLR (/DYNAMICBASE), DEP
+    (/NXCOMPAT), CET shadow stack (/CETCOMPAT) and System32-only dependent
+    loading (/DEPENDENTLOADFLAG:0x800). Debug also links the static debug CRT
+    (/MTd), so a Debug binary imports no CRT DLL by name.
 
-    Performance: /O2 /Ob3 /Oi /Ot /GF /Gy /Gw, whole-program optimization
-    (/GL) with link-time code generation (/LTCG), /OPT:REF and /OPT:ICF, and
-    the static multithreaded CRT (/MT) so the binaries are standalone and load
-    without the CRT DLLs, matching the originals and cutting launch time.
+    Release only: /GS, Control Flow Guard (/guard:cf), Spectre (/Qspectre and
+    the Spectre CRT and ATL libraries), high-entropy VA and EH continuation
+    metadata (/guard:ehcont) on x64, and reproducible output (/Brepro with
+    /PDBALTPATH:%_PDB%). Debug keeps /ZI for edit and continue, which cl
+    rejects together with /guard:cf, so Debug carries no CFG and no EH
+    continuation table. tests\check-hardening.ps1 checks both sets.
+
+    /DEPENDENTLOADFLAG covers only the static import table. Runtime LoadLibrary
+    calls by bare name are covered separately by HardenDllSearch() in
+    src/common/DllSearch.h, called first in the entry point of the tools that
+    load DLLs by name at run time and are run elevated or with admin rights.
+
+    Performance (Release): /O2 /Ob3 /Oi /Ot /GF /Gy /Gw, whole-program
+    optimization (/GL) with link-time code generation (/LTCG), /OPT:REF and
+    /OPT:ICF, and the static multithreaded CRT (/MT) so the binaries are
+    standalone and load without the CRT DLLs, matching the originals.
+
+    Release and commit (O-M10). /p:RewsVersion=1.2.3 (a leading v is dropped)
+    and /p:RewsCommit=70788b5 reach rc.exe as REWS_VERSION_MAJOR, _MINOR,
+    _PATCH and REWS_COMMIT, which src\common\Version.h turns into
+    PRODUCTVERSION, ProductVersion and Comments in any .rc that includes it.
+    FILEVERSION stays the original's, written in each .rc. Without the
+    properties Version.h reads 0.0.0 and dev. A malformed value fails the build.
+
+    Per-project opt-outs, each removed by the group that fixes the sites:
+      RewsPermissive=true       keeps /permissive for code that does not yet
+                                compile conforming.
+      RewsCrtDeprecated=true    defines _CRT_SECURE_NO_WARNINGS and
+                                _WINSOCK_DEPRECATED_NO_WARNINGS again, because
+                                /sdl turns the deprecated calls into errors.
+      RewsDisableWarnings=NNNN  disables the listed level 4 warnings only.
   -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <ConformanceMode Condition="'$(RewsPermissive)'!='true'">true</ConformanceMode>
+      <ConformanceMode Condition="'$(RewsPermissive)'=='true'">false</ConformanceMode>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_WIN32_WINNT=0x0A00;WINVER=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(RewsCrtDeprecated)'=='true'">_CRT_SECURE_NO_WARNINGS;_WINSOCK_DEPRECATED_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <DisableSpecificWarnings Condition="'$(RewsDisableWarnings)'!=''">$(RewsDisableWarnings);%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <RandomizedBaseAddress>true</RandomizedBaseAddress>
+      <DataExecutionPrevention>true</DataExecutionPrevention>
+      <CETCompat>true</CETCompat>
+      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>
       <Optimization>MaxSpeed</Optimization>
-      <InlineFunctionExpansion>AnySuitable</InlineFunctionExpansion>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <StringPooling>true</StringPooling>
@@ -30,19 +79,15 @@
       <WholeProgramOptimization>true</WholeProgramOptimization>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <BufferSecurityCheck>true</BufferSecurityCheck>
-      <SDLCheck>true</SDLCheck>
       <ControlFlowGuard>Guard</ControlFlowGuard>
       <SpectreMitigation>Spectre</SpectreMitigation>
-      <AdditionalOptions>/Ob3 /Gw %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/Ob3 /Gw /Brepro %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <RandomizedBaseAddress>true</RandomizedBaseAddress>
-      <DataExecutionPrevention>true</DataExecutionPrevention>
-      <CETCompat>true</CETCompat>
-      <AdditionalOptions>/DEPENDENTLOADFLAG:0x800 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/Brepro /PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
 
@@ -56,4 +101,36 @@
       <AdditionalOptions>/guard:ehcont %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
+
+  <!-- The rews release and commit for src\common\Version.h (O-M10). -->
+  <PropertyGroup>
+    <_RewsVersion>$(RewsVersion.TrimStart('v'))</_RewsVersion>
+    <_RewsVersionOk Condition="'$(_RewsVersion)'!=''">$([System.Text.RegularExpressions.Regex]::IsMatch('$(_RewsVersion)', '^\d{1,5}\.\d{1,5}\.\d{1,5}$'))</_RewsVersionOk>
+    <_RewsCommitOk Condition="'$(RewsCommit)'!=''">$([System.Text.RegularExpressions.Regex]::IsMatch('$(RewsCommit)', '^[0-9A-Za-z]{1,40}$'))</_RewsCommitOk>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(_RewsVersionOk)'=='True'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>REWS_VERSION_MAJOR=$(_RewsVersion.Split('.')[0]);REWS_VERSION_MINOR=$(_RewsVersion.Split('.')[1]);REWS_VERSION_PATCH=$(_RewsVersion.Split('.')[2]);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(_RewsCommitOk)'=='True'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>REWS_COMMIT=$(RewsCommit);%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <Target Name="RewsCheckVersion" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(_RewsVersionOk)'=='False'" Code="REWS001" Text="RewsVersion '$(RewsVersion)' is not MAJOR.MINOR.PATCH (numbers, an optional leading v)." />
+    <Error Condition="'$(_RewsCommitOk)'=='False'" Code="REWS002" Text="RewsCommit '$(RewsCommit)' is not a bare commit id (letters and digits only)." />
+  </Target>
+
+  <!-- Fail early with a clear message when a WTL project cannot find ATL or WTL. -->
+  <Target Name="RewsCheckToolchain" BeforeTargets="PrepareForBuild" Condition="$(IncludePath.Contains('$(WtlIncludeDir)'))">
+    <PropertyGroup>
+      <_RewsWtlProbe>$([MSBuild]::EnsureTrailingSlash($(WtlIncludeDir)))atlapp.h</_RewsWtlProbe>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(VCToolsInstallDir)atlmfc\include\atlbase.h')"
+           Text="ATL is missing for toolset $(PlatformToolset) $(VCToolsVersion) at $(VCToolsInstallDir)atlmfc. Build with the VS 2022 17.14 MSBuild, which carries ATL for v143, or install the ATL component for this toolset." />
+    <Error Condition="!Exists('$(_RewsWtlProbe)')"
+           Text="WTL headers not found at $(WtlIncludeDir). The vendored WTL 10.0.10320 lives in third_party\wtl\include. Pass /p:WtlIncludeDir=... to use another copy." />
+  </Target>
 </Project>

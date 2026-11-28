@@ -22,11 +22,19 @@ struct ExportOptions
     int  encoding = 0;           // 0 Default, 1 ANSI, 2 UTF-16, 3 UTF-8
 };
 
-std::wstring BuildReport(const std::vector<TaskRecord>& items,
-                         const std::vector<int>& columns,
-                         ExportFormat format,
-                         const ExportOptions& opt);
+[[nodiscard]] std::wstring BuildReport(const std::vector<TaskRecord>& items,
+                                       const std::vector<int>& columns,
+                                       ExportFormat format,
+                                       const ExportOptions& opt);
 
+// The file bytes in the chosen encoding, BOM included where the format has one.
+[[nodiscard]] std::string ReportBytes(const std::vector<TaskRecord>& items,
+                                      const std::vector<int>& columns,
+                                      ExportFormat format,
+                                      const ExportOptions& opt);
+
+// Write ReportBytes to a file. False when the file cannot be created or a write
+// or the final flush fails.
 bool WriteReport(const std::wstring& path,
                  const std::vector<TaskRecord>& items,
                  const std::vector<int>& columns,

@@ -134,7 +134,7 @@ recorded here.
 The stable sample block reproduced exactly (owner value masked here):
 
 ```
-System information for \\NORT:
+System information for \\<COMPUTER>:
 Uptime:                    5 days 18 hours 51 minutes 18 seconds
 Kernel version:            Windows 10 Pro for Workstations, Multiprocessor Free
 Product type:              Professional
@@ -176,9 +176,13 @@ rebuilt x64 Debug and Release clean. Original and rebuild were rerun with
 
 ## Build
 
-VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
-`Directory.Build.targets` applies the Release hardening and speed flags. The only
-diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
+VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
+clean at the repo policy (`/W4 /WX /permissive-`). The Win32 build reads
+Kernel version and the other CurrentVersion fields from the 32-bit registry
+view, as the original's own 32-bit build does, so on a 64-bit system those
+fields can differ from the x64 build and from `PsInfo64.exe`. The hotfix
+sources come from the 64-bit view in both builds (see the 2026-11-22 cleanup
+pass below).
 
 ```
 MSBuild src\PsInfo\PsInfo.vcxproj /p:Configuration=Debug   /p:Platform=x64
@@ -221,5 +225,158 @@ MSBuild src\PsInfo\PsInfo.vcxproj /p:Configuration=Release /p:Platform=x64
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are consolidated
-separately. No commit was made.
+Built from `sysinternals.sln`.
+
+## Elevation
+
+The rebuild and the original both run asInvoker. Every validation run in this
+note, the 2026-11-22 ones included, ran at medium integrity, not elevated. The
+local report reads HKLM keys that standard users can read. A remote query needs
+an account with remote registry access on the target, given by the caller's own
+token or by `-u` and `-p`.
+
+## Exit codes
+
+0 when every computer was queried. -1 for a usage error, for `Eula declined.`
+(printed on stdout), and for one computer that could not be
+queried. A list (`@file`, `\\*`, a comma list) returns 1 when a computer failed,
+when the `@file` cannot be opened or names no computer, or when domain
+enumeration fails, which are the original's codes (F0b, IDA on `sub_140003000`
+and `main`). Where some computers succeed and some fail, the original returns 0
+because one succeeded, and the rebuild returns 1 on purpose (1B-L4, the shared
+fold in `PsTools.h`, a deliberate deviation). An `@file` line is read whole
+whatever its length, where the original's `fgetws` overruns its stack buffer on
+a long line (F0b-4).
+
+## Review fix pass (2026-11-22)
+
+Changes, each with its review row:
+
+- **Subkey walk (S-L20, B-L4).** The three `RegEnumKeyW(key, i, name, 0x208)`
+  calls claimed 520 characters for a 264-character buffer. They are now
+  `RegEnumKeyExW` through `EnumSubKey`, which passes the buffer's own size, and
+  the Uninstall subkeys open with `RegOpenKeyExW` and `KEY_READ` instead of
+  `RegOpenKeyW`.
+- **One read per value (C-L3).** `ReadString` reads into a 512-character stack
+  buffer first and only reads again, at the reported size, for a longer value.
+  The one difference from the old probe-then-fetch is corrupt data: an odd-length
+  `REG_SZ` now loses its dangling byte instead of turning it into one more
+  character (PsInfoTests pins both).
+- **Alternate credentials (S-L44).** A failed `LogonUserW` or
+  `ImpersonateLoggedOnUser` ends that computer with `Could not connect to
+  <computer>:` and the error, where it used to carry on as the caller. The token
+  is a `rews::UniqueHandle`, and `RevertToSelf` runs only after a successful
+  impersonation. The error of a failed collect is kept across the cleanup.
+- **Options passed, not global (1B-L5).** `ConnectRoot` and `Collect` take
+  `const Options&`. `InfoPrint.h` and `CommandLine.h` still use `g_opt`, they
+  were not otherwise touched.
+- **List exit codes (S-L45 follow-up).** A failed list form exits 1 again, as the
+  original, where the first F0b mapping gave -1.
+- **Secrets (S-M22).** The widened `-p` password in `g_opt` is wiped on exit.
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`.
+- **Banner comment (D-M9).** Now says the last two banner slots carry the
+  recreation credit.
+- **Sign of the speed fields.** The MHz and GHz prints pass `int` to `%d`, as
+  /analyze asked. The printed values are the same.
+
+Deliberate deviations added in this pass: the S-L44 failure path, the odd-length
+`REG_SZ` read, the partial list fold (Exit codes), and unrepresentable arguments
+refused with exit 1 (B-M5, the original is a Unicode program).
+
+Observed and left as it was, not routed to this pass: the original ends its
+`Querying information for <computer>...` progress line on stderr with one more
+CR than the rebuild. Fixed in the cleanup pass below.
+
+### Validation (2026-11-22)
+
+- `tests\build-matrix.ps1 -Only PsInfo`: 4 of 4 clean, `check-hardening` 4
+  binaries clean.
+- `tests\run-tests.ps1 -Only PsInfoTests`: Debug and Release for Win32 and x64
+  and Asan x64 pass, Analyze x64 builds clean. `ReadString` against the old
+  reader on invented values of 0 to 5000 characters around the stack size,
+  unterminated, odd-length, embedded NUL, empty and missing, in a throwaway HKCU
+  key, `EnumSubKey` with a 255-character subkey and with a buffer too small, and
+  the processor-name trim, size strings and tool-flag strip.
+- `tests\regress.ps1 -Tool PsInfo` against `PsInfo64.exe`: 4 filter cases with
+  no clock-dependent field, Release x64, 4 of 4 identical on stdout and exit
+  (stderr ignored for the CRLF above).
+- By hand against `PsInfo64.exe` through quietrun, with the uptime normalized:
+  the default report under filters, `-h -s`, `-c -t`, `-s -c`, `-h -c`, and the
+  missing and empty `@file` cases identical on stdout and exit. Only the usage
+  banner (deviation 4) and the progress CRLF differ.
+- Before and after on the rebuild (9 cases, x64 and Win32, uptime normalized):
+  identical except the two `@file` exit codes, -1 before and 1 now, the
+  original's value.
+
+## Cleanup pass (2026-11-22, F3b)
+
+IDA on `PsInfo64.exe` (`sub_140004D20`, `sub_140004E70`, `sub_1400035C0`,
+`sub_140002F80`, `sub_140007730`, `sub_140007520`), checked against the real
+32-bit `PsInfo.exe` from Sysinternals Live (v1.80, Microsoft signature valid,
+run through quietrun only to settle the registry view).
+
+- **Progress line.** The original prints `Querying information for <computer>...`
+  with no CR and wipes it once the data is in with `sub_140002F80`: a CR, one
+  space short of the console width of stdout, and a CR. With stdout redirected
+  the width is 0, so the bytes are `...\r\r`. The rebuild baked one CR into the
+  progress text. It now prints the text bare and wipes it the same way through
+  `ClearProgressLine`, which caches the width once a query succeeds as the
+  original does. Under `-c` nothing is printed and nothing is wiped, except
+  that a failure wipes before its error.
+- **Remote progress and errors.** For a remote computer the original first
+  prints `\rConnecting to <computer>...` (not under `-c`) and wipes it once
+  connected. A failed `RegConnectRegistryW` prints `Cannot connect to remote
+  registry on <computer>:` and the error, then the wipe, then `Could not
+  connect to <computer>:` and the error again. A failed `LogonUserW` or
+  `ImpersonateLoggedOnUser` does the same with `Cannot log on to <computer>:`.
+  The rebuild had none of the first three. All of it now matches, byte for
+  byte on a `.invalid` name with and without `-c` and with `-u`, x64 and Win32.
+  Each progress print flushes stdout, as the original does.
+- **S-L44 correction.** `sub_1400035C0` returns the logon error and
+  `sub_140004D20` ends that computer with it, so a failed logon stopping the
+  computer is the original's behaviour, not a deviation. The earlier entry
+  listing it as one is withdrawn.
+- **Hotfix sources in the 64-bit view.** `sub_140004E70` asks
+  `IsWow64Process` and, under WOW64, ORs `KEY_WOW64_64KEY` into the access for
+  `Software\Microsoft\Updates` (recursively), the `Hotfix` key and its subkeys,
+  and `Internet Settings`. Every other key opens with plain `KEY_READ`. The
+  rebuild now does the same through `HotfixAccess()`. On this machine both
+  views hold no hotfix data, so the `-h` output does not change here.
+- **Kernel version on Win32.** Left as it was. The 32-bit original prints
+  `Windows 10 Enterprise` on this machine, the same as the Win32 rebuild and
+  unlike `PsInfo64.exe` (`Pro for Workstations`), because CurrentVersion is
+  read without `KEY_WOW64_64KEY` and the WOW64 copy of `ProductName` differs.
+  The Win32 rebuild matches the 32-bit original on `kernel`, `-h` and `-s -d`
+  apart from the one line below.
+- **Deliberate deviation (2026-11-22): physical memory on Win32.** The 32-bit
+  original v1.80 prints `Physical memory: 4008 MB` on a 64 GB machine, a 32-bit
+  cap. The Win32 rebuild keeps the full value from `GlobalMemoryStatusEx`, as
+  the x64 original does. The guide allows full data where the original
+  truncates.
+- **Error code kept across the cleanup.** `Unable to query system information`
+  now prints the error saved after the collect, so the wipe and the message
+  print cannot replace it.
+
+Observed, not changed: under `-c` the original prints no banner (`main` gates
+`sub_1400029D0` on the CSV flag), where the rebuild still prints it on stderr.
+Moving the banner after the parse also moves it after the EULA and password
+prompts, which belongs with deviation 4, so it is left for a decision.
+
+Validation:
+
+- Baseline from the HEAD build, then after, against `PsInfo64.exe` through
+  quietrun, raw bytes of stdout and stderr: `kernel`, `-c kernel`, `-h`,
+  `-s -d` (uptime normalized) identical on both streams for x64.
+  Before, stderr differed by the one CR on every non-CSV case.
+- `tests\build-matrix.ps1 -Only PsInfo`: 4 of 4 clean, hardening 4 binaries
+  clean.
+- `tests\run-tests.ps1 -Only PsInfoTests`: 6 of 6. New `TestHotfixSources`
+  checks the access mask for each bitness and walks an invented Updates,
+  Hotfix and Internet Settings tree with it.
+- `tests\regress.ps1 -Tool PsInfo`: 8 of 8, stderr now compared. Two new
+  cases on `\\rews-nosuchhost.invalid`, with and without `-c`, x64 and Win32.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds.

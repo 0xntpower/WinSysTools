@@ -347,16 +347,21 @@ class CRecoverDlg : public CDialogImpl<CRecoverDlg>
         return 0;
     }
 
+    // A reparse point (junction, symbolic link, mount point) is skipped, so a
+    // recovery never leaves the snapshot for the live volume or loops, and a file
+    // never replaces something already at the destination (S-M13, deliberate
+    // deviation: the original follows reparse points and creates its target with
+    // CreateFileW, the same NirSoft copy code as ShadowCopyView).
     static bool copyRecursive(const std::wstring& src, const std::wstring& dst)
     {
         DWORD a = ::GetFileAttributesW(src.c_str());
-        if (a == INVALID_FILE_ATTRIBUTES)
+        if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         {
             return false;
         }
         if (!(a & FILE_ATTRIBUTE_DIRECTORY))
         {
-            return ::CopyFileW(src.c_str(), dst.c_str(), FALSE) != 0;
+            return ::CopyFileExW(src.c_str(), dst.c_str(), nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS) != 0;
         }
         ::CreateDirectoryW(dst.c_str(), nullptr);
         WIN32_FIND_DATAW fd{};

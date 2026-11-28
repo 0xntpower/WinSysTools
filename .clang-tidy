@@ -1,4 +1,10 @@
 # HRC v1.1 -- the mechanical half of the standard (section 15.2.1).
+# Run it with tests\run-tidy.ps1. With no arguments that script checks the B-H2
+# parser list and adds cppcoreguidelines-pro-bounds-pointer-arithmetic there
+# only, since the check is noise elsewhere. owning-memory keeps its default
+# LegacyResourceConsumers (the CRT frees). Adding the Win32 frees was tried and
+# only adds hits at RAII deleters such as the NetApiBufferFree one in
+# common\PsTools.h, so a deleter that calls a raw free takes a NOLINT instead.
 
 Checks: >
   -*,

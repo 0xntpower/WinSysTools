@@ -20,6 +20,7 @@
 #include "Scanner.h"
 #include "Export.h"
 #include "MainFrame.h"
+#include "../common/ComInit.h"
 
 CAppModule _Module;
 
@@ -209,17 +210,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     PinToLightMode(); // before any themed control initializes, per the shared helper
     const auto a = args();
 
-    ::CoInitialize(nullptr);
+    // One apartment thread for every path, as the original's CoInitialize (IDA).
+    // ComInit uninitialises only after a successful init (B-L2).
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
 
     if (indexOf(a, L"/savelangfile") >= 0)
     {
         saveLangFile();
-        ::CoUninitialize();
         return 0;
     }
     if (runExportCli(a))
     {
-        ::CoUninitialize();
         return 0;
     }
 
@@ -228,7 +229,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     if (!::InitCommonControlsEx(&icc))
     {
         ::MessageBoxW(nullptr, L"Error: Cannot load the common control classes.", L"Error", MB_ICONERROR);
-        ::CoUninitialize();
         return 1;
     }
 
@@ -245,7 +245,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         if (frame.CreateEx(nullptr, rc) == nullptr)
         {
             _Module.Term();
-            ::CoUninitialize();
             return 1;
         }
         frame.ShowWindow(frame.m_cfg.havePlacement ? frame.m_cfg.placement.showCmd : nCmdShow);
@@ -255,6 +254,5 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         _Module.RemoveMessageLoop();
     }
     _Module.Term();
-    ::CoUninitialize();
     return 0;
 }

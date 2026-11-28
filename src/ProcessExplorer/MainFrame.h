@@ -29,11 +29,12 @@
 #include <algorithm>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "ProcessData.h"
 #include "Modules.h"
 #include "Handles.h"
 #include "Dialogs.h"
-#include "Eula.h"
+#include "Settings.h"
 
 extern CAppModule _Module;
 
@@ -69,7 +70,9 @@ struct ScopedWait
     }
 };
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"PROCEXPLORER", IDR_MAINFRAME)
@@ -79,17 +82,21 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CImageList m_icons;
 
     pe::Engine m_engine;
-    std::vector<pe::ProcRow> m_rows; // flattened display order
-    std::vector<int> m_depth;        // per display row tree depth
-    std::unordered_map<DWORD, pe::ProcRow> m_prevByPid;
-    std::unordered_set<DWORD> m_prevPids;
+    std::vector<pe::ProcRow> m_rows;     // flattened display order, served to the owner-data list
+    std::vector<int> m_depth;            // per display row tree depth
+    std::unordered_map<DWORD, size_t> m_liveIndex; // live pid -> index into m_rows
     std::unordered_map<DWORD, uint64_t> m_newFlash; // pid -> flash-until
     std::vector<pe::ProcRow> m_deadRows;            // exited processes still flashing
     std::unordered_map<std::wstring, int> m_iconMap;
 
     pe::LowerMode m_lowerMode = pe::LowerMode::Dlls;
+    DWORD m_lowerPid = 0;        // the process the lower pane shows (P-H1)
+    bool m_restoring = false;    // selection changes made by RestoreSelection itself
+    std::wstring m_lowerError;   // why the lower pane is empty, for the status bar (A-M5)
+    pe::VersionCache m_versions; // module version info by path
     bool m_showLower = true;
     UINT m_intervalMs = 1000;
+    int m_procCount = 0; // processes shown in the status bar
     bool m_paused = false;
     uint64_t m_highlightMs = 1000;
 
@@ -114,7 +121,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
     MSG_WM_SIZE(OnSize)
@@ -124,6 +131,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     MSG_WM_MOUSEMOVE(OnMouseMove)
     MSG_WM_LBUTTONUP(OnLButtonUp)
     NOTIFY_CODE_HANDLER(NM_CUSTOMDRAW, OnCustomDraw)
+    NOTIFY_CODE_HANDLER(LVN_GETDISPINFOW, OnGetDispInfo)
     NOTIFY_CODE_HANDLER(LVN_ITEMCHANGED, OnTreeItemChanged)
     NOTIFY_CODE_HANDLER(NM_DBLCLK, OnDblClk)
     COMMAND_ID_HANDLER(ID_VIEW_REFRESH, OnRefresh)
@@ -154,8 +162,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
 
-    LRESULT OnEraseBkgnd(CDCHandle dc);
-
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
     static std::wstring BuildTitle();
@@ -169,10 +175,12 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     void OnTimer(UINT_PTR id);
     void Refresh();
     void FlattenTree(std::vector<pe::ProcRow>& live);
-    void InsertTreeRow(int i);
+    LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL& handled);
+    [[nodiscard]] static bool RowLooksSame(const pe::ProcRow& a, int depthA, const pe::ProcRow& b, int depthB);
     static std::wstring FormatKb(uint64_t bytes);
+    [[nodiscard]] static std::wstring CellText(const pe::ProcRow& r, int col);
     DWORD SelectedPid();
-    void RestoreSelection(DWORD selPid, DWORD topPid);
+    void RestoreSelection(DWORD selPid, DWORD topPid, int oldSel, int oldTop);
 
     // ---- colouring ------------------------------------------------------
     LRESULT OnCustomDraw(int, LPNMHDR p, BOOL& handled);
@@ -181,6 +189,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     // ---- lower pane -----------------------------------------------------
     LRESULT OnTreeItemChanged(int, LPNMHDR p, BOOL& handled);
     void UpdateLowerPane();
+    void ShowError(const wchar_t* what, DWORD error);
 
     // ---- layout ---------------------------------------------------------
     void OnSize(UINT, CSize);
@@ -209,15 +218,14 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     LRESULT OnSpeed(WORD, WORD id, HWND, BOOL&);
     LRESULT OnPaused(WORD, WORD, HWND, BOOL&);
     LRESULT OnSave(WORD, WORD, HWND, BOOL&);
-    void SaveTreeToFile(const wchar_t* path);
+    [[nodiscard]] DWORD SaveTreeToFile(const wchar_t* path);
     LRESULT OnFindHandle(WORD, WORD, HWND, BOOL&);
     LRESULT OnFont(WORD, WORD, HWND, BOOL&);
     void ApplyFont();
     LRESULT OnHelp(WORD, WORD, HWND, BOOL&);
     void SyncMenu();
 
-    // ---- config (registry) ---------------------------------------------
-    static constexpr const wchar_t* kKey = L"Software\\Sysinternals\\Process Explorer";
+    // ---- config (registry, see Settings.h) ------------------------------
     void LoadConfig();
     void SaveConfig();
     void OnDestroy();

@@ -13,9 +13,16 @@
 #include "Export.h"
 #include "Dialogs.h"
 #include "../common/UiUtil.h"
+#include "../common/CfgIni.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include "../common/WorkerPost.h"
 
 #include <algorithm>
 #include <memory>
+#include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,8 +89,11 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     m_actions.Create(m_split, rcDefault, nullptr, lvStyle, WS_EX_CLIENTEDGE, IDC_LIST_ACTIONS);
     m_types.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT);
     m_actions.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT);
+    // The bar between the panes is 4 pixels in the original (measured on the hidden
+    // desktop, 2026-11-22). Pinned, so a WTL with another default keeps it (O-H3).
+    m_split.SetSplitterExtendedStyle(m_split.GetSplitterExtendedStyle() | SPLIT_FIXEDBARSIZE);
+    m_split.m_cxySplitBar = kSplitBarPixels;
     m_split.SetSplitterPanes(m_types, m_actions);
-    m_split.SetSplitterPosPct(33); // VerSplitLoc 21844/65535
 
     m_images.Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
     if (HICON hi = (HICON)::LoadImageW(ModuleHelper::GetResourceInstance(), MAKEINTRESOURCEW(IDI_SMALL), IMAGE_ICON, 16,
@@ -115,10 +125,42 @@ int CMainFrame::OnCreate(LPCREATESTRUCT)
     return 0;
 }
 
+// sub_1400106C4 and sub_14001B458: the panes start one pixel below the toolbar
+// and end one pixel above the status bar. The bar top sits at area * VerSplitLoc
+// / 0x7FFF, recomputed at every size. A drag sets VerSplitLoc from where the bar
+// was left, and once used it is kept between 2000 and 30000, as the original
+// does.
+void CMainFrame::UpdateLayout(BOOL bResizeBars)
+{
+    RECT rc{};
+    GetClientRect(&rc);
+    RECT bars = rc;
+    UpdateBarsPosition(bars, bResizeBars);
+    if (!m_split.IsWindow())
+    {
+        return;
+    }
+    const int top = bars.top + 1;
+    const int area = std::max(1, static_cast<int>(bars.bottom - bars.top) - 2);
+    if (m_splitPosSet >= 0 && m_splitArea > 0 && m_split.GetSplitterPos() != m_splitPosSet)
+    {
+        m_splitLoc = static_cast<int>(static_cast<long long>(kSplitLocScale) * m_split.GetSplitterPos() / m_splitArea);
+    }
+    const long long loc = std::max(0, m_splitLoc);
+    const int pos = static_cast<int>(std::min<long long>(area * loc / kSplitLocScale, area));
+    m_splitLoc = std::clamp(m_splitLoc, kSplitLocMin, kSplitLocMax);
+    m_split.SetWindowPos(nullptr, rc.left, top, rc.right - rc.left, area, SWP_NOZORDER | SWP_NOACTIVATE);
+    m_split.SetSplitterPos(pos);
+    m_splitPosSet = m_split.GetSplitterPos();
+    m_splitArea = area;
+}
+
 void CMainFrame::CreateToolbar()
 {
     CToolBarCtrl tb;
-    tb.Create(m_hWnd, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS | CCS_NODIVIDER, 0,
+    // The original's CreateToolbarEx style 0x50010900 has no CCS_NODIVIDER, so the
+    // band carries the two-pixel divider at its top.
+    tb.Create(m_hWnd, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBSTYLE_FLAT | TBSTYLE_TOOLTIPS, 0,
               IDC_TOOLBAR);
     tb.SetButtonStructSize(sizeof(TBBUTTON));
     PinToolbarLight(tb);
@@ -227,10 +269,50 @@ EnumOptions CMainFrame::enumOpts() const
     return e;
 }
 
+// The HKCR scan runs on a worker (Q-M18) and hands its records back with
+// PostOwned. A Refresh asked for while one runs is done once that one is in.
 void CMainFrame::Refresh()
 {
+    if (m_scan.joinable())
+    {
+        m_rescan = true;
+        return;
+    }
+    const EnumOptions opt = enumOpts();
+    const HWND hwnd = m_hWnd;
+    const WPARAM number = ++m_scanNumber;
+    m_scan = std::jthread(
+        [opt, hwnd, number]
+        {
+            auto items = std::make_unique<std::vector<FileType>>(EnumerateFileTypes(opt));
+            static_cast<void>(rews::PostOwned(hwnd, WM_APP_TYPES, number, std::move(items)));
+        });
+}
+
+LRESULT CMainFrame::OnTypesScanned(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
+{
+    std::unique_ptr<std::vector<FileType>> items = rews::TakePosted<std::vector<FileType>>(lParam);
+    if (m_scan.joinable())
+    {
+        m_scan.join();
+    }
+    if (!items || wParam != m_scanNumber)
+    {
+        return 0;
+    }
+    m_items = std::move(*items);
+    ShowTypes();
+    if (m_rescan)
+    {
+        m_rescan = false;
+        Refresh();
+    }
+    return 0;
+}
+
+void CMainFrame::ShowTypes()
+{
     HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
-    m_items = EnumerateFileTypes(enumOpts());
     SortTypes();
     m_types.SetItemCount((int)m_items.size());
     m_acts.clear();
@@ -264,28 +346,16 @@ void CMainFrame::RefreshActions(int typeIndex)
     UpdateStatus();
 }
 
+// The column text is formatted once per row instead of twice per comparison
+// (N-M3). The order is the original's qsort order (Columns.h).
 void CMainFrame::SortTypes()
 {
-    const int col = m_typeSort;
-    const bool asc = m_typeAsc;
-    std::stable_sort(m_items.begin(), m_items.end(),
-                     [&](const FileType& a, const FileType& b)
-                     {
-                         int c = _wcsicmp(a.column(col).c_str(), b.column(col).c_str());
-                         return asc ? (c < 0) : (c > 0);
-                     });
+    SortRowsLikeOriginal(m_items, {SortKey{m_typeSort, m_typeAsc}}, kTypeTimeColumn);
 }
 
 void CMainFrame::SortActions()
 {
-    const int col = m_actSort;
-    const bool asc = m_actAsc;
-    std::stable_sort(m_acts.begin(), m_acts.end(),
-                     [&](const FileAction& a, const FileAction& b)
-                     {
-                         int c = _wcsicmp(a.column(col).c_str(), b.column(col).c_str());
-                         return asc ? (c < 0) : (c > 0);
-                     });
+    SortRowsLikeOriginal(m_acts, {SortKey{m_actSort, m_actAsc}}, kActionTimeColumn);
 }
 
 void CMainFrame::SelectExt(const std::wstring& ext)
@@ -433,19 +503,13 @@ void CMainFrame::ShowContext(UINT menuId)
 
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[128];
-    int sel = m_types.GetSelectedCount();
-    if (sel > 0)
-    {
-        wsprintfW(buf, L"%d File Types, %d Selected", (int)m_items.size(), sel);
-    }
-    else
-    {
-        wsprintfW(buf, L"%d File Types", (int)m_items.size());
-    }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
-    wsprintfW(buf, L"%d Actions", (int)m_acts.size());
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, (LPARAM)buf);
+    const int sel = m_types.GetSelectedCount();
+    const int types = static_cast<int>(m_items.size());
+    const std::wstring first = sel > 0 ? rews::FormatW(L"%d File Types, %d Selected", types, sel)
+                                       : rews::FormatW(L"%d File Types", types);
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(first.c_str()));
+    const std::wstring second = rews::FormatW(L"%d Actions", static_cast<int>(m_acts.size()));
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(second.c_str()));
 }
 
 // ---- focused pane helpers -------------------------------------------
@@ -506,7 +570,7 @@ ExportRequest CMainFrame::ActionsRequest(bool selectedOnly)
     ExportRequest r;
     r.colDefs = kActionColumns;
     r.columns = m_actVis;
-    r.reportTitle = L"File Type Actions";
+    r.reportTitle = L"File Types List"; // the original titles both panes so
     r.headerLine = m_opt.addHeaderLine;
     if (selectedOnly)
     {
@@ -580,7 +644,7 @@ LRESULT CMainFrame::OnCopy(WORD, WORD, HWND, BOOL&)
     {
         r = typesFocused() ? TypesRequest(false) : ActionsRequest(false);
     }
-    CopyToClipboard(BuildReport(r, ExportFormat::Tab));
+    static_cast<void>(rews::CopyTextToClipboard(m_hWnd, BuildReport(r, ExportFormat::Tab)));
     return 0;
 }
 
@@ -603,7 +667,7 @@ LRESULT CMainFrame::OnSave(WORD, WORD, HWND, BOOL&)
         return 0;
     }
     m_opt.saveFilterIndex = dlg.m_ofn.nFilterIndex ? dlg.m_ofn.nFilterIndex : 1;
-    WriteReport(dlg.m_szFileName, req, FormatFromFilterIndex(m_opt.saveFilterIndex));
+    static_cast<void>(WriteReport(dlg.m_szFileName, req, FormatFromFilterIndex(m_opt.saveFilterIndex)));
     return 0;
 }
 
@@ -625,13 +689,18 @@ LRESULT CMainFrame::OnHtmlSel(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::ShowHtml(const ExportRequest& r)
 {
-    wchar_t tmp[MAX_PATH], dir[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"ftm", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
-    WriteReport(html, r, ExportFormat::HtmlHorizontal);
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // ftmXXXX.tmp.html in %TEMP% as before, created link-safe (S-M7).
+    std::optional<rews::TempReport> report = rews::CreateTempReport(L"ftm", L".html");
+    if (!report)
+    {
+        return;
+    }
+    const bool ok = WriteReportTo(report->file.get(), r, ExportFormat::HtmlHorizontal);
+    report->file.reset();
+    if (ok)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 LRESULT CMainFrame::OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -719,7 +788,16 @@ void CMainFrame::OpenRegEdit(const std::wstring& key)
                          (DWORD)((last.size() + 1) * sizeof(wchar_t)));
         ::RegCloseKey(k);
     }
-    ::ShellExecuteW(nullptr, L"open", L"regedit.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    // regedit.exe from the Windows folder by full path, never a planted copy found
+    // by the search order (S-M4).
+    wchar_t win[MAX_PATH] = {};
+    const UINT n = ::GetWindowsDirectoryW(win, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+    {
+        return;
+    }
+    const std::wstring regedit = std::wstring(win, n) + L"\\regedit.exe";
+    ::ShellExecuteW(nullptr, L"open", regedit.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 // ---- writes (manage associations) -----------------------------------
@@ -735,16 +813,82 @@ LRESULT CMainFrame::OnDeleteExt(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
+    std::vector<std::wstring> keys;
     for (int i : sel)
     {
         const FileType& t = m_items[i];
         if (!t.key.empty() && t.key.front() == L'.')
         {
-            ::RegDeleteTreeW(HKEY_CLASSES_ROOT, t.key.c_str());
+            keys.push_back(t.key);
         }
     }
-    Refresh();
+    LSTATUS firstError = ERROR_SUCCESS;
+    std::wstring firstName;
+    for (const std::wstring& k : keys)
+    {
+        const LSTATUS st = DeleteExtensionKey(HKEY_CLASSES_ROOT, k);
+        if (st != ERROR_SUCCESS && firstError == ERROR_SUCCESS)
+        {
+            firstError = st;
+            firstName = k;
+        }
+    }
+    UpdateTypes(keys);
+    if (firstError != ERROR_SUCCESS)
+    {
+        ShowWriteError(L"delete", firstName, firstError);
+    }
     return 0;
+}
+
+// Re-read only the records an edit touched (N-M3): a key that is gone leaves the
+// list, one that is still there (another class store still holds it) is re-read.
+void CMainFrame::UpdateTypes(const std::vector<std::wstring>& keys)
+{
+    if (m_scan.joinable())
+    {
+        m_rescan = true; // a full scan is running, it is repeated once it is in
+        return;
+    }
+    for (const std::wstring& k : keys)
+    {
+        auto it = std::find_if(m_items.begin(), m_items.end(),
+                               [&](const FileType& t) { return _wcsicmp(t.key.c_str(), k.c_str()) == 0; });
+        FileType fresh;
+        const bool exists = ReadFileType(k, enumOpts(), fresh);
+        if (it != m_items.end())
+        {
+            if (exists)
+            {
+                *it = std::move(fresh);
+            }
+            else
+            {
+                m_items.erase(it);
+            }
+        }
+        else if (exists)
+        {
+            m_items.push_back(std::move(fresh));
+        }
+    }
+    m_types.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    ShowTypes();
+}
+
+// S-L24: the original reports nothing when a write fails. The rebuild says which
+// key and why, since a silent failure looks like a done delete.
+void CMainFrame::ShowWriteError(const wchar_t* verb, const std::wstring& name, LSTATUS error)
+{
+    wchar_t* msg = nullptr;
+    ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                     nullptr, static_cast<DWORD>(error), 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+    const std::wstring text = rews::FormatW(L"Cannot %s %s.\r\n%s", verb, name.c_str(), msg ? msg : L"");
+    if (msg)
+    {
+        ::LocalFree(msg);
+    }
+    ::MessageBoxW(m_hWnd, text.c_str(), L"FileTypesMan", MB_OK | MB_ICONERROR);
 }
 
 LRESULT CMainFrame::OnNewExt(WORD, WORD, HWND, BOOL&)
@@ -765,13 +909,13 @@ LRESULT CMainFrame::OnNewExt(WORD, WORD, HWND, BOOL&)
     {
         e = L"." + e;
     }
-    HKEY k;
-    if (::RegCreateKeyExW(HKEY_CLASSES_ROOT, e.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) ==
-        ERROR_SUCCESS)
+    const LSTATUS st = CreateExtensionKey(HKEY_CLASSES_ROOT, e);
+    if (st != ERROR_SUCCESS)
     {
-        ::RegCloseKey(k);
+        ShowWriteError(L"create", e, st);
+        return 0;
     }
-    Refresh();
+    UpdateTypes({e});
     SelectExt(e);
     return 0;
 }
@@ -788,16 +932,28 @@ LRESULT CMainFrame::OnDeleteActions(WORD, WORD, HWND, BOOL&)
     {
         return 0;
     }
+    LSTATUS firstError = ERROR_SUCCESS;
+    std::wstring firstName;
     for (int i : sel)
     {
-        if (!m_acts[i].regSubKey.empty())
+        if (m_acts[i].regSubKey.empty())
         {
-            ::RegDeleteTreeW(HKEY_CLASSES_ROOT, m_acts[i].regSubKey.c_str());
+            continue;
+        }
+        const LSTATUS st = DeleteActionKey(HKEY_CLASSES_ROOT, m_acts[i].regSubKey);
+        if (st != ERROR_SUCCESS && firstError == ERROR_SUCCESS)
+        {
+            firstError = st;
+            firstName = m_acts[i].name;
         }
     }
     if (m_selectedType >= 0)
     {
         RefreshActions(m_selectedType);
+    }
+    if (firstError != ERROR_SUCCESS)
+    {
+        ShowWriteError(L"delete the action", firstName, firstError);
     }
     return 0;
 }
@@ -931,8 +1087,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
+    // WTL's CFindReplaceDialog deletes itself when its window closes, so only a
+    // dialog that failed to open is deleted here (B-L12).
     m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    if (!m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd))
+    {
+        delete m_pFind;
+        m_pFind = nullptr;
+    }
     return 0;
 }
 
@@ -991,39 +1153,19 @@ void CMainFrame::FindNext(const std::wstring& needle, bool down)
     }
 }
 
-void CMainFrame::CopyToClipboard(const std::wstring& text)
-{
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
-}
 
 // ---- config (.cfg INI [General]) ------------------------------------
 int CMainFrame::iniInt(const wchar_t* key, int def)
 {
-    return (int)::GetPrivateProfileIntW(L"General", key, def, m_cfgPath.c_str());
+    return cfgini::GetInt(m_cfgPath, key, def);
 }
 void CMainFrame::iniSetInt(const wchar_t* key, int v)
 {
-    wchar_t b[16];
-    wsprintfW(b, L"%d", v);
-    ::WritePrivateProfileStringW(L"General", key, b, m_cfgPath.c_str());
+    cfgini::PutInt(m_cfgPath, key, v);
 }
 std::wstring CMainFrame::iniStr(const wchar_t* key)
 {
-    wchar_t buf[1024] = {};
-    ::GetPrivateProfileStringW(L"General", key, L"", buf, 1024, m_cfgPath.c_str());
-    return buf;
+    return cfgini::GetStr(m_cfgPath, key);
 }
 
 void CMainFrame::LoadConfig()
@@ -1038,6 +1180,7 @@ void CMainFrame::LoadConfig()
     m_opt.dontLoadIcons = iniInt(L"DontLoadIcons", 0) != 0;
     m_opt.blackBackground = iniInt(L"BlackBackground", 0) != 0;
     m_opt.dontLoadHang = iniInt(L"DontLoadHangIcons", 1) != 0;
+    m_splitLoc = iniInt(L"VerSplitLoc", kSplitLocDefault);
     m_opt.markDisabled = iniInt(L"MarkDisabledActions", 1) != 0;
     m_opt.autoDeskRefresh = iniInt(L"AutoDesktopRefresh", 1) != 0;
     m_opt.showUrl = iniInt(L"ShowURLProtocols", 0) != 0;
@@ -1077,6 +1220,7 @@ void CMainFrame::SaveConfig()
     iniSetInt(L"DontLoadIcons", m_opt.dontLoadIcons);
     iniSetInt(L"BlackBackground", m_opt.blackBackground);
     iniSetInt(L"DontLoadHangIcons", m_opt.dontLoadHang);
+    iniSetInt(L"VerSplitLoc", m_splitLoc);
     iniSetInt(L"MarkDisabledActions", m_opt.markDisabled);
     iniSetInt(L"AutoDesktopRefresh", m_opt.autoDeskRefresh);
     iniSetInt(L"ShowURLProtocols", m_opt.showUrl);
@@ -1169,17 +1313,20 @@ std::wstring CMainFrame::hexBytes(const void* data, size_t n)
 {
     const BYTE* p = (const BYTE*)data;
     std::wstring s;
-    wchar_t b[4];
     for (size_t i = 0; i < n; ++i)
     {
-        wsprintfW(b, i ? L" %02X" : L"%02X", p[i]);
-        s += b;
+        s += i ? rews::FormatW(L" %02X", p[i]) : rews::FormatW(L"%02X", p[i]);
     }
     return s;
 }
 
 void CMainFrame::OnDestroy()
 {
+    if (m_scan.joinable())
+    {
+        m_scan.join(); // the scan cannot be stopped halfway, it ends in a few seconds
+    }
+    rews::DrainPosted<std::vector<FileType>>(m_hWnd, WM_APP_TYPES);
     SaveConfig();
     if (CMessageLoop* pLoop = _Module.GetMessageLoop())
     {

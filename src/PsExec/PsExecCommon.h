@@ -1,5 +1,5 @@
 // PsExec shared core: the Win32 and security includes, the recovered constants,
-// the priority table, the parsed Options record, the RAII handle, and the small
+// the priority table, the parsed Options record, and the small
 // string and affinity helpers shared across the parse and launch paths. The sub_
 // map lives in analysis/PsExec.md.
 #pragma once
@@ -9,6 +9,8 @@
 #endif
 
 #include "../common/PsTools.h"
+#include "../common/UniqueHandle.h"
+#include "../common/Wipe.h"
 
 #include <windows.h>
 #include <ntsecapi.h>
@@ -18,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -94,53 +97,6 @@ namespace psexec
         bool arm = false;           // -arm
     };
 
-    // A kernel handle that always closes.
-    class ScopedHandle
-    {
-      public:
-        ScopedHandle() = default;
-
-        explicit ScopedHandle(HANDLE h)
-            : handle_(h)
-        {
-        }
-
-        ~ScopedHandle()
-        {
-            Reset();
-        }
-
-        ScopedHandle(const ScopedHandle&) = delete;
-        ScopedHandle& operator=(const ScopedHandle&) = delete;
-
-        void Reset(HANDLE h = nullptr)
-        {
-            if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE)
-            {
-                ::CloseHandle(handle_);
-            }
-            handle_ = h;
-        }
-
-        [[nodiscard]] HANDLE Get() const
-        {
-            return handle_;
-        }
-
-        [[nodiscard]] HANDLE* Address()
-        {
-            return &handle_;
-        }
-
-        [[nodiscard]] bool Valid() const
-        {
-            return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
-        }
-
-      private:
-        HANDLE handle_ = nullptr;
-    };
-
     [[nodiscard]] inline std::wstring Widen(const std::string& s)
     {
         if (s.empty())
@@ -157,6 +113,29 @@ namespace psexec
         return w;
     }
 
+    // Narrow to the ANSI code page with no best fit. Returns false when a
+    // character has no exact ANSI form.
+    [[nodiscard]] inline bool NarrowExact(const wchar_t* s, std::string& out)
+    {
+        out.clear();
+        if (s == nullptr || s[0] == L'\0')
+        {
+            return true;
+        }
+        BOOL lossy = FALSE;
+        const int need = ::WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, s, -1, nullptr, 0, "?", &lossy);
+        if (need <= 0 || lossy)
+        {
+            return false;
+        }
+        out.assign(static_cast<size_t>(need), '\0');
+        if (::WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, s, -1, out.data(), need, "?", &lossy) != need || lossy)
+        {
+            return false;
+        }
+        out.resize(static_cast<size_t>(need - 1));
+        return true;
+    }
     [[nodiscard]] inline bool IsAllDigits(const char* s)
     {
         if (s == nullptr || s[0] == '\0')

@@ -141,6 +141,10 @@ writes the per-app value. The rebuild shares the exact key the original uses.
 
 ## Validation
 
+Every row below is the zero-result path: no domain controller was reachable, so
+no tombstone was listed and no restore ran. The rows prove the banner, the usage
+text, the EULA flow and the exit codes, not the directory data.
+
 This machine is not domain-joined, so live tombstone enumeration and restore
 against a domain controller were not possible. The deterministic surface was
 validated by running the original and the rebuild (x64 Release) with identical
@@ -149,7 +153,7 @@ restore logic were validated by code inspection against the decompile and by the
 no-domain path. No restore was ever attempted, and no Active Directory output
 was fabricated.
 
-| Arguments | stdout | stderr | exit |
+| Arguments (all on the zero-result path) | stdout | stderr | exit |
 |-----------|--------|--------|------|
 | `/?` | identical | identical | 1 / 1 |
 | `-accepteula` (list all, no domain) | identical | identical | 0 / 0 |
@@ -230,5 +234,71 @@ ADSI needs the full OLE headers that the lean macro strips.
 
 ## Note on scope
 
-Not added to any `.sln` by request. Not committed. No real Active Directory data
+Built from `sysinternals.sln`. Not committed. No real Active Directory data
 was read, printed, or fabricated, and no restore was attempted.
+
+## Elevation
+
+The manifest is `asInvoker`, as the original's. Listing tombstones needs a
+domain account with read access to the Deleted Objects container, and a restore
+needs the Reanimate Tombstones right, normally a domain administrator. Elevation
+on the local machine does not matter to either. Every run here was unelevated on
+a machine without a domain.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the
+author and Sysinternals lines. The sample output above is the original's. Every
+other row compares the text after the banner.
+
+## Review fix pass (2026-11-22)
+
+Rows S-L4, S-L11, S-L36, C-L10, B-L2, S-L42, S-L8, A-M3, D-H1, D-H2, D-H4 and D-M5
+of the review. This box still has no domain, so the directory paths were checked
+by code reading and by the unit tests below, not against a domain controller.
+
+### What changed
+
+- **Signing and sealing (S-L4).** Both `ADsOpenObject` binds add
+  `ADS_USE_SIGNING` and `ADS_USE_SEALING` to `ADS_SECURE_AUTHENTICATION`, and the
+  WLDAP32 restore session sets `LDAP_OPT_SIGN` and `LDAP_OPT_ENCRYPT` before it
+  connects and binds with Negotiate.
+- **Search filter (S-L36).** The search text is escaped by RFC 4515 before it goes
+  into `(cn=*...*)` and `(ou=*...*)`: `(` to `\28`, `)` to `\29` and `\` to `\5c`.
+  `*` stays a wildcard, as in the original. The filter is built as a string
+  instead of in a fixed `MAX_PATH + 8` buffer, so a long search text is no longer
+  cut.
+- **Result caching (C-L10).** `ADS_SEARCHPREF_CACHE_RESULTS` is FALSE, so ADSI no
+  longer keeps every row of a large tombstone list in memory.
+- **COM (B-L2).** `rews::ComInit` with `COINIT_APARTMENTTHREADED`, the apartment
+  the original's `CoInitialize` gives, uninitialises only after a successful init.
+- **EULA (A-M3, S-L42).** The keys come from `common\Eula.h` (the suite-wide flags
+  under HKLM and HKCU `Software\Sysinternals`, then `Software\Sysinternals\AdRestore`,
+  64-bit view, any nonzero value, written on every accepted run). The prompt keeps
+  AdRestore's own `Accept Eula (Y/N)? ` and now declines at the end of input
+  instead of asking forever.
+- **ADSI strings.** `IADs::Get` gets a real `BSTR` from `SysAllocString`, and the
+  `GetColumn` names are writable arrays (`/analyze` findings).
+
+### Deliberate deviations
+
+1. **Restore result (S-L11).** The original reports "Restore succeeded." for any
+   non-negative result, so a positive LDAP error such as
+   `LDAP_INSUFFICIENT_RIGHTS` read as success and the real error went only to
+   `OutputDebugString`. The recreation reports any nonzero result as
+   `Restore failed: <code>`, the original's own failure text. A restore that
+   works prints the same.
+2. **C0 controls (S-L8).** Attribute values from the directory print a C0 control
+   other than tab, CR and LF as `.`, so a crafted object name cannot drive the
+   console. Names without such characters print the same.
+
+### Validation
+
+The zero-result path against the original, unchanged after this pass: `-accepteula`
+alone, a filter, a filter with parentheses, a backslash and `*`, a 300-character
+filter, `-r`, a bad switch and two filters, all identical but the banner credit,
+exit codes 0 and 1 as before. `tests\AdRestoreTests` (Debug and Release for both
+platforms, Asan, Analyze) compiles `AdRestore.cpp` with its `wmain` renamed and
+checks the RFC 4515 examples, an injection attempt, a 5,000-character text, the C0
+mask through captured stdout, and the EULA descriptor, 12 checks.
+`regress.cases.psd1` holds four zero-result and usage cases.

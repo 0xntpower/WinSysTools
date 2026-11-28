@@ -27,7 +27,10 @@ struct ExportRequest
     int encoding = 0;                           // 0 default, 1 ANSI, 2 UTF-16, 3 UTF-8
 };
 
-std::wstring BuildReport(const ExportRequest& req, ExportFormat format);
+[[nodiscard]] std::wstring BuildReport(const ExportRequest& req, ExportFormat format);
+// The file bytes in the request's encoding, BOM included where it has one.
+[[nodiscard]] std::string ReportBytes(const ExportRequest& req, ExportFormat format);
+// An empty path writes to standard output. False when a write or the flush fails.
 bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
 
 // Map a /s* switch to a format. Returns false for anything else.

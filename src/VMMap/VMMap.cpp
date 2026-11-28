@@ -19,12 +19,32 @@
 #include "MainFrame.h"
 #include "ProcessList.h"
 #include "Export.h"
-#include "Eula.h"
+#include "../common/Eula.h"
 
 CAppModule _Module;
 
 namespace
 {
+    // The gate the original runs (sub_140004128): HKLM and HKCU
+    // Software\Sysinternals, then the per-tool key, a nonzero value of any type,
+    // the 64-bit view, acceptance written on every accepted run, and a Yes/No
+    // box (A-M3).
+    const rews::eula::Descriptor kEula{
+        L"Software\\Sysinternals\\VMMap",
+        L"VMMap License Agreement",
+        L"VMMap analyzes the virtual and physical memory of a process.\r\n\r\n"
+        L"This is an independent source-accurate recreation of the Sysinternals "
+        L"VMMap utility. The Sysinternals Software License Terms apply to the "
+        L"original.\r\n\r\n"
+        L"You can also use the /accepteula command-line switch to accept the "
+        L"license.\r\n\r\nDo you accept the license terms?",
+        rews::eula::Checks::SuiteAndApp,
+        KEY_WOW64_64KEY,
+        false,
+        rews::eula::Record::Always,
+        rews::eula::Prompt::MessageBox,
+    };
+
     std::vector<std::wstring> Args()
     {
         std::vector<std::wstring> v;
@@ -93,6 +113,11 @@ namespace
         return 0;
     }
 
+    // The MAIN_WINDOW template's extended style, WS_EX_WINDOWEDGE plus
+    // WS_EX_CLIENTEDGE (0x300). The client edge is what makes the original 4 px
+    // wider and taller than the bare client footprint (G1-3).
+    constexpr DWORD kFrameExStyle = WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
+
     // Convert the original MAIN_WINDOW dialog footprint (376x355 dialog units,
     // MS Shell Dlg 8pt) to a first-launch window rect centered on the work
     // area, so the window matches the original before any saved placement.
@@ -127,7 +152,7 @@ namespace
         const int cx = ::MulDiv(376, bx, 4);
         const int cy = ::MulDiv(355, by, 8);
         RECT wr = {0, 0, cx, cy};
-        ::AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, TRUE, 0);
+        ::AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, TRUE, kFrameExStyle);
         const int w = wr.right - wr.left;
         const int hgt = wr.bottom - wr.top;
         RECT work{};
@@ -145,7 +170,7 @@ namespace
         CMainFrame frame;
         RECT rc{};
         FirstLaunchRect(rc);
-        if (frame.CreateEx(nullptr, &rc) == nullptr)
+        if (frame.CreateEx(nullptr, &rc, 0, WS_EX_APPWINDOW | kFrameExStyle) == nullptr)
         {
             return 0;
         }
@@ -168,7 +193,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     const std::vector<std::wstring> a = Args();
     const bool acceptFlag = HasFlag(a, L"-accepteula") || HasFlag(a, L"/accepteula");
 
-    if (!Eula::EnsureAccepted(nullptr, acceptFlag))
+    if (!rews::eula::EnsureAccepted(kEula, nullptr, acceptFlag))
     {
         return 0;
     }

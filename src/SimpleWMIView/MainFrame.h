@@ -19,8 +19,14 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
+#include <thread>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/ComInit.h"
+#include "../common/WorkerPost.h"
+#include "../common/Wipe.h"
+#include "Sort.h"
 #include "WmiResult.h"
 #include "WmiQuery.h"
 #include "Export.h"
@@ -41,7 +47,9 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter, p
     std::vector<int> m_cols;    // visible columns, display order
     std::vector<int> m_display; // row indices, display order
     Config m_cfg;
-    std::wstring m_password;
+    static constexpr UINT kScanDoneMsg = WM_APP + 21; // a finished query, lParam owns a WmiResult
+    WPARAM m_scanGen = 0;                             // generation of the newest query
+    std::jthread m_scan;                              // the running query, stopped and joined on reset
     int m_barHeight = 160;
     HACCEL m_hAccel = nullptr;
     CFindReplaceDialog* m_pFind = nullptr;
@@ -61,6 +69,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter, p
         lResult = 0;
         return TRUE;
     }
+    MESSAGE_HANDLER(kScanDoneMsg, OnScanDone)
     MSG_WM_CREATE(OnCreate)
     MSG_WM_SIZE(OnSize)
     MSG_WM_DESTROY(OnDestroy)
@@ -116,6 +125,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter, p
     // ---- data -----------------------------------------------------------
     void OnBarUpdate() override;
     void DoRefresh();
+    LRESULT OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&);
     void BuildDisplay();
     void SortDisplay();
     LRESULT OnColumnClick(int, LPNMHDR p, BOOL&);

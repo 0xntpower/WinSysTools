@@ -10,6 +10,7 @@
 #include <vector>
 #include <algorithm>
 #include "../common/DllSearch.h"
+#include "../common/ComInit.h"
 #include "resource.h"
 #include "Config.h"
 #include "Columns.h"
@@ -177,19 +178,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
         return 1;
     }
 
-    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // The original calls CoInitialize, an STA. ComInit uninitialises only after a
+    // successful init (B-L2), and outlives _Module.Term below.
+    const rews::ComInit com(COINIT_APARTMENTTHREADED);
     _Module.Init(nullptr, hInstance);
 
     int exitCode = 0;
     if (runCommandLine(exitCode))
     {
         _Module.Term();
-        ::CoUninitialize();
         return exitCode;
     }
 
     int ret = runGui(nCmdShow);
     _Module.Term();
-    ::CoUninitialize();
     return ret;
 }

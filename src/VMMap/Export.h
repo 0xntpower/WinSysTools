@@ -13,6 +13,7 @@
 #include <string>
 #include <algorithm>
 #include "MemSnapshot.h"
+#include "../common/FileOut.h"
 
 namespace vm
 {
@@ -125,18 +126,16 @@ namespace vm
         return out;
     }
 
-    // Write the snapshot as a UTF-16 CSV. Returns true on success.
+    // Write the snapshot as a UTF-16 CSV. Returns true only when every byte was
+    // written, so a full disk is reported (Q-M13).
     [[nodiscard]] inline bool WriteCsv(const Snapshot& s, const wchar_t* path, bool includeFree = false)
     {
-        Handle f(::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        FileHandle f(::CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (!f.valid())
         {
             return false;
         }
-        const std::wstring csv = BuildCsv(s, includeFree);
-        const unsigned char bom[2] = {0xFF, 0xFE};
-        DWORD wr = 0;
-        ::WriteFile(f.get(), bom, 2, &wr, nullptr);
-        return ::WriteFile(f.get(), csv.data(), static_cast<DWORD>(csv.size() * sizeof(wchar_t)), &wr, nullptr) != 0;
+        const std::wstring csv = std::wstring(1, static_cast<wchar_t>(0xFEFF)) + BuildCsv(s, includeFree);
+        return rews::WriteAll(f.get(), csv.data(), csv.size() * sizeof(wchar_t));
     }
 } // namespace vm

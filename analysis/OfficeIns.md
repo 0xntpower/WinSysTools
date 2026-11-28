@@ -166,13 +166,15 @@ add-ins. The `/stext`, `/stab` and `/stabular` exports are **byte-identical** to
 original (SHA-256 match on all three), including the populated version-info rows for the
 TeamViewer and Skype for Business add-ins and the N/A rows for the native ones. The
 enumeration order matches the original exactly. The GUI launches with no crash, shows all
-15 columns in the recovered order and "18 add-in(s)" in the status bar. Screenshot at
-`analysis/officeins-gui.png`. Two fixes landed the byte match. The record separator is
+15 columns in the recovered order and "18 add-in(s)" in the status bar. The screenshot
+taken then was not kept. The 2026-11-22 measurement is a 640x480 frame, showCmd 1 and a
+toolbar empty area of 240,240,240, the same as the original. Two fixes landed the byte
+match. The record separator is
 " : " with the title padded to the widest column, each record is bracketed by a 50-char
 separator, the date column uses LOCALE_SYSTEM_DEFAULT with DATE_SHORTDATE, `/stab`
 appends a trailing tab, and Tabular uses fixed truncating widths with no header.
-Deliberate deviation. The recreation is a Unicode build using W registry APIs rather
-than the ANSI original, which does not affect the ANSI-encoded export bytes.
+The HTML and XML formats were not compared in that run and did not match the original.
+See the 2026-11-22 section. The deviations are listed under Deviations below.
 
 ## Fidelity and HRC pass
 
@@ -189,7 +191,56 @@ HRC v1.1 light touch. Added `[[nodiscard]]` to `FormatFromSwitch`, `EnumerateAdd
 were left as they are because their status is sometimes discarded by the menu handlers.
 No cast sweep and no reformatting, following HRC section 18.
 
-Rebuild and re-validation. All four configs build clean (Debug and Release, Win32 and
-x64). The rebuild launches without elevation and its toolbar empty area reads
-240,240,240. The six export formats were not touched and keep their earlier
-byte-identical validation against the original.
+Rebuild and re-validation. The project defines x64 only, Debug and Release, and both
+build clean. The rebuild launches without elevation and its toolbar empty area reads
+240,240,240. The text, tab and tabular formats keep their byte-identical validation
+against the original.
+
+## Deviations
+
+- Unicode build. The recreation uses the W registry APIs where the original is ANSI.
+  Saved files are still written in the ANSI code page, every value narrowed first and
+  escaped after, which is what the original's A calls produce (S-M16).
+- Credit link (2026-11-18). The HTML credit line links to
+  `https://github.com/0xntpower/WinSysTools` where the original links to nirsoft.net.
+- XML control characters (2026-11-22). The XML writer drops U+0000 to U+001F except tab,
+  CR and LF (S-L10). The original writes them, which no XML parser accepts.
+- Column Settings with nothing checked (2026-11-22). The shared dialog keeps the previous
+  columns where the old local copy fell back to the first column alone.
+
+## Recreation credit (2026-11-18)
+
+Commit 888668b replaced the nirsoft.net link in the HTML report credit line. HTML output
+recorded before that commit no longer matches byte for byte. The recreation keeps its
+settings in `OfficeIns.cfg` and writes no registry key, so the `Software\NirSoft\OfficeIns`
+string above describes the original binary only.
+
+## Fix pass (2026-11-22)
+
+Rows: S-M16, S-M4, S-M7, Q-M13, B-M3, B-L12, B-L5, 1A-L4, A-H1, T-H5, D-H1, D-M11,
+D-M13, D-M15, and one new finding.
+
+- New finding. The `/shtml`, `/sverhtml` and `/sxml` layouts never matched the original.
+  A run of the original on seeded add-ins (`tests\OfficeInsTests\regress.cases.psd1`)
+  showed the standard NirSoft layout: a `<th>` header row, `<td bgcolor=#FFFFFF nowrap>`
+  cells with a non-breaking space entity only for empty values, `bgcolor="E0E0E0"` title cells, `</table><p>`
+  between vertical records, and an XML declaration of `version="1.0"  encoding="ISO-8859-1"`
+  with no indentation and empty elements for empty values. `Export.cpp` now writes those
+  bytes. All six formats match the original on the seeded input, apart from the
+  deviations above. The original's `.net_add-in` and `.net_version` tags are not XML
+  names, and the recreation keeps them.
+- S-M16. A fullwidth less-than and greater-than pair in a Description came out of the
+  old writer as real markup, because it escaped UTF-16 and narrowed after. The original
+  escapes the narrowed less-than and greater-than signs for the same value. The writer now narrows first.
+- S-M4. RegEdit starts from the Windows folder by full path. S-M7. The HTML report is
+  made by `CreateTempReport` with the same `ofi` name pattern. Q-M13. A save checks the
+  stream after the final flush. B-M3. `wsprintfW` is gone. B-L12. A failed Find dialog
+  create is freed. B-L5. The obsolete `InitCommonControls` call is gone.
+- A-H1 and 1A-L4. The local `RegKey.h` copy is deleted in favour of `src\common\RegKey.h`
+  (`ExpandSz::Keep`, as before), the Column Settings dialog is the shared template, the
+  toolbar erase handler is `LightToolbarFrame` and the clipboard copy is `Clipboard.h`.
+- Tests. `tests\OfficeInsTests` checks the formats against lines captured from the
+  original and runs the hostile sentinel set through them, with strict XML parsing on the
+  columns whose tags are XML names. The regress cases compare all six exports with the
+  original on four seeded add-ins plus the real ones, all PASS. The GUI case measures
+  640x480, showCmd 1 and toolbar 240,240,240 on both sides.

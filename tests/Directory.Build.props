@@ -1,0 +1,33 @@
+<Project>
+  <!--
+    Props for every project under tests\. A Directory.Build.props here stops
+    MSBuild's upward search, so the root props are imported explicitly (F0a-6).
+    Everything the root sets still applies: the SDK pin, the x64 host tools,
+    WtlIncludeDir, the Spectre libraries and RewsBuildRoot.
+
+    Test outputs never land in the tree. RewsBuildRoot defaults to
+    %TEMP%\rews-tests, so a build from Visual Studio or a bare MSBuild call
+    writes there too, one folder per project and configuration.
+
+    The defaults below let a test project leave out the usual configuration
+    group. A project may still set any of them itself.
+  -->
+  <PropertyGroup>
+    <RewsBuildRoot Condition="'$(RewsBuildRoot)'==''">$(TEMP)\rews-tests</RewsBuildRoot>
+    <IgnoreWarnIntDirInTempDetected>true</IgnoreWarnIntDirInTempDetected>
+    <RewsRepoDir>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)..'))</RewsRepoDir>
+    <RewsSrcDir>$(RewsRepoDir)src\</RewsSrcDir>
+    <RewsTestsDir>$(MSBuildThisFileDirectory)</RewsTestsDir>
+  </PropertyGroup>
+
+  <Import Project="$(MSBuildThisFileDirectory)..\Directory.Build.props" />
+
+  <PropertyGroup>
+    <PlatformToolset Condition="'$(PlatformToolset)'==''">v143</PlatformToolset>
+    <ConfigurationType Condition="'$(ConfigurationType)'==''">Application</ConfigurationType>
+    <CharacterSet Condition="'$(CharacterSet)'==''">Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(UseDebugLibraries)'=='' and '$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(UseDebugLibraries)'==''">false</UseDebugLibraries>
+    <VCProjectVersion Condition="'$(VCProjectVersion)'==''">17.0</VCProjectVersion>
+  </PropertyGroup>
+</Project>

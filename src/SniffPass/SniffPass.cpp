@@ -1,11 +1,14 @@
 // SniffPass.cpp -- entry point, command-line handling and GUI bootstrap for the SniffPass
-// recreation (a source-accurate password sniffer, x64, requireAdministrator). The GUI mirrors the
-// original window: a single owner-data list of captured logins over a toolbar and status
-// bar. The original's switches are /noloadsettings, /noreg, /nocapdriver, /savelangfile
-// and /deleteregkey. This x64 v1.13 binary carries no /s* save-and-quit switches, so the
-// export engine is reached through File > Save in the original. For offline validation
-// this recreation adds the standard /s* headless export and a /selftest mode that
-// exercises the protocol parsers and the export builder against synthetic data only.
+// recreation (x64, requireAdministrator). It recreates the viewer, the credential parser
+// and the export formats. It performs no live capture: Start Capture only probes the
+// selected driver. The GUI mirrors the original window: a single owner-data list of
+// logins over a toolbar and status bar. The original's switches are /noloadsettings,
+// /noreg, /nocapdriver, /savelangfile and /deleteregkey. The recreation parses all but
+// /nocapdriver, which has nothing to skip here because no driver is loaded at startup.
+// This x64 v1.13 binary carries no /s* save-and-quit switches, so the export engine is
+// reached through File > Save in the original. For offline validation this recreation
+// adds the standard /s* headless export and a /selftest mode that exercises the
+// protocol parsers and the export builder against synthetic data only.
 #include <atlbase.h>
 #include <atlapp.h>
 #include <windows.h>
@@ -122,8 +125,11 @@ namespace
                 { ExportFormat::HtmlVertical, L"sverhtml.html" }, { ExportFormat::Xml, L"sxml.xml" },
                 { ExportFormat::Comma, L"scomma.csv" },
             };
-            for (auto& f : fmts) WriteReport(dir + L"sp_export_" + f.ext, r, f.fmt);
-            report += "export: wrote 7 formats to the given directory\n";
+            int written = 0;
+            for (auto& f : fmts)
+                if (WriteReport(dir + L"sp_export_" + f.ext, r, f.fmt)) ++written;
+            if (written == 7) report += "export: wrote 7 formats to the given directory\n";
+            else { report += "export: FAILED to write " + std::to_string(7 - written) + " of 7 formats\n"; ok = false; }
 
             std::ofstream rf(dir + L"sp_selftest.txt", std::ios::binary);
             rf.write(report.data(), (std::streamsize)report.size());
@@ -134,13 +140,14 @@ namespace
     }
 
     // /s* <file>: export the current (empty without capture) list and quit. Standard
-    // headless export, added for offline validation.
-    bool runExportCli(const std::vector<std::wstring>& a, bool noSaveLoad)
+    // headless export, added for offline validation. Returns false when no /s* switch is
+    // given, otherwise sets writeOk to whether the file was written.
+    bool runExportCli(const std::vector<std::wstring>& a, bool noSaveLoad, bool& writeOk)
     {
         ExportFormat fmt{};
         int fmtPos = -1;
         for (size_t i = 0; i < a.size(); ++i)
-            if (FormatFromSwitch(a[i], fmt)) { fmtPos = (int)i; break; }
+            if (FormatFromSwitch(a[i], fmt)) { fmtPos = static_cast<int>(i); break; }
         if (fmtPos < 0) return false;
 
         std::wstring file = at(a, fmtPos + 1);
@@ -154,7 +161,7 @@ namespace
         r.addHeaderLine = cfg.addExportHeaderLine;
         r.rowCount = 0;
         r.cell = [](int, int) { return std::wstring(); };
-        WriteReport(file, r, fmt);
+        writeOk = WriteReport(file, r, fmt);
         return true;
     }
 
@@ -188,7 +195,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow)
     if (indexOf(a, L"/deleteregkey") >= 0) { ::RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\0xntpower\\SniffPass"); return 0; }
 
     const bool noSaveLoad = indexOf(a, L"/noloadsettings") >= 0 || indexOf(a, L"/noreg") >= 0;
-    if (runExportCli(a, noSaveLoad)) return 0;
+    // The /s* path is the recreation's own, so a failed write exits 1 instead of 0.
+    bool writeOk = true;
+    if (runExportCli(a, noSaveLoad, writeOk)) return writeOk ? 0 : 1;
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES | ICC_COOL_CLASSES | ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES };
     PinToLightMode();

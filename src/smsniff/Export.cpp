@@ -5,34 +5,48 @@
 #include "Export.h"
 #include <windows.h>
 #include <algorithm>
-#include <fstream>
+#include "../common/Escape.h"
+#include "../common/FileOut.h"
+#include "../common/UniqueHandle.h"
 
 namespace
 {
     const wchar_t* kProduct = L"SmartSniff";
     const wchar_t* kHomePage = L"https://github.com/0xntpower/WinSysTools";
 
+    // Element content: & < > only, as the original escapes it.
     std::wstring htmlEscape(const std::wstring& s)
     {
-        std::wstring out;
-        out.reserve(s.size());
-        for (wchar_t c : s)
+        return rews::EscapeHtml(s, rews::Quotes::Keep);
+    }
+
+    // XML 1.0 cannot hold C0 controls other than tab, CR and LF, so they are dropped
+    // (S-L10, lead decision). The HTML formats keep them, as the original does.
+    std::wstring xmlEscape(const std::wstring& s)
+    {
+        return rews::EscapeXml(s, rews::Quotes::Keep, rews::Controls::DropC0);
+    }
+
+    // The report is narrowed to the ANSI code page at the end. A cell is passed through
+    // that code page first, so whatever best fit turns into markup (a fullwidth less-than
+    // sign becomes '<') is already there when the escaper runs (S-M16). Every other
+    // character comes out as the same byte it did before.
+    std::wstring viaAnsi(const std::wstring& w)
+    {
+        const std::string a = rews::ToAnsi(w, CP_ACP, rews::AnsiMapping::BestFit);
+        if (a.empty())
         {
-            switch (c)
-            {
-            case L'&':
-                out += L"&amp;";
-                break;
-            case L'<':
-                out += L"&lt;";
-                break;
-            case L'>':
-                out += L"&gt;";
-                break;
-            default:
-                out += c;
-                break;
-            }
+            return {};
+        }
+        const int n = ::MultiByteToWideChar(CP_ACP, 0, a.data(), static_cast<int>(a.size()), nullptr, 0);
+        if (n <= 0)
+        {
+            return {};
+        }
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        if (::MultiByteToWideChar(CP_ACP, 0, a.data(), static_cast<int>(a.size()), out.data(), n) != n)
+        {
+            return {};
         }
         return out;
     }
@@ -49,33 +63,12 @@ namespace
 
     std::wstring csvField(const std::wstring& s)
     {
-        if (s.find_first_of(L",\"\r\n") == std::wstring::npos)
-        {
-            return s;
-        }
-        std::wstring out = L"\"";
-        for (wchar_t c : s)
-        {
-            if (c == L'"')
-            {
-                out += L'"';
-            }
-            out += c;
-        }
-        out += L'"';
-        return out;
+        return rews::CsvField(s);
     }
 
     std::string toAnsi(const std::wstring& w)
     {
-        if (w.empty())
-        {
-            return {};
-        }
-        int n = ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-        std::string out(n, '\0');
-        ::WideCharToMultiByte(CP_ACP, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
-        return out;
+        return rews::ToAnsi(w, CP_ACP, rews::AnsiMapping::BestFit);
     }
 } // namespace
 
@@ -89,7 +82,7 @@ std::string BuildReportA(const ExportRequest& req, ExportFormat format)
     };
     auto cell = [&](int r, int c)
     {
-        return req.cell(r, c);
+        return viaAnsi(req.cell(r, c));
     };
 
     switch (format)
@@ -242,7 +235,7 @@ std::string BuildReportA(const ExportRequest& req, ExportFormat format)
             for (int c : cols)
             {
                 std::wstring tag = xmlTag(title(c));
-                out += L"\t<" + tag + L">" + htmlEscape(cell(r, c)) + L"</" + tag + L">\r\n";
+                out += L"\t<" + tag + L">" + xmlEscape(cell(r, c)) + L"</" + tag + L">\r\n";
             }
             out += L"</item>\r\n";
         }
@@ -255,22 +248,30 @@ std::string BuildReportA(const ExportRequest& req, ExportFormat format)
 
 bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format)
 {
-    std::string bytes = BuildReportA(req, format);
-
     if (path.empty())
     {
-        DWORD written = 0;
-        ::WriteFile(::GetStdHandle(STD_OUTPUT_HANDLE), bytes.data(), (DWORD)bytes.size(), &written, nullptr);
-        return true;
+        // stdout may be absent for a GUI-subsystem process, which is not a write error.
+        const HANDLE out = ::GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out == nullptr || out == INVALID_HANDLE_VALUE)
+        {
+            return true;
+        }
+        return WriteReport(out, req, format);
     }
 
-    std::ofstream f(path, std::ios::binary);
+    // CreateFile and a checked WriteFile (Q-M13), so GetLastError says why a save failed.
+    const rews::UniqueFile f{::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                           FILE_ATTRIBUTE_NORMAL, nullptr)};
     if (!f)
     {
         return false;
     }
-    f.write(bytes.data(), (std::streamsize)bytes.size());
-    return f.good();
+    return WriteReport(f.get(), req, format);
+}
+
+bool WriteReport(void* file, const ExportRequest& req, ExportFormat format)
+{
+    return rews::WriteAll(static_cast<HANDLE>(file), BuildReportA(req, format));
 }
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out)

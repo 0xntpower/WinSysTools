@@ -4,7 +4,8 @@
 // (ActiveDS ADsOpenObject plus IDirectorySearch), not raw ldap_search. The
 // binary imports ADsOpenObject at many sites (sub_1400067A0 binds a container,
 // sub_1400104D0 binds the schema) and reserves WLDAP32 (ldap_modify_ext_sW,
-// ldap_rename_ext_sW) for the write path only. This mirrors that split.
+// ldap_rename_ext_sW) for the write path only. The recreation reads only, so it
+// has no write path and no WLDAP32 import.
 //
 // Connect reads the rootDSE naming contexts. A tree node expands through an
 // ADS_SCOPE_ONELEVEL search for (objectClass=*). Selecting an object reads all
@@ -24,19 +25,21 @@
 // WIN32_LEAN_AND_MEAN would strip what activeds.h depends on, so it is not set,
 // matching the AdRestore recreation.
 #include <windows.h>
-#include <winldap.h>
 #include <activeds.h>
 #include <oleauto.h>
 #include <sddl.h>
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "../common/Wipe.h"
 
 #pragma comment(lib, "activeds.lib")
 #pragma comment(lib, "adsiid.lib")
-#pragma comment(lib, "wldap32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -45,10 +48,14 @@ namespace ad
 {
     using Microsoft::WRL::ComPtr;
 
-    // ADS_SECURE_AUTHENTICATION (0x1), with ADS_FAST_BIND (0x20) for containers,
-    // matching sub_1400067A0 (0x21) and sub_1400104D0 (0x1) in the original.
-    inline constexpr DWORD kBindSecure = 0x1u;
-    inline constexpr DWORD kBindContainer = 0x21u;
+    // ADS_SECURE_AUTHENTICATION (0x1), with ADS_FAST_BIND (0x20) for containers, as
+    // sub_1400067A0 (0x21) and sub_1400104D0 (0x1) in the original, plus
+    // ADS_USE_SIGNING and ADS_USE_SEALING (S-M14), which the original does not ask
+    // for, so attribute values never cross port 389 in clear. Recorded as a
+    // deliberate deviation in analysis\ADExplorer.md.
+    inline constexpr DWORD kBindSecure = ADS_SECURE_AUTHENTICATION | ADS_USE_SIGNING | ADS_USE_SEALING;
+    inline constexpr DWORD kBindContainer = kBindSecure | ADS_FAST_BIND;
+    static_assert(kBindSecure == 0xC1u && kBindContainer == 0xE1u);
     inline constexpr int kPageSize = 1000;
 
     struct Child
@@ -121,9 +128,13 @@ namespace ad
             }
         }
 
+        // IsValidSid and ConvertSidToStringSid read as many bytes as the SID's own
+        // sub-authority count says, so the value must hold that many first (S-L14).
         [[nodiscard]] inline std::wstring FormatSid(const BYTE* data, DWORD len)
         {
-            if (data == nullptr || len == 0 || !::IsValidSid(const_cast<PSID>(static_cast<const void*>(data))))
+            constexpr DWORD kSidHeader = 8; // revision, count, 6-byte authority
+            if (data == nullptr || len < kSidHeader || ::GetSidLengthRequired(data[1]) > len ||
+                !::IsValidSid(const_cast<PSID>(static_cast<const void*>(data))))
             {
                 return std::wstring();
             }
@@ -246,6 +257,55 @@ namespace ad
         }
     } // namespace detail
 
+    // A password kept for the session's binds. Its buffer is zeroed before it is
+    // freed or replaced (S-M22), including after a move, where the source's
+    // short-string bytes stay behind until its destructor wipes them.
+    class SecretString
+    {
+      public:
+        SecretString() = default;
+        ~SecretString()
+        {
+            rews::SecureWipe(s_);
+        }
+        SecretString(const SecretString&) = delete;
+        SecretString& operator=(const SecretString&) = delete;
+        SecretString(SecretString&& other) noexcept
+            : s_(std::move(other.s_))
+        {
+        }
+        SecretString& operator=(SecretString&& other) noexcept
+        {
+            if (this != &other)
+            {
+                rews::SecureWipe(s_);
+                s_ = std::move(other.s_);
+            }
+            return *this;
+        }
+
+        void Assign(const std::wstring& value)
+        {
+            rews::SecureWipe(s_);
+            s_.reserve(value.size());
+            s_.assign(value);
+        }
+
+        [[nodiscard]] const std::wstring& Get() const noexcept
+        {
+            return s_;
+        }
+
+      private:
+        std::wstring s_;
+    };
+
+    // The ADsPath for a distinguished name, built through IADsPathname so the
+    // ADSI separator "/" inside a DN is escaped (S-L7). server is empty for a
+    // serverless bind. Empty when the Pathname object is unavailable, so the
+    // bind fails rather than going to the wrong object. COM must be initialized.
+    [[nodiscard]] std::wstring BuildAdsPath(const std::wstring& server, const std::wstring& dn);
+
     // Not thread-safe. One instance holds one bound connection. COM must be
     // initialized on the calling thread before Connect.
     //
@@ -264,7 +324,8 @@ namespace ad
 
         // Bind to the rootDSE and read the naming contexts. An empty server
         // binds serverless to the current domain. Returns false on failure and
-        // fills errorOut with the ADSI error text.
+        // fills errorOut with the ADSI error text. The rootDSE stays bound for
+        // the session, so ADSI reuses its connection for every later bind (X-L1).
         [[nodiscard]] bool Connect(const std::wstring& server, const std::wstring& user, const std::wstring& password,
                                    std::wstring& errorOut);
 
@@ -280,7 +341,7 @@ namespace ad
 
         [[nodiscard]] std::wstring PathFor(const std::wstring& dn) const
         {
-            return prefix_ + dn;
+            return BuildAdsPath(server_, dn);
         }
 
         // List the immediate children of a container through an ADS_SCOPE_ONELEVEL
@@ -294,21 +355,18 @@ namespace ad
         [[nodiscard]] std::vector<Child> Search(const std::wstring& baseDn, const std::wstring& filter,
                                                 ADS_SCOPEENUM scope);
 
-        // Write one attribute value to the live directory through WLDAP32, the
-        // original's modify path (sub_1400367E0 binds with ldap_bind_sW and calls
-        // ldap_modify_ext_sW). Reproduced for fidelity. It is out of scope and the
-        // GUI never calls it, so directory contents are never changed by this
-        // recreation. See analysis/ADExplorer.md.
-        [[nodiscard]] ULONG ModifyAttribute(const std::wstring& dn, const std::wstring& attribute,
-                                            const std::wstring& value);
-
       private:
         template <typename T>
         [[nodiscard]] HRESULT Bind(const std::wstring& path, DWORD flags, REFIID riid, ComPtr<T>& out)
         {
+            if (path.empty())
+            {
+                return E_INVALIDARG;
+            }
             void* object = nullptr;
             LPWSTR user = user_.empty() ? nullptr : const_cast<LPWSTR>(user_.c_str());
-            LPWSTR pass = password_.empty() ? nullptr : const_cast<LPWSTR>(password_.c_str());
+            const std::wstring& secret = password_.Get();
+            LPWSTR pass = secret.empty() ? nullptr : const_cast<LPWSTR>(secret.c_str());
             const HRESULT hr = ::ADsOpenObject(const_cast<LPWSTR>(path.c_str()), user, pass, flags, riid, &object);
             if (SUCCEEDED(hr))
             {
@@ -331,9 +389,8 @@ namespace ad
 
         std::wstring server_;
         std::wstring user_;
-        std::wstring password_;
-        std::wstring prefix_ = L"LDAP://";
+        SecretString password_;
         std::wstring serverName_;
         std::vector<std::wstring> namingContexts_;
-    };
-} // namespace ad
+        ComPtr<IADs> rootDse_; // held for the session (X-L1)
+    };} // namespace ad

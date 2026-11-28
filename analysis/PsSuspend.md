@@ -153,13 +153,13 @@ stderr, and exited -1. The wording and the streams match the client half of
 
 ## Build
 
-VS 2022 Community MSBuild, v143, x64 Debug and Release, both clean. The repo
-`Directory.Build.targets` applies the Release hardening and speed flags. The only
-diagnostic is the harmless `D9025 overriding /Ob2 with /Ob3` from those flags.
+VS 2022 Community MSBuild, v143, Debug and Release for x64 and Win32, all four
+clean at the repo policy (`/W4 /WX /permissive-`, no CRT deprecation opt-out since
+2026-11-22). `tests\build-matrix.ps1 -Only PsSuspend` builds all four.
 
 ```
-MSBuild src\PsSuspend\PsSuspend.vcxproj /p:Configuration=Debug   /p:Platform=x64
 MSBuild src\PsSuspend\PsSuspend.vcxproj /p:Configuration=Release /p:Platform=x64
+MSBuild src\PsSuspend\PsSuspend.vcxproj /p:Configuration=Release /p:Platform=Win32
 ```
 
 ## Local additions
@@ -222,9 +222,66 @@ resumed.
 
 ## Note on scope
 
-Not added to any `.sln` by request. The Sysinternals projects are tracked
-separately. No commit was made.
+Built from `sysinternals.sln`.
 
 ## Helper pipe opened at identification level (2026-11-22)
 
-The client for the helper pipe, which the recreation never installs, now opens it with `pstools::kHelperPipeFlags` (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`). Before, whoever created the pipe first received an impersonation token for the caller, usually an elevated admin. The error path when no helper is present is unchanged. Checked with a squatter on `\\.\pipe\pskllsvc`: flags 0 hand it an Impersonation token, the new flags and the rebuilt `pskill \\. ...` hand it Identification only. A squatter can still forge the reply, which is review item S-M24.
+The client for the helper pipe, which the recreation never installs, now opens it with `pstools::kHelperPipeFlags` (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`). Before, whoever created the pipe first received an impersonation token for the caller, usually an elevated admin. The error path when no helper is present is unchanged. That change was checked with the squatter on `\\.\pipe\pskllsvc` against PsKill, which shares the constant, not against this tool: flags 0 hand it an Impersonation token, the new flags and the rebuilt `pskill \\. ...` hand it Identification only. PsSuspend itself was first run against a squatter on `\\.\pipe\psspndsvc` in the 2026-11-22 fix pass below (Identification in every case). A squatter can still forge a whole reply, and a short one is review item S-M24, fixed below.
+
+## Review fix pass (2026-11-22)
+
+Changes, each with its review row:
+
+- **Helper replies (S-M24, T-M10).** The answer is read into its own packet and
+  must be exactly 276 bytes, read through `ByteReader`. A short reply takes the
+  "Error communicating ... The process may not have been suspended:" path with
+  `ERROR_INVALID_DATA`. Before, a two-byte reply from a squatter on
+  `\\.\pipe\psspndsvc` left the request's zero status in place and the old build
+  printed `Process 999999 on . suspended.` and exited 0.
+- **Alternate credentials (S-L15).** With `-u`, a failed `\\computer\IPC$`
+  connect ends the run.
+- **CRT deprecation sites (B-M2).** The one `strncpy` became `strncpy_s` with
+  `_TRUNCATE`. The packet is zeroed first, so the bytes sent are the same. The
+  `RewsCrtDeprecated` opt-out is gone from the project.
+- **Console line clear (C-L8).** `ClearLine` is one `printf` per call.
+- **Handles and secrets (B-L3 class, S-M22 class).** The token, the process
+  handle, the toolhelp snapshot and the pipe are owned by `rews::UniqueHandle`
+  and `rews::UniqueFile`, and the `-p` copy in `Options` is wiped on exit.
+- **Entry point (B-M5).** `main` became `AnsiMain` behind a `wmain` that calls
+  `rews::RunAnsiMain`.
+- **Banner comment (D-M9).** Now says the last two banner slots carry the
+  recreation credit.
+
+### Deliberate deviations (2026-11-22)
+
+1. **Failed alternate-credential connect.** IDA on `pssuspend64.exe`
+   `sub_140003F20` (the deploy helper shared with PsKill) shows the
+   `WNetAddConnection2A` result only sets a flag, and the deploy carries on as the
+   caller. The rebuild prints `Couldn't access <computer>:` (the original's own
+   text for an unreachable target) and the connect error on stderr, and exits -1.
+2. **Short helper replies.** A reply shorter than the packet is a failure. The
+   original accepts any length.
+3. **Unrepresentable arguments.** An argument the ANSI code page cannot hold
+   exactly is refused with one line on stderr and exit 1 (B-M5).
+
+### Validation (2026-11-22)
+
+- `tests\build-matrix.ps1 -Only PsSuspend`: 4 of 4 clean with no opt-out,
+  `check-hardening` 4 binaries clean.
+- `tests\run-tests.ps1 -Only PsSuspendTests`: Debug and Release for Win32 and
+  x64 and Asan x64 pass, Analyze x64 builds clean. The unit tests cover the reply
+  parser at 0, 2, 4, 0x10C, 0x113, 0x114 and 0x115 bytes on `GuardedBuffer`, the
+  name match, and a suspend and resume of a child of the test with its thread
+  suspend count read back (1, then 0).
+- `integration.ps1`: the squatter on `psspndsvc` with no reply, two bytes, a
+  whole packet with status 87 and one with status 0. Identification in all four,
+  client exit -1, -1, -1 and 0.
+- `tests\regress.ps1 -Tool PsSuspend` against `pssuspend64.exe`: 7 cases (usage,
+  help, bad switch, missing PID for suspend and resume, missing name, `-p`
+  without `-u`) for Release x64 and Win32, 14 of 14 identical.
+- Before and after on the rebuild through quietrun (the same cases plus
+  `\\. 999999`, x64 and Win32): byte-identical.
+
+## Recreation credit (2026-11-18)
+
+Banner lines two and three now carry the recreation credit in place of the copyright and company lines. Banner rows in the validation table above predate that change. Every row run with `-nobanner` still holds.

@@ -51,6 +51,13 @@ struct PcapApi
 
     bool available = false;
 
+    PcapApi() = default;
+    // The struct owns module, so a copy would free it twice (1B-L9).
+    PcapApi(const PcapApi&) = delete;
+    PcapApi& operator=(const PcapApi&) = delete;
+    PcapApi(PcapApi&&) = delete;
+    PcapApi& operator=(PcapApi&&) = delete;
+
     ~PcapApi()
     {
         if (module)
@@ -71,8 +78,16 @@ struct PcapApi
         available = false;
 
         char sysdir[MAX_PATH]{};
-        ::GetSystemDirectoryA(sysdir, MAX_PATH);
+        const UINT sysLen = ::GetSystemDirectoryA(sysdir, MAX_PATH);
+        if (sysLen == 0 || sysLen >= MAX_PATH)
+        {
+            return false;
+        }
 
+        // The original changes the process's current folder to System32\Npcap around
+        // this load so wpcap.dll finds its Packet.dll. wWinMain already added that folder
+        // with AddSystemDllDirectory after HardenDllSearch, so the full-path load finds
+        // Packet.dll without touching the current folder (I-9).
         std::string npcapDll = std::string(sysdir) + "\\Npcap\\wpcap.dll";
         if (::GetFileAttributesA(npcapDll.c_str()) == INVALID_FILE_ATTRIBUTES)
         {
@@ -80,16 +95,11 @@ struct PcapApi
         }
         else
         {
-            std::string npcapDir = std::string(sysdir) + "\\Npcap";
-            char saved[MAX_PATH]{};
-            ::GetCurrentDirectoryA(MAX_PATH, saved);
-            ::SetCurrentDirectoryA(npcapDir.c_str());
             module = ::LoadLibraryA(npcapDll.c_str());
             if (!module)
             {
                 module = ::LoadLibraryA("wpcap.dll");
             }
-            ::SetCurrentDirectoryA(saved);
         }
         if (!module)
         {

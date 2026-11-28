@@ -4,6 +4,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include "../common/ScanResult.h"
 
 struct MimeType
 {
@@ -37,4 +38,5 @@ struct MimeType
     }
 };
 
-[[nodiscard]] std::vector<MimeType> EnumerateMimeTypes();
+// The rows, plus the first registry error when the walk failed or stopped early.
+[[nodiscard]] rews::ScanResult<MimeType> EnumerateMimeTypes();

@@ -4,7 +4,8 @@
 // original BITMAP 400 strip, a status bar, and a report list. The original
 // draws its own output pane, this recreation uses an owner-data report ListView
 // with the sequence, time, pid and message columns the task asks for. The Win32
-// capture engine runs on its own thread and feeds rows through WM_DBG_LINE.
+// capture engine runs on its own thread and feeds rows in batches through
+// WM_DBG_LINE into a LineStore. The status bar is refreshed from a 100 ms timer.
 //
 // The method bodies live in MainFrame.cpp. This header keeps the class shape:
 // members, the WTL macros, the message map and the method declarations.
@@ -22,7 +23,9 @@
 #include <algorithm>
 #include "resource.h"
 #include "../common/UiUtil.h"
+#include "../common/LightToolbarFrame.h"
 #include "DbgRow.h"
+#include "LineStore.h"
 #include "Columns.h"
 #include "Config.h"
 #include "Capture.h"
@@ -31,20 +34,24 @@
 
 extern CAppModule _Module;
 
-class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
+class CMainFrame : public CFrameWindowImpl<CMainFrame>,
+                   public rews::LightToolbarFrame<CMainFrame>,
+                   public CMessageFilter
 {
   public:
     DECLARE_FRAME_WND_CLASS(L"dbgviewClass", IDR_MENU)
 
     CListViewCtrl m_list;
-    std::vector<DbgRow> m_rows; // every captured line
-    std::vector<int> m_view;    // indices of m_rows that pass the filter
+    LineStore m_store;          // every kept line and the filtered view
     std::vector<int> m_visCols; // visible column ids in display order
     Config m_cfg;
     DbwinCapture m_capture;
     CFont m_font;
 
-    unsigned m_nextSeq = 0;
+    bool m_statusDirty = true;
+    static constexpr UINT_PTR kStatusTimer = 1;
+    static constexpr UINT kStatusMs = 100;
+    static constexpr size_t kHistoryWarnBytes = size_t{1} << 30; // 1 GB (2B.D-L2)
     LARGE_INTEGER m_freq{};
     long long m_baseQpc = 0;
     bool m_haveBase = false;
@@ -58,7 +65,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     BOOL PreTranslateMessage(MSG* pMsg) override;
 
     BEGIN_MSG_MAP(CMainFrame)
-    MSG_WM_ERASEBKGND(OnEraseBkgnd)
+    CHAIN_MSG_MAP(rews::LightToolbarFrame<CMainFrame>)
     if (uMsg == m_uFindMsg)
     {
         OnFindReplaceMsg(lParam);
@@ -67,6 +74,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     }
     MSG_WM_CREATE(OnCreate)
     MSG_WM_DESTROY(OnDestroy)
+    MSG_WM_TIMER(OnTimer)
     MESSAGE_HANDLER(WM_DBG_LINE, OnDbgLine)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_GETDISPINFO, OnGetDispInfo)
     NOTIFY_HANDLER(IDC_LISTVIEW, LVN_ITEMCHANGED, OnItemChanged)
@@ -96,8 +104,6 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     CHAIN_MSG_MAP(CFrameWindowImpl<CMainFrame>)
     END_MSG_MAP()
 
-    LRESULT OnEraseBkgnd(CDCHandle dc);
-
     // ---- creation -------------------------------------------------------
     int OnCreate(LPCREATESTRUCT);
     void CreateToolbar();
@@ -114,10 +120,11 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     LRESULT OnDbgLine(UINT, WPARAM, LPARAM lParam, BOOL&);
     void TrimHistory();
     void RebuildView();
+    void OnTimer(UINT_PTR id);
 
     // ---- cell formatting ------------------------------------------------
-    std::wstring cell(const DbgRow& row, int col);
-    std::wstring formatTime(const DbgRow& row);
+    std::wstring cell(const DbgRow& row, int col) const;
+    std::wstring formatTime(const DbgRow& row) const;
     LRESULT OnGetDispInfo(int, LPNMHDR p, BOOL&);
     LRESULT OnItemChanged(int, LPNMHDR, BOOL&);
     LRESULT OnCustomDraw(int, LPNMHDR p, BOOL&);
@@ -147,7 +154,7 @@ class CMainFrame : public CFrameWindowImpl<CMainFrame>, public CMessageFilter
     Report buildReport(bool selectedOnly);
     LRESULT OnCopy(WORD, WORD, HWND, BOOL&);
     LRESULT OnSave(WORD, WORD, HWND, BOOL&);
-    void CopyToClipboard(const std::wstring& text);
+    std::vector<std::wstring> rowCells(size_t viewIdx);
 
     // ---- find -----------------------------------------------------------
     LRESULT OnFind(WORD, WORD, HWND, BOOL&);

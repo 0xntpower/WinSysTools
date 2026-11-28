@@ -121,8 +121,10 @@ struct Config
         ss(L"NetMonAdapterName", netMonAdapterName);
         ss(L"NetMon3AdapterName", netMon3AdapterName);
 
-        saveColumns();
+        // WinPos, Columns, Sort: the order the original writes them, so a new .cfg
+        // comes out byte for byte as the original's (T-M9).
         if (havePlacement) writeBlob(L"WinPos", &placement, sizeof(placement));
+        saveColumns();
     }
 
 private:
@@ -198,10 +200,6 @@ private:
 
     void saveColumns() const
     {
-        wchar_t sb[16];
-        swprintf(sb, 16, L"%d", cols.sortAscending ? cols.sortColumn : -cols.sortColumn);
-        ::WritePrivateProfileStringW(L"General", L"Sort", sb, path.c_str());
-
         std::vector<BYTE> blob;
         for (size_t i = 0; i < cols.visible.size(); ++i)
         {
@@ -211,5 +209,9 @@ private:
             blob.push_back(c & 0xFF); blob.push_back((c >> 8) & 0xFF);
         }
         if (!blob.empty()) writeBlob(L"Columns", blob.data(), blob.size());
+
+        wchar_t sb[16]{};
+        swprintf(sb, 16, L"%d", cols.sortAscending ? cols.sortColumn : -cols.sortColumn);
+        ::WritePrivateProfileStringW(L"General", L"Sort", sb, path.c_str());
     }
 };

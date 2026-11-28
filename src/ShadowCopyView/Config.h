@@ -189,7 +189,7 @@ struct Config
         ::WritePrivateProfileStringW(L"General", name, hex.c_str(), path.c_str());
     }
 
-    void loadColumns(const wchar_t* colName, const wchar_t* sortName, ColumnState& st, const ColumnDef* defs, int count)
+    void loadColumns(const wchar_t* colName, const wchar_t* sortName, ColumnState& st, const ColumnDef* /*defs*/, int count)
     {
         int s = (int)::GetPrivateProfileIntW(L"General", sortName, 0, path.c_str());
         st.sortAscending = s >= 0;

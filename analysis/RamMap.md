@@ -144,8 +144,9 @@ exactly as the original, and was not exercised during validation.
 ## Build
 
 VS 2022 Community MSBuild, PlatformToolset v143, stdcpp20, Unicode, static CRT,
-x64 Debug and Release. Both configurations build clean. WTL headers from
-`C:\WTL10_10320_Release\Include`. Not added to any solution, per request.
+x64 Debug and Release. Both configurations build clean. WTL headers from the
+vendored copy in `third_party\wtl\include` through `$(WtlIncludeDir)`. Built from
+`sysinternals.sln`.
 
 ## Validation
 
@@ -158,8 +159,8 @@ machine has 68,627,177,472 bytes of RAM (67,018,728 K).
 - Both show the same seven tabs in the same order, the same "Usage" first column,
   and the same state columns (Total, Active, Standby, Modified, Modified no
   write, Transition, Zeroed, Free, Bad), with the sixteen type rows plus a Total
-  row. Evidence `analysis/RamMap-usecounts.png` (rebuild) and
-  `analysis/RamMap-original.png` (original).
+  row. Both windows were compared on screen at the time. The screenshots were
+  not kept.
 - **Total column matches to the byte in both: 67,018,728 K** (= 68,627,177,472
   bytes = GlobalMemoryStatusEx TotalPhys).
 - **Standby is a near-simultaneous match**: rebuild 6,646,744 K against the
@@ -206,3 +207,31 @@ Priority Summary and Physical Ranges captures hold only counts and addresses. No
 kernel driver is written or loaded, and the Empty operations that flush memory
 lists were not run during validation. No command that shuts down, reboots or
 powers off the machine was run.
+
+## Deviations
+
+What the rebuild shows differently from `RAMMap64.exe`, gathered from the sections above so it is in one place:
+
+- The Use Counts body fills only the state-column totals, the Total row and the Paged Pool, Nonpaged Pool, Driver Locked and Metafile rows. The other type rows stay at zero, and the Transition column is zero, since both need the Superfetch PFN walk (see Out of scope).
+- The Physical Pages, Processes, File Summary and File Details tabs carry their columns and a note, and stay empty.
+- The top bar graph, the colour legend and the Colors settings are not drawn.
+- Open, Save and the command-line dump and empty modes show a note instead of working.
+
+No visible output changed in the review fix pass below.
+
+## Review fix pass (G1, 2026-11-22)
+
+Rows from `.full-review\fix-index.md` handled in this pass: A-M1, A-M3, A-M8, D-M5, D-M11 and D-M13.
+
+### What changed
+
+- **Settings (A-M1).** `Settings.h` reads and writes `WindowPlacement` through the shared `RegKey`, and the write is checked. The Empty commands were already engine functions (`ram::EmptyMemoryList`, `ram::EmptySystemWorkingSet`) returning whether the call succeeded, and the frame already reports a failure.
+- **EULA (A-M3).** The gate is `common\Eula.h` with the descriptor in `RamMap.cpp`. rea on `RAMMap64.exe` `0x140003DB0` confirms the keys this note's EULA section gives: HKLM `Software\Sysinternals`, HKCU `Software\Sysinternals`, then HKCU `Software\Sysinternals\RamMap`.
+- **NT structures (A-M8).** `SYSTEM_MEMORY_LIST_INFORMATION` and `SYSTEM_PERFORMANCE_INFORMATION` are not in `common\NtDefs.h`, so they stay local with size checks and offset checks for the four performance fields the tool reads. The resource-list descriptors carry their x64 size checks. The system query entry point comes from `common\NtDefs.h`.
+- **Range parser.** The resource-list walk is now `detail::ParseRanges(data, size, snapshot)`, fed the registry value, so it can be tested on any byte buffer. The logic is the same, every read stays inside the buffer.
+
+### Validation
+
+- `tests\RamMapTests` (Debug, Release, Asan and Analyze x64), without administrative rights: the range parser on a synthetic resource list with a plain range, a 40-bit large range and an interrupt descriptor (known answers), the 48 and 64-bit scale flags, every truncation of that list and counts of `0xFFFFFFFF` on a buffer flush against a no-access page, the non-elevated snapshot against `GlobalMemoryStatusEx` (the Total row and the state columns add up to the installed memory), the type and state tables, and the placement round trip with HKCU redirected.
+- Build: Debug and Release x64 rebuilt, 0 warnings. `check-hardening.ps1` clean.
+- Not run elevated in this pass. The window, the menus and the data paths that need administrative rights did not change, and the elevated launcher in use still opens a console on the desktop.

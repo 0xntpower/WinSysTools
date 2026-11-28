@@ -31,8 +31,11 @@ own CSV dump. Resources were extracted with Resource Hacker.
   with `WS_THICKFRAME`, `WS_MAXIMIZEBOX`, `WS_MINIMIZEBOX`). Caption is
   "VMMap - Sysinternals: www.sysinternals.com". The recreation converts the
   376 x 355 dialog-unit footprint to pixels from the MS Shell Dlg 8pt base
-  units and centers on the work area for the first launch, about 580 x 636 px
-  at 96 DPI. Saved placement in the registry overrides on later launches.
+  units and centers on the work area for the first launch. The template's
+  extended style is 0x300, `WS_EX_WINDOWEDGE` plus `WS_EX_CLIENTEDGE`, and the
+  recreation creates its frame with the same client edge, so both open at
+  584 x 640 px at 96 DPI (corrected 2026-11-22, see the F3a section). Saved
+  placement in the registry overrides on later launches.
 - The summary pane is tree control id 1016 and the detail pane is tree control
   id 1003. The original draws its own multi-column trees. The recreation uses
   two report-mode list views, which carry the same columns.
@@ -92,7 +95,7 @@ feature, out of scope.
   base, and `NumberOfHeaps` at PEB offset 0xE8 with `ProcessHeaps` at 0xF0 gives
   the heap base array. Regions whose allocation base matches a heap base are
   Heap.
-- Working-set columns come from `QueryWorkingSetEx` per committed page. Valid
+- Working-set columns come from the resident pages (see the fix pass below). Valid
   pages count toward Total WS, the Shared attribute bit splits Shareable WS from
   Private WS, a share count above one gives Shared WS, and the Locked bit gives
   Locked WS.
@@ -116,8 +119,9 @@ injects a tracing DLL (the `TRACEDLL` resource and the Detours `.detourc` and
 ## Build
 
 VS 2022 Community MSBuild, PlatformToolset v143, stdcpp20, Unicode, static CRT,
-x64 Debug and Release. Both configurations build clean. WTL headers from
-`C:\WTL10_10320_Release\Include`. Not added to any solution, per request.
+x64 Debug and Release. Both configurations build clean. WTL headers from the
+vendored copy in `third_party\wtl\include` through `$(WtlIncludeDir)`. Built from
+`sysinternals.sln`.
 
 ## Validation
 
@@ -146,10 +150,11 @@ Region-level checks on stable regions:
 - Heaps are category Heap, Read/Write, labeled Heap ID N.
 
 The recreation displays values in kilobytes in the GUI and in the CSV, matching
-the original. The GUI launch geometry is 580 x 636 px, matching the original's
-376 x 355 dialog-unit footprint. The window background renders light on a
-dark-mode system. Evidence in `analysis/VMMap-gui.png` (the main window over a
-notepad snapshot) and `analysis/VMMap-about.png` (the About credit).
+the original. The GUI launch geometry was 580 x 636 px at the time, 4 px short
+of the original each way (superseded, see the F3a section). The window background renders light on a
+dark-mode system. The main window over a notepad snapshot and the About credit
+were checked on screen at the time. The screenshots were not kept, and
+`tests\VMMapTests\ui.cases.psd1` now measures the geometry.
 
 ### MainFrame header and source split (2026-11-18)
 
@@ -199,3 +204,35 @@ VMMap reads the memory map, which is addresses, sizes, types and protection,
 never memory contents. Validation used only a benign notepad spawned for the
 test. No view-contents path exists. The tool is pure user mode with no kernel
 driver.
+
+## Review fix pass (G1, 2026-11-22)
+
+Rows from `.full-review\fix-index.md` handled in this pass: V-M1, V-L1, V-L2, Q-M13, A-M1, A-M3, A-M8, B-L3, B-L4, B-L12, D-M5, D-M11, and the shared clipboard copy (1A-L4).
+
+### What changed
+
+- **Capture cost (V-M1, V-L1).** One capture reads the drive letters once and names each image or mapped allocation once, instead of a `QueryDosDeviceW` per drive letter for every region. The working set is read with one `QueryWorkingSet` call for the resident pages and one `QueryWorkingSetEx` call over just those pages for the Locked bit, then bucketed into the regions by address, instead of a `QueryWorkingSetEx` call over every committed page, region by region. The figures are the same: Valid pages give Total WS, the Shared bit splits Shareable from Private, a share count above one gives Shared, Locked gives Locked.
+- **Process picker (V-L2).** Names, private bytes and working sets come from one `SystemProcessInformation` call, and each account name is looked up once per SID. Each process is still opened for its user and architecture, and one that cannot be opened is still listed with blank user and sizes, as before.
+- **Save (Q-M13).** The CSV, with its byte order mark, is written through the shared `WriteAll`, so a short write fails the save. Save As already showed `Unable to write the output file.` on failure, and the `-p <pid> <file>` dump already exits 1.
+- **Settings and actions (A-M1, B-L4).** `Settings.h` reads and writes `ShowFreeRegions`, `WindowPlacement` and `Font` through the shared `RegKey`, every write checked. A stored face name without a terminator is cut at 31 characters. Empty Working Set is `vm::EmptyWorkingSet`, which returns the Win32 error, and the snapshot is retaken only when the trim went through.
+- **Shared units.** The gate is `common\Eula.h` with the descriptor in `VMMap.cpp` (A-M3), the same keys this note's EULA section gives from `sub_140004128`: HKLM `Software\Sysinternals`, HKCU `Software\Sysinternals`, then HKCU `Software\Sysinternals\VMMap`. The local handle class is gone in favour of `rews::UniqueHandle` and `rews::UniqueFile` (B-L3). `THREAD_BASIC_INFORMATION` stays local with size checks and the process basic information comes from `common\NtDefs.h` (A-M8). Copy uses `rews::CopyTextToClipboard`. A Find dialog that fails to create is freed (B-L12).
+
+### Validation
+
+- The `-p <pid> <file>` dump of the snapshot build and of this build, run one after the other on the same seed process through quietrun, are identical, all 205 lines, including every working-set column.
+- `tests\VMMapTests` (Debug, Release, Asan and Analyze x64): the drive map and its separator rule, the new working-set reading against the old per-page reading region by region on a suspended child, the totals, the child's image named, the exact CSV text of a synthetic snapshot, the hostile export strings kept whole in their cells, a save into a missing folder and over a locked file reported, the process list against a direct query of a child, the settings round trip with an unterminated face name, and Empty Working Set on a child and on a missing PID.
+- Build: Debug and Release x64 rebuilt, 0 warnings. `check-hardening.ps1` clean. `tests\gui\ui-loop.ps1 -Case vmmap`: 580 by 636 with the config cleared, as before.
+- The claim in the Validation section above that 580 by 636 matches the original does not hold on this machine: `vmmap64.exe` opens at 584 by 640 with the config cleared, measured on the hidden desktop. Not changed in this pass (closed by F3a, see below).
+
+No visible output changed, so there is no deviation entry for this pass.
+
+## First-launch size (F3a, 2026-11-22)
+
+G1-3 closed. The 4 px gap came from the extended style. The original's `MAIN_WINDOW` template, read from `vmmap64.exe`'s resources, is a DIALOGEX with style 0x84CF0858 and extended style 0x300 (`WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE`), 376 x 355 dialog units at 150, 150, MS Shell Dlg 8. The client edge adds 2 px on every side. The recreation now passes the same client edge to `AdjustWindowRectEx` and to `CreateEx` (`kFrameExStyle` in `VMMap.cpp`), so the client stays 564 x 577 and the window grows to the original's size, with the same sunken edge around the panes.
+
+Evidence, `tests\gui\ui-loop.ps1 -Case vmmap` with `REWS_TARGETS` set and the config cleared, on the hidden desktop:
+
+- before: rebuild 580 x 636 at 990, 378, original 584 x 640 at 988, 376
+- after: both 584 x 640 at 988, 376
+
+The ui case now measures the original too and compares the position. Proven against the original, so no deviation entry. Debug and Release x64 build clean, `check-hardening.ps1` clean, `VMMapTests` 4 of 4. The `-p` dump is untouched by this change.

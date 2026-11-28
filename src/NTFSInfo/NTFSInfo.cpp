@@ -12,6 +12,10 @@
 #include <windows.h>
 #include <winioctl.h>
 
+#include "../common/AnsiArgs.h"
+#include "../common/Eula.h"
+#include "../common/UniqueHandle.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,49 +62,8 @@ namespace
         "$boot",  "$badclus", "$quota",   "$badclust", "$upcase",
     };
 
-    // RAII wrapper over a Win32 handle closed with CloseHandle.
-    class FileHandle
-    {
-    public:
-        explicit FileHandle(HANDLE handle) noexcept : handle_(handle) {}
-        ~FileHandle()
-        {
-            if (handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr)
-            {
-                CloseHandle(handle_);
-            }
-        }
-        FileHandle(const FileHandle&) = delete;
-        FileHandle& operator=(const FileHandle&) = delete;
-
-        [[nodiscard]] HANDLE get() const noexcept { return handle_; }
-        [[nodiscard]] bool valid() const noexcept { return handle_ != INVALID_HANDLE_VALUE; }
-
-    private:
-        HANDLE handle_;
-    };
-
-    // RAII wrapper over a registry key closed with RegCloseKey.
-    class RegKey
-    {
-    public:
-        RegKey() noexcept = default;
-        ~RegKey()
-        {
-            if (key_ != nullptr)
-            {
-                RegCloseKey(key_);
-            }
-        }
-        RegKey(const RegKey&) = delete;
-        RegKey& operator=(const RegKey&) = delete;
-
-        [[nodiscard]] HKEY* address() noexcept { return &key_; }
-        [[nodiscard]] HKEY get() const noexcept { return key_; }
-
-    private:
-        HKEY key_ = nullptr;
-    };
+    // Handles are the common owners (B-L3): the volume is a CreateFile handle.
+    using FileHandle = rews::UniqueFile;
 
     [[noreturn]] void PrintUsageAndExit(const char* program, int code)
     {
@@ -211,56 +174,35 @@ namespace
         return false;
     }
 
-    // Honour the EULA gate the original enforces. The acceptance flag lives at
-    // HKCU\Software\Sysinternals\NTFSInfo\EulaAccepted. -accepteula writes it,
-    // and an existing nonzero value satisfies the check. When neither holds,
-    // this console build asks for -accepteula rather than raising the original's
-    // GUI license dialog.
-    [[nodiscard]] bool HandleEula(bool acceptOnCommandLine)
+    // Honour the EULA gate the original enforces, through the shared descriptor
+    // (A-M3): HKCU\Software\Sysinternals\NTFSInfo only, a nonzero REG_DWORD, and the
+    // flag written on every accepted run. When neither the flag nor -accepteula
+    // holds, this console build asks for -accepteula on stdout rather than raising
+    // the original's GUI license dialog.
+    [[nodiscard]] rews::eula::Descriptor EulaDescriptor()
     {
-        constexpr const char* kSubKey = "Software\\Sysinternals\\NTFSInfo";
-        constexpr const char* kValue = "EulaAccepted";
-
-        DWORD accepted = 0;
-
-        if (!acceptOnCommandLine)
-        {
-            RegKey read;
-            if (RegOpenKeyExA(HKEY_CURRENT_USER, kSubKey, 0, KEY_READ, read.address()) == ERROR_SUCCESS)
-            {
-                DWORD data = 0;
-                DWORD size = sizeof(data);
-                DWORD type = 0;
-                if (RegQueryValueExA(read.get(), kValue, nullptr, &type,
-                                     reinterpret_cast<LPBYTE>(&data), &size) == ERROR_SUCCESS &&
-                    type == REG_DWORD)
-                {
-                    accepted = data;
-                }
-            }
-
-            if (accepted == 0)
-            {
-                std::printf("You need to accept the Sysinternals license. "
-                            "Run with the /accepteula command-line switch.\n");
-                return false;
-            }
-        }
-        else
-        {
-            accepted = 1;
-        }
-
-        RegKey write;
-        if (RegCreateKeyA(HKEY_CURRENT_USER, kSubKey, write.address()) == ERROR_SUCCESS)
-        {
-            const DWORD value = accepted;
-            RegSetValueExA(write.get(), kValue, 0, REG_DWORD,
-                           reinterpret_cast<const BYTE*>(&value), sizeof(value));
-        }
-        return accepted != 0;
+        rews::eula::Descriptor d;
+        d.appKey = L"Software\\Sysinternals\\NTFSInfo";
+        d.title = L"NTFSInfo";
+        d.checks = rews::eula::Checks::AppOnly;
+        d.view = 0;
+        d.requireDword = true;
+        d.record = rews::eula::Record::Always;
+        return d;
     }
 
+    [[nodiscard]] bool HandleEula(bool acceptOnCommandLine)
+    {
+        const rews::eula::Descriptor d = EulaDescriptor();
+        if (!acceptOnCommandLine && !rews::eula::IsAccepted(d))
+        {
+            std::printf("You need to accept the Sysinternals license. "
+                        "Run with the /accepteula command-line switch.\n");
+            return false;
+        }
+        static_cast<void>(rews::eula::RecordAccepted(d)); // the run goes ahead if the write fails, as before
+        return true;
+    }
     [[nodiscard]] bool InitNtdll()
     {
         HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -278,11 +220,12 @@ namespace
     void PrintSystemError(DWORD code)
     {
         char* buffer = nullptr;
-        FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM, nullptr, code,
-                       MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&buffer), 0,
-                       nullptr);
-        std::printf("%s\n", buffer);
-        LocalFree(buffer);
+        // IGNORE_INSERTS, so a message with %1 in it prints as text (S-L18).
+        FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPSTR>(&buffer),
+                       0, nullptr);
+        const rews::UniqueLocal owned(buffer);
+        std::printf("%s\n", buffer != nullptr ? buffer : "");
     }
 
     // Map the NTSTATUS the control call returns to the original's named strings.
@@ -418,7 +361,7 @@ namespace
     }
 }
 
-int main(int argc, char** argv)
+static int AnsiMain(int argc, char** argv)
 {
     const char* program = argv[0];
 
@@ -481,4 +424,11 @@ int main(int argc, char** argv)
 
     PrintReport(data, driveIndex);
     return 0;
+}
+
+// The ANSI body is entered through wmain, so an argument the code page cannot hold
+// is refused instead of being best-fit mapped into another one (B-M5).
+int wmain(int argc, wchar_t** argv)
+{
+    return rews::RunAnsiMain(argc, argv, AnsiMain);
 }

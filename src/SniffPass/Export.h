@@ -32,7 +32,11 @@ struct ExportRequest
 
 // Build the report as an ANSI byte string, matching the original's templates.
 std::string BuildReport(const ExportRequest& req, ExportFormat format);
-bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
+// Write the report to a file. An empty path writes nothing and succeeds. False on any
+// create or write failure, with GetLastError set.
+[[nodiscard]] bool WriteReport(const std::wstring& path, const ExportRequest& req, ExportFormat format);
+// The same into an open file, for a report made with rews::CreateTempReport.
+[[nodiscard]] bool WriteReport(void* file, const ExportRequest& req, ExportFormat format);
 
 bool FormatFromSwitch(const std::wstring& sw, ExportFormat& out);
 ExportFormat FormatFromFilterIndex(int index1);

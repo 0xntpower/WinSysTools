@@ -29,18 +29,19 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup>
-    <IncludePath>C:\WTL10_10320_Release\Include;$(VCToolsInstallDir)atlmfc\include;$(IncludePath)</IncludePath>
-    <LibraryPath>$(VCToolsInstallDir)atlmfc\lib\$(PlatformTarget);$(LibraryPath)</LibraryPath>
+    <IncludePath>$(WtlIncludeDir);$(IncludePath)</IncludePath>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
-      <WarningLevel>Level3</WarningLevel>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <ConformanceMode>false</ConformanceMode>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NOMINMAX;STRICT;WIN32_LEAN_AND_MEAN;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;STRICT;WIN32_LEAN_AND_MEAN;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ResourceCompile>
+      <!-- The hook DLL the .rc embeds is staged here per configuration (O-M6). -->
+      <AdditionalIncludeDirectories>$(IntDir)hook;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
@@ -60,8 +61,8 @@
   <ItemGroup>
     <ClInclude Include="MainFrame.h" />
     <ClInclude Include="Dialogs.h" />
-    <ClInclude Include="Eula.h" />
     <ClInclude Include="Injector.h" />
+    <ClInclude Include="PipeServer.h" />
     <ClInclude Include="TraceProtocol.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
@@ -80,4 +81,18 @@
     </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <!--
+    Embed the hook DLL built for this same configuration and platform (O-M6).
+    The DLL project's output is asked for its TargetPath and copied to
+    $(IntDir)hook\, which rc.exe searches for the BINRES file. Nothing is
+    copied into the source tree, so a stale or planted res\ADInsightDll.dll can
+    never be embedded.
+  -->
+  <Target Name="RewsStageHookDll" BeforeTargets="ResourceCompile">
+    <MSBuild Projects="AdInsightDll\AdInsightDll.vcxproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);Platform=$(Platform)">
+      <Output TaskParameter="TargetOutputs" ItemName="RewsHookDll" />
+    </MSBuild>
+    <Error Condition="!Exists('@(RewsHookDll)')" Text="The hook DLL @(RewsHookDll) was not built." />
+    <Copy SourceFiles="@(RewsHookDll)" DestinationFiles="$(IntDir)hook\ADInsightDll.dll" />
+  </Target>
 </Project>

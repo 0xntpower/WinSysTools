@@ -10,7 +10,7 @@
 //   sub_1400026B8  read the server file's version info and creation time
 //   sub_140002580  the LoadBehavior read-modify-write used by Start Mode / Connected
 #include "Addin.h"
-#include "RegKey.h"
+#include "../common/RegKey.h"
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -120,23 +120,23 @@ namespace
     {
         if (!hcr) return;
 
-        RegKey clsidKey;
+        rews::RegKey clsidKey;
         if (clsidKey.open(hcr, a.progId + L"\\CLSID"))
-            a.clsid = clsidKey.queryDefault();
+            a.clsid = clsidKey.queryDefault(rews::ExpandSz::Keep);
         if (a.clsid.empty()) return;   // minimal record, as the original returns here
 
-        RegKey cls;
+        rews::RegKey cls;
         if (!cls.open(hcr, L"CLSID\\" + a.clsid)) return;
 
         bool localServer = false;
-        RegKey server;
+        rews::RegKey server;
         if (!server.open(cls.get(), L"InprocServer32"))
         {
             if (!server.open(cls.get(), L"LocalServer32")) { readVersionInfo(a, remote); return; }
             localServer = true;
         }
 
-        std::wstring path = server.queryDefault();
+        std::wstring path = server.queryDefault(rews::ExpandSz::Keep);
         if (!path.empty() && path.front() == L'"')
         {
             size_t end = path.find(L'"', 1);
@@ -156,7 +156,7 @@ namespace
         if (_wcsicmp(baseName(a.fileName).c_str(), L"mscoree.dll") == 0)
         {
             a.isDotNet = true;
-            std::wstring codeBase = server.queryStringOr(L"CodeBase");
+            std::wstring codeBase = server.queryStringOr(L"CodeBase", rews::ExpandSz::Keep);
             if (_wcsnicmp(codeBase.c_str(), L"file:///", 8) == 0)
             {
                 std::wstring f = codeBase.substr(8);
@@ -166,9 +166,9 @@ namespace
             auto subs = server.subKeys();   // first version subkey holds RuntimeVersion
             if (!subs.empty())
             {
-                RegKey ver;
+                rews::RegKey ver;
                 if (ver.open(server.get(), subs.front()))
-                    a.dotNetVersion = ver.queryStringOr(L"RuntimeVersion");
+                    a.dotNetVersion = ver.queryStringOr(L"RuntimeVersion", rews::ExpandSz::Keep);
             }
         }
 
@@ -181,7 +181,7 @@ namespace
                        const std::wstring& remote)
     {
         if (!hive) return;
-        RegKey addins;
+        rews::RegKey addins;
         if (!addins.open(hive, subPath)) return;
 
         for (const std::wstring& progId : addins.subKeys())
@@ -192,12 +192,12 @@ namespace
             a.rootKey = rootConst;
             a.regSubPath = subPath + L"\\" + progId;
 
-            RegKey item;
+            rews::RegKey item;
             if (item.open(addins.get(), progId))
             {
-                a.description = item.queryStringOr(L"Description");
-                if (a.description.empty()) a.description = item.queryStringOr(L"FriendlyName");
-                if (auto lb = item.queryDword(L"LoadBehavior")) a.loadBehavior = *lb;
+                a.description = item.queryStringOr(L"Description", rews::ExpandSz::Keep);
+                if (a.description.empty()) a.description = item.queryStringOr(L"FriendlyName", rews::ExpandSz::Keep);
+                if (auto lb = item.queryDword(L"LoadBehavior", rews::DwordFrom::Dword)) a.loadBehavior = *lb;
             }
 
             resolveClsid(a, hcr, remote);
@@ -251,12 +251,12 @@ bool SetLoadBehavior(Addin& a, DWORD orValue, DWORD andMask, const std::wstring&
     HKEY hive = connectHive(a.rootKey, remote);
     if (!hive) return false;
 
-    RegKey k;
+    rews::RegKey k;
     bool ok = false;
     if (k.open(hive, a.regSubPath, KEY_READ | KEY_WRITE))
     {
         DWORD data = 0;
-        if (auto lb = k.queryDword(L"LoadBehavior")) data = *lb;
+        if (auto lb = k.queryDword(L"LoadBehavior", rews::DwordFrom::Dword)) data = *lb;
         data = orValue | (data & ~andMask);
         if (k.setDword(L"LoadBehavior", data)) { a.loadBehavior = data; ok = true; }
     }

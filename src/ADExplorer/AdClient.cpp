@@ -3,23 +3,51 @@
 // Split out of AdClient.h so the header carries the class shape plus the small
 // inline helpers and the template Bind. The bodies are unchanged: the rootDSE
 // naming-context read on Connect, the ONELEVEL child enumeration, the BASE
-// attribute read, the user-filter search, the WLDAP32 write path kept for
-// fidelity and never wired to the GUI, and the ADSI column helpers.
+// attribute read, the user-filter search and the ADSI column helpers.
 #include "AdClient.h"
+
+#include <atlbase.h>
 
 namespace ad
 {
+    std::wstring BuildAdsPath(const std::wstring& server, const std::wstring& dn)
+    {
+        CComPtr<IADsPathname> path;
+        if (FAILED(path.CoCreateInstance(CLSID_Pathname, nullptr, CLSCTX_INPROC_SERVER)))
+        {
+            return {};
+        }
+        if (FAILED(path->Set(CComBSTR(L"LDAP"), ADS_SETTYPE_PROVIDER)))
+        {
+            return {};
+        }
+        if (!server.empty() && FAILED(path->Set(CComBSTR(server.c_str()), ADS_SETTYPE_SERVER)))
+        {
+            return {};
+        }
+        if (!dn.empty() && FAILED(path->Set(CComBSTR(dn.c_str()), ADS_SETTYPE_DN)))
+        {
+            return {};
+        }
+        CComBSTR out;
+        if (FAILED(path->Retrieve(ADS_FORMAT_X500, &out)) || out.m_str == nullptr)
+        {
+            return {};
+        }
+        return std::wstring(out.m_str, out.Length());
+    }
+
     bool Client::Connect(const std::wstring& server, const std::wstring& user, const std::wstring& password,
                          std::wstring& errorOut)
     {
         server_ = server;
         user_ = user;
-        password_ = password;
-        prefix_ = server.empty() ? L"LDAP://" : (L"LDAP://" + server + L"/");
+        password_.Assign(password);
         namingContexts_.clear();
+        rootDse_.Reset();
 
         ComPtr<IADs> rootDse;
-        const std::wstring rootPath = prefix_ + L"RootDSE";
+        const std::wstring rootPath = (server.empty() ? L"LDAP://" : (L"LDAP://" + server + L"/")) + L"RootDSE";
         HRESULT hr = Bind(rootPath, kBindSecure, IID_IADs, rootDse);
         if (FAILED(hr))
         {
@@ -36,6 +64,7 @@ namespace ad
         {
             GetSingle(rootDse.Get(), L"serverName", serverName_);
         }
+        rootDse_ = std::move(rootDse);
         return !namingContexts_.empty();
     }
 
@@ -53,7 +82,8 @@ namespace ad
         LPWSTR attrs[] = {const_cast<LPWSTR>(L"distinguishedName"), const_cast<LPWSTR>(L"name"),
                           const_cast<LPWSTR>(L"objectClass")};
         ADS_SEARCH_HANDLE handle = nullptr;
-        if (FAILED(search->ExecuteSearch(const_cast<LPWSTR>(L"(objectClass=*)"), attrs,
+        wchar_t anyObject[] = L"(objectClass=*)"; // ExecuteSearch takes a writable string
+        if (FAILED(search->ExecuteSearch(anyObject, attrs,
                                          static_cast<DWORD>(std::size(attrs)), &handle)))
         {
             return out;
@@ -87,7 +117,11 @@ namespace ad
         SetScope(search.Get(), ADS_SCOPE_BASE);
 
         ADS_SEARCH_HANDLE handle = nullptr;
-        if (FAILED(search->ExecuteSearch(const_cast<LPWSTR>(L"(objectClass=*)"), nullptr, static_cast<DWORD>(-1),
+        wchar_t anyObject[] = L"(objectClass=*)"; // ExecuteSearch takes a writable string
+        // A null name list with a count of -1 asks for every attribute, as the
+        // ExecuteSearch documentation says. Its SAL annotation does not allow null.
+#pragma warning(suppress : 6387)
+        if (FAILED(search->ExecuteSearch(anyObject, nullptr, static_cast<DWORD>(-1),
                                          &handle)))
         {
             return out;
@@ -144,37 +178,6 @@ namespace ad
         }
         search->CloseSearchHandle(handle);
         return out;
-    }
-
-    ULONG Client::ModifyAttribute(const std::wstring& dn, const std::wstring& attribute, const std::wstring& value)
-    {
-        LDAP* ld = ::ldap_initW(server_.empty() ? nullptr : const_cast<PWCHAR>(server_.c_str()), LDAP_PORT);
-        if (ld == nullptr)
-        {
-            return LDAP_LOCAL_ERROR;
-        }
-        ULONG version = LDAP_VERSION3;
-        ULONG rc = ::ldap_set_optionW(ld, LDAP_OPT_PROTOCOL_VERSION, &version);
-        if (rc == LDAP_SUCCESS)
-        {
-            rc = ::ldap_connect(ld, nullptr);
-        }
-        if (rc == LDAP_SUCCESS)
-        {
-            rc = ::ldap_bind_sW(ld, nullptr, nullptr, LDAP_AUTH_NEGOTIATE);
-        }
-        if (rc == LDAP_SUCCESS)
-        {
-            PWCHAR values[2] = {const_cast<PWCHAR>(value.c_str()), nullptr};
-            LDAPModW mod = {};
-            mod.mod_op = LDAP_MOD_REPLACE;
-            mod.mod_type = const_cast<PWCHAR>(attribute.c_str());
-            mod.mod_vals.modv_strvals = values;
-            LDAPModW* mods[2] = {&mod, nullptr};
-            rc = ::ldap_modify_ext_sW(ld, const_cast<PWCHAR>(dn.c_str()), mods, nullptr, nullptr);
-        }
-        ::ldap_unbind(ld);
-        return rc;
     }
 
     void Client::SetScope(IDirectorySearch* search, ADS_SCOPEENUM scope)
@@ -244,7 +247,7 @@ namespace ad
     {
         VARIANT value;
         ::VariantInit(&value);
-        if (SUCCEEDED(object->Get(const_cast<BSTR>(name), &value)) && value.vt == VT_BSTR && value.bstrVal)
+        if (SUCCEEDED(object->Get(CComBSTR(name), &value)) && value.vt == VT_BSTR && value.bstrVal)
         {
             out = value.bstrVal;
         }
@@ -265,7 +268,7 @@ namespace ad
     {
         VARIANT value;
         ::VariantInit(&value);
-        if (SUCCEEDED(rootDse->Get(const_cast<BSTR>(name), &value)))
+        if (SUCCEEDED(rootDse->Get(CComBSTR(name), &value)))
         {
             if ((value.vt & VT_ARRAY) != 0 && value.parray != nullptr)
             {

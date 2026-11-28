@@ -16,6 +16,10 @@
 #include "Scanner.h"
 #include "ShadowCopy.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
+#include <memory>
 
 #include <algorithm>
 #include <string>
@@ -280,18 +284,21 @@ void CMainFrame::DoScan()
     // walk. A background thread would keep the UI live on a huge tree, add if a
     // deep scan ever needs to stay responsive.
     int tick = 0;
-    m_items = ScanPreviousFiles(opt,
-                                [&](int count)
-                                {
-                                    if (++tick % 64 == 0)
-                                    {
-                                        m_panel.SetStatus(L"Loading... " + std::to_wstring(count));
-                                    }
-                                    return true;
-                                });
+    size_t shadowCount = 0;
+    m_items = ScanPreviousFiles(
+        opt,
+        [&](int count)
+        {
+            if (++tick % 64 == 0)
+            {
+                m_panel.SetStatus(L"Loading... " + std::to_wstring(count));
+            }
+            return true;
+        },
+        &shadowCount);
     ::SetCursor(prev);
 
-    if (EnumerateShadowCopies(opt.baseFolder[0]).empty())
+    if (shadowCount == 0)
     {
         m_panel.SetStatus(L"Cannot find shadow copies for this drive !");
     }
@@ -310,23 +317,48 @@ void CMainFrame::SortItems()
 {
     const int col = m_cfg.sortColumn, c0 = (col >= 0 && col < kColumnCount) ? col : 0;
     const bool asc = m_cfg.sortAscending;
-    DisplayOptions d = disp();
-    std::stable_sort(m_items.begin(), m_items.end(),
-                     [&](const PrevFileRecord& a, const PrevFileRecord& b)
+    const DisplayOptions d = disp();
+    // Each row's key is computed once, not twice per comparison (N-L2).
+    struct Key
+    {
+        bool numeric = false;
+        long long num = 0;
+        std::wstring text;
+    };
+    std::vector<Key> keys(m_items.size());
+    for (size_t i = 0; i < m_items.size(); ++i)
+    {
+        keys[i].num = m_items[i].sortKey(c0, keys[i].numeric);
+        keys[i].text = m_items[i].column(c0, d);
+    }
+    std::vector<size_t> order(m_items.size());
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b)
                      {
-                         bool na = false, nb = false;
-                         long long ka = a.sortKey(c0, na), kb = b.sortKey(c0, nb);
-                         int cmp;
-                         if (na && nb)
+                         const Key& ka = keys[a];
+                         const Key& kb = keys[b];
+                         int cmp = 0;
+                         if (ka.numeric && kb.numeric)
                          {
-                             cmp = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
+                             cmp = (ka.num < kb.num) ? -1 : (ka.num > kb.num) ? 1 : 0;
                          }
                          else
                          {
-                             cmp = _wcsicmp(a.column(c0, d).c_str(), b.column(c0, d).c_str());
+                             cmp = _wcsicmp(ka.text.c_str(), kb.text.c_str());
                          }
                          return asc ? (cmp < 0) : (cmp > 0);
                      });
+    std::vector<PrevFileRecord> sorted;
+    sorted.reserve(m_items.size());
+    for (size_t i : order)
+    {
+        sorted.push_back(std::move(m_items[i]));
+    }
+    m_items.swap(sorted);
 }
 
 LRESULT CMainFrame::OnColumnClick(int, LPNMHDR p, BOOL&)
@@ -383,17 +415,11 @@ LRESULT CMainFrame::OnItemChanged(int, LPNMHDR, BOOL&)
 
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[128];
-    int sel = m_list.GetSelectedCount();
-    if (sel > 0)
-    {
-        wsprintfW(buf, L"%d item(s), %d Selected", (int)m_items.size(), sel);
-    }
-    else
-    {
-        wsprintfW(buf, L"%d item(s)", (int)m_items.size());
-    }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+    const int sel = m_list.GetSelectedCount();
+    const int count = static_cast<int>(m_items.size());
+    const std::wstring text = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                      : rews::FormatW(L"%d item(s)", count);
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(text.c_str()));
 }
 
 // ---- selection ----------------------------------------------------------
@@ -415,10 +441,13 @@ ExportRequest CMainFrame::makeRequest(const std::vector<PrevFileRecord>& items)
     ExportRequest r;
     r.columns = m_cfg.visibleColumns;
     r.rowCount = (int)items.size();
-    DisplayOptions d = disp();
-    r.cell = [items, d](int row, int col)
+    const DisplayOptions d = disp();
+    // One shared copy of the rows, so copying the request (std::function copies
+    // its lambda) no longer copies every record again (N-L4).
+    auto rows = std::make_shared<const std::vector<PrevFileRecord>>(items);
+    r.cell = [rows, d](int row, int col)
     {
-        return items[row].column(col, d);
+        return (*rows)[static_cast<size_t>(row)].column(col, d);
     };
     return r;
 }
@@ -556,15 +585,20 @@ LRESULT CMainFrame::OnHtmlSel(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::ShowHtml(const std::vector<PrevFileRecord>& items)
 {
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"pfr", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
+    // Created link-safe in %TEMP% (S-M7), written, closed, then opened.
+    auto report = rews::CreateTempReport(L"pfr");
+    if (!report)
+    {
+        return;
+    }
     ExportRequest r = makeRequest(items);
     r.encoding = 2;
-    WriteReport(html, r, ExportFormat::HtmlHorizontal);
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const bool written = rews::WriteAll(report->file.get(), ReportBytes(r, ExportFormat::HtmlHorizontal));
+    report->file.reset();
+    if (written)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 LRESULT CMainFrame::OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -625,8 +659,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
-    m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    // The dialog deletes itself in OnFinalMessage once it exists. Until Create
+    // succeeds it is owned here, so a failed Create frees it (B-L12).
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0;
+    }
+    m_pFind = dlg.release();
     return 0;
 }
 void CMainFrame::OnFindReplaceMsg(LPARAM lParam)
@@ -699,19 +739,7 @@ LRESULT CMainFrame::OnRClick(int, LPNMHDR p, BOOL&)
 
 void CMainFrame::CopyToClipboard(const std::wstring& text)
 {
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
+    (void)rews::CopyTextToClipboard(m_hWnd, text, rews::Privacy::Normal);
 }
 
 void CMainFrame::OnDestroy()

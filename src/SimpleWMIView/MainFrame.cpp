@@ -15,6 +15,9 @@
 #include "Dialogs.h"
 #include "OptionsBar.h"
 #include "../common/UiUtil.h"
+#include "../common/Clipboard.h"
+#include "../common/FileOut.h"
+#include "../common/Format.h"
 
 #include <algorithm>
 #include <string>
@@ -254,22 +257,57 @@ void CMainFrame::OnBarUpdate()
     DoRefresh();
 }
 
+// The query runs on a worker thread so a slow or remote WMI provider never
+// freezes the window (Q-M18). A newer refresh stops the older worker, and only
+// the newest generation's result is shown.
 void CMainFrame::DoRefresh()
 {
     m_bar.ToConfig(m_cfg);
-    m_password = m_bar.getPassword();
 
-    HCURSOR prev = ::SetCursor(::LoadCursorW(nullptr, IDC_WAIT));
+    auto p = std::make_unique<WmiQueryParams>();
+    p->nameSpace = m_cfg.nameSpace;
+    p->classOrQuery = m_cfg.classOrQuery;
+    p->connectComputer = m_cfg.connectComputer;
+    p->computerName = m_cfg.computerName;
+    p->userName = m_cfg.userName;
+    p->password = m_bar.getPassword(); // wiped by the worker after the connect (S-M22)
 
-    WmiQueryParams p;
-    p.nameSpace = m_cfg.nameSpace;
-    p.classOrQuery = m_cfg.classOrQuery;
-    p.connectComputer = m_cfg.connectComputer;
-    p.computerName = m_cfg.computerName;
-    p.userName = m_cfg.userName;
-    p.password = m_password;
+    m_scan = std::jthread(); // stops and joins the previous query
+    const WPARAM gen = ++m_scanGen;
+    const HWND hwnd = m_hWnd;
+    ::SetCursor(::LoadCursorW(nullptr, IDC_APPSTARTING));
+    m_scan = std::jthread(
+        [hwnd, gen, params = std::move(p)](std::stop_token stop)
+        {
+            auto result = std::make_unique<WmiResult>();
+            {
+                const rews::ComInit com(COINIT_MULTITHREADED);
+                if (com.ok())
+                {
+                    *result = RunWmiQuery(*params, stop);
+                }
+                else
+                {
+                    result->hr = com.Result();
+                }
+            }
+            rews::SecureWipe(params->password);
+            if (!stop.stop_requested())
+            {
+                (void)rews::PostOwned(hwnd, kScanDoneMsg, gen, std::move(result));
+            }
+        });
+}
 
-    WmiResult fresh = RunWmiQuery(p);
+LRESULT CMainFrame::OnScanDone(UINT, WPARAM wParam, LPARAM lParam, BOOL&)
+{
+    std::unique_ptr<WmiResult> posted = rews::TakePosted<WmiResult>(lParam);
+    if (!posted || wParam != m_scanGen)
+    {
+        return 0; // an older query's result, superseded
+    }
+    ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+    WmiResult fresh = std::move(*posted);
 
     // Keep the visible-column set if the columns are unchanged, else reset.
     bool sameCols = fresh.columns.size() == m_res.columns.size();
@@ -297,10 +335,10 @@ void CMainFrame::DoRefresh()
 
     RebuildColumns();
     BuildDisplay();
-    ::SetCursor(prev);
 
     UpdateTitle();
     UpdateStatus();
+    return 0;
 }
 
 void CMainFrame::BuildDisplay()
@@ -321,30 +359,7 @@ void CMainFrame::SortDisplay()
     {
         return;
     }
-    int col = m_cfg.sortColumn;
-    if (col < 0 || col >= (int)m_res.columns.size())
-    {
-        return;
-    }
-    bool asc = m_cfg.sortAscending;
-    DisplayOptions d = disp();
-    std::stable_sort(m_display.begin(), m_display.end(),
-                     [&](int a, int b)
-                     {
-                         const Cell& ca = m_res.rows[a].cells[col];
-                         const Cell& cb = m_res.rows[b].cells[col];
-                         long long ka, kb;
-                         int c;
-                         if (ca.numericKey(ka) && cb.numericKey(kb))
-                         {
-                             c = (ka < kb) ? -1 : (ka > kb) ? 1 : 0;
-                         }
-                         else
-                         {
-                             c = _wcsicmp(ca.text(d).c_str(), cb.text(d).c_str());
-                         }
-                         return asc ? (c < 0) : (c > 0);
-                     });
+    SortRows(m_res, m_display, {{m_cfg.sortColumn, m_cfg.sortAscending}}, disp());
 }
 
 LRESULT CMainFrame::OnColumnClick(int, LPNMHDR p, BOOL&)
@@ -422,27 +437,19 @@ LRESULT CMainFrame::OnItemChanged(int, LPNMHDR, BOOL&)
 // ---- status / title -----------------------------------------------------
 void CMainFrame::UpdateStatus()
 {
-    wchar_t buf[128];
-    int sel = m_list.GetSelectedCount();
-    if (sel > 0)
-    {
-        wsprintfW(buf, L"%d item(s), %d Selected", (int)m_display.size(), sel);
-    }
-    else
-    {
-        wsprintfW(buf, L"%d item(s)", (int)m_display.size());
-    }
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, (LPARAM)buf);
+    const int sel = m_list.GetSelectedCount();
+    const int count = static_cast<int>(m_display.size());
+    const std::wstring items = sel > 0 ? rews::FormatW(L"%d item(s), %d Selected", count, sel)
+                                       : rews::FormatW(L"%d item(s)", count);
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(items.c_str()));
 
-    wchar_t t[64];
-    wsprintfW(t, L"%u ms", m_res.queryTimeMs);
-    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, (LPARAM)t);
+    const std::wstring time = rews::FormatW(L"%u ms", static_cast<unsigned>(m_res.queryTimeMs));
+    ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(time.c_str()));
 
     if (FAILED(m_res.hr) && m_display.empty())
     {
-        wchar_t e[64];
-        wsprintfW(e, L"Error 0x%8.8x", (unsigned)m_res.hr);
-        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 2, (LPARAM)e);
+        const std::wstring e = rews::FormatW(L"Error 0x%8.8x", static_cast<unsigned>(m_res.hr));
+        ::SendMessageW(m_hWndStatusBar, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(e.c_str()));
     }
     else
     {
@@ -668,13 +675,19 @@ LRESULT CMainFrame::OnHtmlSel(WORD, WORD, HWND, BOOL&)
 
 void CMainFrame::ShowHtml(const std::vector<int>& rows)
 {
-    wchar_t dir[MAX_PATH], tmp[MAX_PATH];
-    ::GetTempPathW(MAX_PATH, dir);
-    ::GetTempFileNameW(dir, L"swv", 0, tmp);
-    std::wstring html = tmp;
-    html += L".html";
-    WriteReport(html, subset(rows), ExportFormat::HtmlHorizontal, expOpt());
-    ::ShellExecuteW(m_hWnd, L"open", html.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    // Created link-safe in %TEMP% (S-M7), written, closed, then opened.
+    auto report = rews::CreateTempReport(L"swv");
+    if (!report)
+    {
+        return;
+    }
+    const bool written =
+        rews::WriteAll(report->file.get(), ReportBytes(subset(rows), ExportFormat::HtmlHorizontal, expOpt()));
+    report->file.reset();
+    if (written)
+    {
+        ::ShellExecuteW(m_hWnd, L"open", report->path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 LRESULT CMainFrame::OnChooseColumns(WORD, WORD, HWND, BOOL&)
@@ -722,8 +735,14 @@ LRESULT CMainFrame::OnFind(WORD, WORD, HWND, BOOL&)
         m_pFind->SetFocus();
         return 0;
     }
-    m_pFind = new CFindReplaceDialog();
-    m_pFind->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd);
+    // The dialog deletes itself in OnFinalMessage once it exists. Until Create
+    // succeeds it is owned here, so a failed Create frees it (B-L12).
+    auto dlg = std::make_unique<CFindReplaceDialog>();
+    if (dlg->Create(TRUE, L"", nullptr, FR_DOWN, m_hWnd) == nullptr)
+    {
+        return 0;
+    }
+    m_pFind = dlg.release();
     return 0;
 }
 
@@ -798,23 +817,13 @@ LRESULT CMainFrame::OnRClick(int, LPNMHDR p, BOOL&)
 
 void CMainFrame::CopyToClipboard(const std::wstring& text)
 {
-    if (!::OpenClipboard(m_hWnd))
-    {
-        return;
-    }
-    ::EmptyClipboard();
-    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
-    if (HGLOBAL h = ::GlobalAlloc(GMEM_MOVEABLE, bytes))
-    {
-        memcpy(::GlobalLock(h), text.c_str(), bytes);
-        ::GlobalUnlock(h);
-        ::SetClipboardData(CF_UNICODETEXT, h);
-    }
-    ::CloseClipboard();
+    (void)rews::CopyTextToClipboard(m_hWnd, text, rews::Privacy::Normal);
 }
 
 void CMainFrame::OnDestroy()
 {
+    m_scan = std::jthread(); // stop the running query before the window goes
+    rews::DrainPosted<WmiResult>(m_hWnd, kScanDoneMsg);
     m_bar.ToConfig(m_cfg);
     m_cfg.placement.length = sizeof(m_cfg.placement);
     if (GetWindowPlacement(&m_cfg.placement))

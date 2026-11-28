@@ -17,6 +17,7 @@
 #include <vector>
 #include "resource.h"
 #include "AdClient.h"
+#include "../common/Wipe.h"
 
 // ---- About ---------------------------------------------------------------
 class CAboutDlg : public CDialogImpl<CAboutDlg>
@@ -74,7 +75,15 @@ class CConnectDlg : public CDialogImpl<CConnectDlg>
 
     std::wstring m_server;
     std::wstring m_user;
-    std::wstring m_password;
+    std::wstring m_password; // wiped when the dialog object goes (S-M22)
+
+    CConnectDlg() = default;
+    ~CConnectDlg()
+    {
+        rews::SecureWipe(m_password);
+    }
+    CConnectDlg(const CConnectDlg&) = delete;
+    CConnectDlg& operator=(const CConnectDlg&) = delete;
 
     BEGIN_MSG_MAP(CConnectDlg)
     MSG_WM_INITDIALOG(OnInitDialog)
@@ -111,7 +120,7 @@ class CConnectDlg : public CDialogImpl<CConnectDlg>
         }
         m_server = GetText(IDC_CONN_SERVER);
         m_user = GetText(IDC_CONN_USER);
-        m_password = GetText(IDC_CONN_PASSWORD);
+        ReadSecret(IDC_CONN_PASSWORD, m_password);
         EndDialog(IDOK);
         return 0;
     }
@@ -128,6 +137,18 @@ class CConnectDlg : public CDialogImpl<CConnectDlg>
         wchar_t buf[512] = {};
         GetDlgItemTextW(id, buf, static_cast<int>(std::size(buf)));
         return buf;
+    }
+
+    // Reads a password into out with no unwiped copy left in this process: the
+    // stack buffer is zeroed and out holds its old value wiped before the new one.
+    void ReadSecret(int id, std::wstring& out)
+    {
+        wchar_t buf[512] = {};
+        const int n = GetDlgItemTextW(id, buf, static_cast<int>(std::size(buf)));
+        rews::SecureWipe(out);
+        out.reserve(std::size(buf));
+        out.assign(buf, static_cast<size_t>(n > 0 ? n : 0));
+        ::SecureZeroMemory(buf, sizeof(buf));
     }
 };
 
