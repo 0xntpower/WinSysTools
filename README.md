@@ -28,7 +28,7 @@ Per-tool reverse-engineering notes and validation evidence live in `analysis/<To
 
 ## Build
 
-Find the right MSBuild, then build both solutions for both platforms:
+`.\build.ps1` builds every Release binary the way Visual Studio's Build Solution does (`-Rebuild` cleans first). It runs these four builds, which also work by hand:
 
 ```powershell
 $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version '[17.14,18.0)' `
