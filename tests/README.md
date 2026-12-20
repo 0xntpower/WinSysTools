@@ -50,7 +50,7 @@ The pre-push hook runs `regress.ps1` when `REWS_TARGETS` is set. The originals, 
 
 - Launch programs only through `Invoke-Quiet` (or `squat.exe` and `uiprobe.exe`, which themselves run under quietrun). Never `Start-Process`. A dialog or a timeout is a failure.
 - Inputs are synthetic. Sensitive tools (ProductKeyScanner, CredentialsFileView, VNCPassView, rdpv, SniffPass, smsniff, OutlookAttachView) are tested through their parsers on fixtures. A regress case for one of them seeds an invented value and lists every real location under `RequireAbsent`, so it is skipped when real data exists.
-- Fixtures live in `tests\fixtures\<kind>\`. `check-sensitive.ps1` exempts that folder, so review every fixture by hand before committing it.
+- Fixtures live in `tests\fixtures\<kind>\`. `check-sensitive.ps1` exempts that folder, so review every fixture by hand before committing it. Anywhere else `.gitignore` drops `.cfg` and `.txt` files without a word, so the test passes on the machine that made the fixture and fails on every clean checkout, CI included.
 - Name test sources `<Tool>Tests*.cpp`. A test file with the same name as a tool file would overwrite its object file.
 
 ## Adding a test project for a tool

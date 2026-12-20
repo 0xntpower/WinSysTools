@@ -1,0 +1,18 @@
+<html><head><title>Internet Explorer MIME Types</title></head>
+<body>
+ <h3>Internet Explorer MIME Types</h3>
+<br><h4>Created by using <a href="https://github.com/0xntpower/WinSysTools" target="newwin">MIMEView</a></h4><p><table border="1" cellpadding="5"><tr bgcolor="#E0E0E0">
+<th width="10%">Content Type
+<th width="10%">Extension
+<th width="10%">Plugin Name
+<th width="10%">Plugin Version
+<th width="10%">Plugin ProgID
+<th width="10%">Plugin File
+<th width="10%">Plugin CLSID
+<th width="10%">File Dialog
+<th width="10%">Open Command
+<tr><td bgcolor=#E6E6FF><nobr>&nbsp;application/</norbr> <td bgcolor=#E6ECF8><nobr>&nbsp;</norbr> <td bgcolor=#E6F2F2><nobr>&nbsp;</norbr> <td bgcolor=#E6F8EC><nobr>&nbsp;</norbr> <td bgcolor=#E6FFE6><nobr>&nbsp;</norbr> <td bgcolor=#ECF8E6><nobr>&nbsp;</norbr> <td bgcolor=#F2F2E6><nobr>&nbsp;{CAFEEFAC-DEC7-0000-0001-ABCDEFFEDCBA}</norbr> <td bgcolor=#F8ECE6><nobr>&nbsp;Yes</norbr> <td bgcolor=#FFE6E6><nobr>&nbsp;</norbr> 
+<tr><td bgcolor=#E6E6FF><nobr>&nbsp;application/atom+xml</norbr> <td bgcolor=#E6ECF8><nobr>&nbsp;</norbr> <td bgcolor=#E6F2F2><nobr>&nbsp;XML Feed Document</norbr> <td bgcolor=#E6F8EC><nobr>&nbsp;</norbr> <td bgcolor=#E6FFE6><nobr>&nbsp;xmlfile</norbr> <td bgcolor=#ECF8E6><nobr>&nbsp;C:\Windows\SysWOW64\ieframe.dll</norbr> <td bgcolor=#F2F2E6><nobr>&nbsp;{528d46b3-3a4b-4b13-bf74-d9cbd7306e07}</norbr> <td bgcolor=#F8ECE6><nobr>&nbsp;Yes</norbr> <td bgcolor=#FFE6E6><nobr>&nbsp;</norbr> 
+</table>
+
+</body></html>

@@ -7,7 +7,7 @@
 // subkey, a non-string Extension, an empty value, an unterminated string with an
 // odd byte count, an expandable server path and an EditFlags stored as binary.
 // The exports get the shared hostile sentinels (T-H5), and every format is
-// checked against two records the original wrote (fixtures\, F3a).
+// checked against two records the original wrote (tests\fixtures\MIMEView, F3a).
 #include <windows.h>
 #include <string>
 #include <vector>
@@ -106,13 +106,12 @@ namespace
         return rews::exports::NarrowAnsi(w, CP_ACP);
     }
 
-    // The fixtures beside this file: the first two records of each format as the
+    // The fixtures in tests\fixtures\MIMEView: the first two records of each format as the
     // original MIMEView.exe wrote them on this repo's review machine, the HTML
     // credit link swapped for this project's (the recorded deviation).
     std::string Fixture(const wchar_t* name)
     {
-        const std::filesystem::path p = std::filesystem::path(__FILE__).parent_path() / L"fixtures" / name;
-        const std::vector<unsigned char> b = rews::test::ReadAll(p);
+        const std::vector<unsigned char> b = rews::test::ReadAll(rews::test::FixturePath(L"MIMEView") / name);
         return std::string(b.begin(), b.end());
     }
 

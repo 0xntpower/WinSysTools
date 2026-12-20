@@ -1,0 +1,24 @@
+==================================================
+Content Type      : application/
+Extension         : 
+Plugin Name       : 
+Plugin Version    : 
+Plugin ProgID     : 
+Plugin File       : 
+Plugin CLSID      : {CAFEEFAC-DEC7-0000-0001-ABCDEFFEDCBA}
+File Dialog       : Yes
+Open Command      : 
+==================================================
+
+==================================================
+Content Type      : application/atom+xml
+Extension         : 
+Plugin Name       : XML Feed Document
+Plugin Version    : 
+Plugin ProgID     : xmlfile
+Plugin File       : C:\Windows\SysWOW64\ieframe.dll
+Plugin CLSID      : {528d46b3-3a4b-4b13-bf74-d9cbd7306e07}
+File Dialog       : Yes
+Open Command      : 
+==================================================
+

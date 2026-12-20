@@ -1,7 +1,7 @@
 // TaskSchedulerViewTests -- TaskSchedulerView's config store, sort and report writers.
 //
 // Outside answers:
-//   TaskSchedulerView_original.cfg  written by the original TaskSchedulerView.exe
+//   fixtures\cfg\TaskSchedulerView_original.cfg  written by the original TaskSchedulerView.exe
 //                                   from a fresh folder with invented settings
 //                                   (closed with WM_CLOSE on quietrun's hidden
 //                                   desktop). Loading it and saving it back in
@@ -30,11 +30,6 @@
 
 namespace
 {
-    std::filesystem::path HereFile(const wchar_t* name)
-    {
-        return std::filesystem::path(__FILE__).parent_path() / name;
-    }
-
     std::vector<int> AllColumns()
     {
         std::vector<int> v;
@@ -74,7 +69,7 @@ int main()
 {
     // ---- config round trip against the original's own file (T-M9)
     {
-        const auto original = rews::test::ReadAll(HereFile(L"TaskSchedulerView_original.cfg"));
+        const auto original = rews::test::ReadAll(rews::test::FixturePath(L"cfg\\TaskSchedulerView_original.cfg"));
         CHECK(!original.empty());
         rews::test::TempDir dir;
         CHECK(dir.ok());

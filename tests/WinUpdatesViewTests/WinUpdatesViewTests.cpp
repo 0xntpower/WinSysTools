@@ -1,7 +1,7 @@
 // WinUpdatesViewTests -- WinUpdatesView's config store, sort and report writers.
 //
 // Outside answers:
-//   WinUpdatesView_original.cfg  written by the original WinUpdatesView.exe from
+//   fixtures\cfg\WinUpdatesView_original.cfg  written by the original WinUpdatesView.exe from
 //                                a fresh folder with invented settings (closed
 //                                with WM_CLOSE on quietrun's hidden desktop). The
 //                                recreation loads it and writes it back in place,
@@ -28,11 +28,6 @@
 
 namespace
 {
-    std::filesystem::path HereFile(const wchar_t* name)
-    {
-        return std::filesystem::path(__FILE__).parent_path() / name;
-    }
-
     std::vector<int> AllColumns()
     {
         std::vector<int> v;
@@ -83,7 +78,7 @@ int main()
 {
     // ---- config round trip against the original's own file (T-M9)
     {
-        const auto original = rews::test::ReadAll(HereFile(L"WinUpdatesView_original.cfg"));
+        const auto original = rews::test::ReadAll(rews::test::FixturePath(L"cfg\\WinUpdatesView_original.cfg"));
         CHECK(!original.empty());
         rews::test::TempDir dir;
         CHECK(dir.ok());

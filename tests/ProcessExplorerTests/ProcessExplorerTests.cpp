@@ -106,8 +106,10 @@ namespace
             std::wstring cmd = QuoteArg(SelfPath()) + L" --seed " + std::to_wstring(tag);
             STARTUPINFOW si{};
             si.cb = sizeof(si);
-            ok = ::CreateProcessW(nullptr, cmd.data(), sd ? &sa : nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
-                                  &pi) != FALSE;
+            // Named, because a child left to the default inherits an idle or below
+            // normal class from its parent, and TestActions starts from normal.
+            ok = ::CreateProcessW(nullptr, cmd.data(), sd ? &sa : nullptr, nullptr, FALSE, NORMAL_PRIORITY_CLASS,
+                                  nullptr, nullptr, &si, &pi) != FALSE;
             if (sd)
             {
                 ::LocalFree(sd);
@@ -455,6 +457,30 @@ namespace
         return h ? pe::ProcessCreateTime(h.get()) : 0;
     }
 
+    // An enabled SeDebugPrivilege opens a process whatever its DACL. An elevated
+    // PowerShell turns it on (the .NET process classes do) and every child it
+    // starts inherits it, a CI runner included. Turning it off makes the denials
+    // below the DACL's own. True when it was on.
+    [[nodiscard]] bool DropDebugPrivilege()
+    {
+        HANDLE raw = nullptr;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &raw))
+        {
+            return false;
+        }
+        const rews::UniqueHandle token(raw);
+        TOKEN_PRIVILEGES off{};
+        off.PrivilegeCount = 1;
+        if (!::LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &off.Privileges[0].Luid))
+        {
+            return false;
+        }
+        TOKEN_PRIVILEGES before{};
+        DWORD size = 0;
+        return ::AdjustTokenPrivileges(token.get(), FALSE, &off, sizeof(before), &before, &size) &&
+               before.PrivilegeCount == 1 && (before.Privileges[0].Attributes & SE_PRIVILEGE_ENABLED) != 0;
+    }
+
     void TestActions(DWORD tag)
     {
         Child seed(tag, nullptr);
@@ -502,6 +528,10 @@ namespace
         // A process whose DACL denies the actions: each returns the error the
         // frame shows (S-L24), and the handle list says why it is empty (A-M5).
         // Denied to Everyone: TERMINATE 0x1, DUP_HANDLE 0x40, SET_INFORMATION 0x200, SUSPEND_RESUME 0x800.
+        if (DropDebugPrivilege())
+        {
+            NOTE("SeDebugPrivilege was enabled, turned off for the DACL checks");
+        }
         Child locked(tag + 1, L"D:(D;;0xA41;;;WD)(A;;0x1FFFFF;;;WD)");
         CHECK(locked.ok);
         if (locked.ok)

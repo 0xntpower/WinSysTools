@@ -885,7 +885,9 @@ namespace
         const auto crlf = dir.Write(L"crlf.txt", "x\r\ny\r\n");
         CHECK(run("@" + crlf.string()));
         CHECK(seen == (std::vector<std::string>{"x", "y"}));
-        const auto withNul = dir.Write(L"nul.txt", std::string_view("a\0b\nc\n", 6));
+        // Not "nul.txt": before Windows 11 a device name with an extension still
+        // opens the NUL device, so the read would see nothing.
+        const auto withNul = dir.Write(L"embedded-nul.txt", std::string_view("a\0b\nc\n", 6));
         CHECK(run("@" + withNul.string()));
         CHECK(seen == (std::vector<std::string>{"a", "c"}));
         const auto empty = dir.Write(L"empty.txt", "\n\n");
