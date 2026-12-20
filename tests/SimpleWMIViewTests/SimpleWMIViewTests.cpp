@@ -1,7 +1,7 @@
 // SimpleWMIViewTests -- SimpleWMIView's config store, cell text, sort and reports.
 //
 // Outside answers:
-//   SimpleWMIView_original.cfg  written by the original SimpleWMIView.exe from a
+//   fixtures\cfg\SimpleWMIView_original.cfg  written by the original SimpleWMIView.exe from a
 //                               fresh folder with invented settings (closed with
 //                               WM_CLOSE on quietrun's hidden desktop). Loading it
 //                               and saving it back in place must not change a
@@ -27,11 +27,6 @@
 
 namespace
 {
-    std::filesystem::path HereFile(const wchar_t* name)
-    {
-        return std::filesystem::path(__FILE__).parent_path() / name;
-    }
-
     Cell Text(const std::wstring& s)
     {
         Cell c;
@@ -71,7 +66,7 @@ int main()
 {
     // ---- config round trip against the original's own file (T-M9)
     {
-        const auto original = rews::test::ReadAll(HereFile(L"SimpleWMIView_original.cfg"));
+        const auto original = rews::test::ReadAll(rews::test::FixturePath(L"cfg\\SimpleWMIView_original.cfg"));
         CHECK(!original.empty());
         rews::test::TempDir dir;
         CHECK(dir.ok());

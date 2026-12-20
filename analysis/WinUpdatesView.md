@@ -252,7 +252,7 @@ T-H5, T-M9, B-M3, B-L12, B-L5, 1B-L1, A-M5, B-L2, D-H1, D-H4, D-M6, D-M8, D-M11,
   export with a line break, and the lead decision rules out a strict-JSON switch.
 - B-L2. Both paths use `ComInit` with `COINIT_APARTMENTTHREADED`, the original imports
   `CoInitialize` and no `CoInitializeSecurity`.
-- T-M9. `tests\WinUpdatesViewTests\WinUpdatesView_original.cfg` was written by the
+- T-M9. `tests\fixtures\cfg\WinUpdatesView_original.cfg` was written by the
   original with invented settings. Loading it and saving it back in place left two
   lines changed, because `cfgini::PutBlob` ends a blob with a space and the original
   does not. `Config.h` now writes blobs through `PutBlobExact` until the shared helper

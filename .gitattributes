@@ -44,6 +44,11 @@ src/iconsext/res/iconsext.rc                             -text
 src/rdpv/res/rdpv.rc                                     -text
 src/smsniff/res/smsniff.rc                               -text
 
+# Configs the originals wrote (CRLF), compared byte for byte after a save. Never converted.
+tests/fixtures/cfg/SimpleWMIView_original.cfg       -text
+tests/fixtures/cfg/TaskSchedulerView_original.cfg   -text
+tests/fixtures/cfg/WinUpdatesView_original.cfg      -text
+
 # Vendored headers stay byte-identical to the upstream drop (CRLF).
 third_party/**      -text
 

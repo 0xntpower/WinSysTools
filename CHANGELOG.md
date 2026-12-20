@@ -1,6 +1,15 @@
 # Changelog
 
-Cross-cutting changes, newest first. Each tool's own history, validation evidence and deviations are in `analysis/<Tool>.md`. The deviation index at the end of the newest entry links every tool's deviation sections.
+Cross-cutting changes, newest first. Each tool's own history, validation evidence and deviations are in `analysis/<Tool>.md`. The deviation index at the end of the 2026-11-22 entry links every tool's deviation sections, and later entries add to its rows.
+
+## 2026-12-20: CI passes on hosted runners
+
+`ci` had failed on every run since the first push. PR #4 fixes each cause the runner logs showed.
+
+- Fixtures that `.gitignore` kept out of git (the MIMEView, SimpleWMIView, TaskSchedulerView and WinUpdatesView `.cfg` and `.txt` files) moved to `tests/fixtures` and load through `FixturePath`.
+- The test lane holds on the Windows Server 2022 runners, which run elevated with SeDebugPrivilege enabled, hand children a low priority class and have no mail client.
+- ProcDump `-e` failed on runners whose CPUs enable CET and AVX-512 state: dbghelp copies the full extended context length from the exception's context record, and the context sat near the top of the stack. It now starts a zeroed buffer of that length ([note](analysis/ProcDump.md#exception-context-on-xstate-hosts-2026-12-20)).
+- Both codeql-action steps run the same version, and Dependabot bumps them in one PR.
 
 ## 2026-11-22: full code review and fix pass
 
@@ -75,7 +84,7 @@ A full review of the repository (code quality, architecture, security, performan
 | OfficeIns | [Fix pass](analysis/OfficeIns.md#fix-pass-2026-11-22) | [Deviations](analysis/OfficeIns.md#deviations) | HTML and XML layouts now the original's, ANSI escaping |
 | OutlookAttachView | [Review fix pass](analysis/OutlookAttachView.md#review-fix-pass-2026-11-22) | [Deviations](analysis/OutlookAttachView.md#deviations-1) | ANSI escaping, XML C0 drop, view toggles no longer rescan |
 | PreviousFilesRecovery | [Fix pass](analysis/PreviousFilesRecovery.md#fix-pass-2026-11-22) | in the pass section | copy-out skips reparse points |
-| ProcDump | [Review fix pass](analysis/ProcDump.md#review-fix-pass-2026-11-22) | [Deliberate deviations](analysis/ProcDump.md#deliberate-deviations) | `-md` rejected, protected dump DACL, dump links refused |
+| ProcDump | [Review fix pass](analysis/ProcDump.md#review-fix-pass-2026-11-22) | [Deliberate deviations](analysis/ProcDump.md#deliberate-deviations), [2026-12-20](analysis/ProcDump.md#deliberate-deviation) | `-md` rejected, protected dump DACL, dump links refused, zeros after the `-e` exception context (2026-12-20) |
 | ProcessExplorer | [Review fix pass](analysis/ProcessExplorer.md#review-fix-pass-g1-2026-11-22) | [Deliberate deviations](analysis/ProcessExplorer.md#deliberate-deviations) | lower pane no longer refreshes every second, error boxes on failed actions, Find cancellable |
 | ProductKeyScanner | [Review fix pass](analysis/ProductKeyScanner.md#review-fix-pass-2026-11-22) | [Deviations](analysis/ProductKeyScanner.md#deviations-all-deliberate-noted) | private clipboard, full JSON escaping, XML C0 drop, long text lines whole |
 | PsExec | [Review fix pass](analysis/PsExec.md#review-fix-pass-2026-11-22) | [Deliberate deviations (2026-11-22)](analysis/PsExec.md#deliberate-deviations-2026-11-22) | `-u` with `-l` refused, limited token fails closed, partial list failure exits 1 |

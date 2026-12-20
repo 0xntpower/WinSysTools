@@ -1,0 +1,27 @@
+<html><head><title>Internet Explorer MIME Types</title></head>
+<body>
+ <h3>Internet Explorer MIME Types</h3>
+<br><h4>Created by using <a href="https://github.com/0xntpower/WinSysTools" target="newwin">MIMEView</a></h4><p><table border="1" cellpadding="5" width="80%">
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Content Type</nobr></b><td bgcolor=#FFFFF0><nobr>application/&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Extension</nobr></b><td bgcolor=#FFFBF0><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin Name</nobr></b><td bgcolor=#FFF7F0><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin Version</nobr></b><td bgcolor=#FFF3F0><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin ProgID</nobr></b><td bgcolor=#FFF0F0><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin File</nobr></b><td bgcolor=#FBF0F3><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin CLSID</nobr></b><td bgcolor=#F7F0F7><nobr>{CAFEEFAC-DEC7-0000-0001-ABCDEFFEDCBA}&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>File Dialog</nobr></b><td bgcolor=#F3F0FB><nobr>Yes&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Open Command</nobr></b><td bgcolor=#F0F0FF><nobr>&nbsp;</norbr>
+</table><p>
+<table border="1" cellpadding="5" width="80%">
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Content Type</nobr></b><td bgcolor=#FFFFF0><nobr>application/atom+xml&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Extension</nobr></b><td bgcolor=#FFFBF0><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin Name</nobr></b><td bgcolor=#FFF7F0><nobr>XML Feed Document&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin Version</nobr></b><td bgcolor=#FFF3F0><nobr>&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin ProgID</nobr></b><td bgcolor=#FFF0F0><nobr>xmlfile&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin File</nobr></b><td bgcolor=#FBF0F3><nobr>C:\Windows\SysWOW64\ieframe.dll&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Plugin CLSID</nobr></b><td bgcolor=#F7F0F7><nobr>{528d46b3-3a4b-4b13-bf74-d9cbd7306e07}&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>File Dialog</nobr></b><td bgcolor=#F3F0FB><nobr>Yes&nbsp;</norbr>
+<tr><td bgcolor=#E0E0E0 width="30"><b><nobr>Open Command</nobr></b><td bgcolor=#F0F0FF><nobr>&nbsp;</norbr>
+</table><p>
+
+</body></html>

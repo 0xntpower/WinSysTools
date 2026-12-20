@@ -54,12 +54,19 @@ try {
     $r = Invoke-Quiet -Exe $exe -Arguments @('-accepteula', '-nobanner', '-e', '-mm', $targetPid, $work) -Timeout 60
     $runner.WaitForExit(60000) | Out-Null
     $dump = @(Get-ChildItem $work -Filter *.dmp)
-    Verdict ($r.Exit -eq 1 -and $dump.Count -eq 1 -and $r.StdOut -match 'Exception: C0000005\.ACCESS_VIOLATION') 'ProcDump -e dumps the faulting process once'
+    $once = $r.Exit -eq 1 -and $dump.Count -eq 1 -and $r.StdOut -match 'Exception: C0000005\.ACCESS_VIOLATION'
+    Verdict $once 'ProcDump -e dumps the faulting process once'
+    if (-not $once) { Write-Host ('  exit 0x{0:X}, {1} dump(s), stdout:' -f $r.Exit, $dump.Count); $r.StdOut -split "`r?`n" | Where-Object { $_ } | ForEach-Object { Write-Host "    $_" } }
     if ($dump.Count -eq 1) {
         $size = ExceptionContextSize $dump[0].FullName
-        Verdict ($size -gt 0) "ProcDump -e writes the thread context into the exception stream ($size bytes)"
-        $sddl = (Get-Acl $dump[0].FullName).Sddl
-        Verdict ($sddl -match 'D:P\(A;;FA;;;SY\)\(A;;FA;;;BA\)\(A;;FA;;;S-1-[0-9-]+\)$') 'ProcDump dump carries the protected DACL'
+        Verdict ($size -gt 0) "ProcDump -e writes the thread context into the exception stream ($size bytes, file $($dump[0].Length) bytes)"
+        # Rendered by the same converter as the file's, so an account whose SID has
+        # an SDDL alias (LA, the built-in administrator) still compares.
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $want = ([Security.AccessControl.RawSecurityDescriptor]::new("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$me)")).GetSddlForm('Access')
+        $got = (Get-Acl $dump[0].FullName).GetSecurityDescriptorSddlForm('Access')
+        Verdict ($got -eq $want) 'ProcDump dump carries the protected DACL'
+        if ($got -ne $want) { Write-Host "  got $got, want $want" }
     }
 }
 finally {
