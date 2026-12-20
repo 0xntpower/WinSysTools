@@ -469,6 +469,26 @@ namespace procdump
         return written;
     }
 
+    // The faulting thread's registers for the exception stream. Where the
+    // system enables CET or AVX-512 state, dbghelp copies the length
+    // InitializeContext gives for CONTEXT_XSTATE from the ContextRecord,
+    // whatever its ContextFlags say: 431 bytes past a CONTEXT with AVX and CET,
+    // 2 KB with AVX-512, 10 KB with AMX. A bare CONTEXT on the stack let that
+    // copy run off the stack's end, one process in two, and the dump failed
+    // with 0x800706F8. The registers go at the start of a zeroed buffer of that
+    // length instead (operator new aligns it for CONTEXT), so the copy stays in
+    // the buffer and carries zeros, never this process's memory. nullptr when
+    // the thread cannot be read.
+    [[nodiscard]] inline CONTEXT* ReadFaultContext(HANDLE thread, std::vector<unsigned char>& buffer)
+    {
+        DWORD length = 0;
+        static_cast<void>(InitializeContext(nullptr, CONTEXT_ALL | CONTEXT_XSTATE, nullptr, &length));
+        buffer.assign(std::max<size_t>(length, sizeof(CONTEXT)), 0);
+        CONTEXT* context = reinterpret_cast<CONTEXT*>(buffer.data());
+        context->ContextFlags = CONTEXT_ALL;
+        return GetThreadContext(thread, context) ? context : nullptr;
+    }
+
     // Exception trigger: attach as a debugger and dump on an unhandled (or, with
     // -e 1, first-chance) exception. Managed-process interop is out of scope.
     [[nodiscard]] inline int RunExceptionTrigger(const Config& cfg, const Target& target, HANDLE proc)
@@ -505,14 +525,12 @@ namespace procdump
 
                     // The faulting thread's registers go into the exception stream,
                     // which a debugger opening the dump needs to show the fault.
-                    CONTEXT context{};
-                    context.ContextFlags = CONTEXT_ALL;
                     const rews::UniqueHandle thread(
                         OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, ev.dwThreadId));
-                    const bool haveContext = thread && GetThreadContext(thread.get(), &context) != 0;
+                    std::vector<unsigned char> contextBuffer;
                     EXCEPTION_POINTERS pointers{};
                     pointers.ExceptionRecord = const_cast<EXCEPTION_RECORD*>(&rec);
-                    pointers.ContextRecord = haveContext ? &context : nullptr;
+                    pointers.ContextRecord = thread ? ReadFaultContext(thread.get(), contextBuffer) : nullptr;
                     MINIDUMP_EXCEPTION_INFORMATION exInfo{};
                     exInfo.ThreadId = ev.dwThreadId;
                     exInfo.ExceptionPointers = &pointers;

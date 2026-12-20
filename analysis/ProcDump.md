@@ -320,3 +320,45 @@ parse including `-md`, the name mask, the EULA descriptor. `integration.ps1` run
 violation with the error box off, under quietrun: one dump, a 1,232-byte thread
 context in the exception stream, the protected DACL. `regress.cases.psd1` holds
 usage, no arguments and a missing PID.
+## Exception context on XState hosts (2026-12-20)
+
+On GitHub's hosted runners the `-e` case failed in about half the runs on some
+hosts: `Dump 1 error: Error writing dump file: 0x800706F8` (ERROR_INVALID_USER_BUFFER),
+exit 0, a 5 KB file with no exception stream. Throwaway probes on the runners
+(dbghelp 10.0.20348.5622) found the cause.
+
+- dbghelp copies a fixed length from the exception's `ContextRecord`, whatever its
+  `ContextFlags` say: the length `InitializeContext` gives for
+  `CONTEXT_ALL | CONTEXT_XSTATE`. The exception stream it writes is that long,
+  1,663 bytes where the host enables AVX and CET user shadow stacks (XState mask
+  `0x807`, AMD EPYC 7763), 3,263 with AVX-512 as well (`0x8E7`, EPYC 9V74 and
+  9V45) and 11,567 with AMX (`0x608E7`, one Xeon Platinum 8573C). Where the mask
+  is `0xE7`, without CET, it copies only the 1,232-byte `CONTEXT`.
+- A `CONTEXT` placed in front of a no-access page failed with 0x800706F8 on every
+  host but the `0xE7` ones. On the `0x8E7` hosts it passed once 2,048 readable
+  bytes followed it, on the AMX host it still failed with 4,096. The bytes do not
+  matter, a 0xCC fill passed.
+- The recreation passed a `CONTEXT` on the stack near its top. On the `0x8E7`
+  hosts the copy ran off the stack's end whenever the random stack offset left
+  less than about 2 KB above it, one process in two. In a failing process every
+  retry with that context failed, on the same handle and on a plain file, and
+  every retry without a context passed, so the dump file was not involved.
+- A context laid out by `InitializeContext` itself failed the same check, because
+  it starts up to 63 bytes into its buffer and the copy counts from the `CONTEXT`.
+
+`ReadFaultContext` in `Monitor.h` now puts the plain `CONTEXT_ALL` registers at the
+start of a zeroed buffer of that length, so the copy stays inside the buffer and
+carries zeros. Checked on 12 runners (five EPYC 9V74 or 9V45, five EPYC 7763, two
+Intel): 144 of 144 `-e` runs wrote one dump with the exception stream at the
+host's length, where the same host types missed 40 of 70 before. The same layout
+ending exactly at a no-access page passed on every host type the runs drew. No
+AMX host came up after the fix, so that case rests on the same rule. Locally
+(mask `0x7`) the stream stays 1,232 bytes and `tests\ProcDumpTests` passes in
+every configuration.
+
+### Deliberate deviation
+
+1. **Bytes after the exception context.** The original passes a `malloc`'d
+   0x4D0-byte context (`sub_140011EC0`, `sub_140013120`), so on these hosts
+   dbghelp copies whatever heap bytes of ProcDump's own follow that block into the
+   dump. The recreation's dumps carry zeros there.
